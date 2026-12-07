@@ -897,3 +897,80 @@ fn test_filtered_chunked_multidim_hyperslab_reads_only_selection() {
         .collect::<Vec<_>>();
     assert_eq!(plane, expected);
 }
+
+/// Regression: a chunked dataset whose shape is not a whole number of chunks.
+/// Hyperslab reads that cross the partial edge chunk must use the full chunk
+/// extent as the in-chunk stride; clipped strides returned wrong data from the
+/// second plane of the slowest axis onward.
+#[test]
+fn test_hyperslab_read_across_partial_edge_chunk_matches_full_read() {
+    let shape: [u64; 3] = [7, 10, 13];
+    let chunk: [u64; 3] = [4, 4, 8];
+    let n = (shape[0] * shape[1] * shape[2]) as usize;
+    let data: Vec<u16> = (0..n).map(|i| (i as u16).wrapping_mul(7).wrapping_add(1)).collect();
+    let data_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    for (name, compression) in [("raw", None), ("deflate", Some(4))] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("partial_edge_{name}.h5"));
+        {
+            let f = fs::File::create(&path).unwrap();
+            let mut w = HdfFileWriter::new(f);
+            w.begin().unwrap();
+            w.create_root_group().unwrap();
+            w.create_chunked_dataset(
+                "/",
+                &DatasetSpec {
+                    name: "edge",
+                    shape: &shape,
+                    max_shape: None,
+                    dtype: DtypeSpec::U16,
+                    data: &data_bytes,
+                },
+                &chunk,
+                compression,
+                false,
+            )
+            .unwrap();
+            w.finalize().unwrap();
+        }
+
+        let f = File::open(&path).unwrap();
+        let ds = f.dataset("edge").unwrap();
+        let mut full = vec![0u16; n];
+        ds.read_into(&mut full).unwrap();
+        assert_eq!(full, data, "{name}: full read");
+
+        // Boxes that cross into the partial edge chunks on every axis, including
+        // several planes of the slowest axis, plus one box wholly inside the
+        // edge chunk.
+        let boxes: [([u64; 3], [u64; 3]); 4] = [
+            ([0, 0, 0], [7, 10, 13]),
+            ([1, 2, 3], [6, 8, 10]),
+            ([3, 5, 6], [4, 5, 7]),
+            ([4, 8, 8], [3, 2, 5]),
+        ];
+        for (start, count) in boxes {
+            let selection = Selection::Hyperslab(
+                (0..3)
+                    .map(|d| HyperslabDim::new(start[d], 1, count[d], 1))
+                    .collect(),
+            );
+            let len = (count[0] * count[1] * count[2]) as usize;
+            let mut got = vec![0u16; len];
+            ds.read_slice_into::<u16, _>(selection.clone(), &mut got)
+                .unwrap();
+            let got_vec = ds.read_slice::<u16, _>(selection).unwrap();
+            let mut expected = Vec::with_capacity(len);
+            for z in start[0]..start[0] + count[0] {
+                for y in start[1]..start[1] + count[1] {
+                    for x in start[2]..start[2] + count[2] {
+                        expected.push(full[((z * shape[1] + y) * shape[2] + x) as usize]);
+                    }
+                }
+            }
+            assert_eq!(got, expected, "{name}: read_slice_into {start:?}+{count:?}");
+            assert_eq!(got_vec, expected, "{name}: read_slice {start:?}+{count:?}");
+        }
+    }
+}

@@ -359,7 +359,6 @@ impl Dataset {
         }
 
         let mut chunk_start = Vec::with_capacity(rank);
-        let mut chunk_end = Vec::with_capacity(rank);
         let mut inter_start = Vec::with_capacity(rank);
         let mut inter_end = Vec::with_capacity(rank);
         for (((&coord, &chunk_dim), &extent), (&start, &end)) in coords
@@ -379,16 +378,17 @@ impl Dataset {
                 return Ok(());
             }
             chunk_start.push(c_start);
-            chunk_end.push(c_end);
             inter_start.push(i_start);
             inter_end.push(i_end);
         }
 
-        let chunk_shape = chunk_start
+        // Stored chunks always hold the full chunk extent, even edge chunks that
+        // stick out past the dataset shape, so strides come from the full chunk
+        // dimensions, not the clipped extent.
+        let chunk_shape = chunk_dims
             .iter()
-            .zip(&chunk_end)
-            .map(|(&start, &end)| end - start)
-            .collect::<Vec<_>>();
+            .map(|&dim| usize_from_u64(dim, "chunk dimension"))
+            .collect::<Result<Vec<_>>>()?;
         let chunk_strides = row_major_strides_bytes(&chunk_shape, elem_size)?;
         let out_strides = row_major_strides_bytes(out_shape, elem_size)?;
         let last = rank - 1;
