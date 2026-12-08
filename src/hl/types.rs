@@ -37,8 +37,9 @@ pub enum PrimitiveType {
 /// # Safety
 /// Implementors must ensure that `type_size()` returns the exact size of the
 /// in-memory representation. `validate_bytes()` must reject byte patterns that
-/// are not valid values of the implementing Rust type, and `has_padding()` must
-/// return true when raw byte views of initialized values could read padding.
+/// are not valid values of the implementing Rust type. `requires_validation()`
+/// must return true when any byte pattern is invalid, and `has_padding()` must
+/// return true when a byte view could expose padding.
 ///
 /// If implemented, metadata methods must describe the same in-memory bytes:
 /// `primitive_type()` must match the Rust representation and signedness,
@@ -261,15 +262,54 @@ pub fn bytes_to_slice<T: H5Type>(bytes: &[u8]) -> crate::Result<&[T]> {
 }
 
 /// View a mutable typed slice as raw bytes for caller-buffer I/O.
+///
+/// # Panics
+/// Panics if the type has padding or requires validation of byte patterns.
 pub fn slice_as_bytes_mut<T: H5Type>(values: &mut [T]) -> &mut [u8] {
+    assert!(
+        supports_mut_byte_view::<T>(),
+        "mutable byte views require a padding-free H5Type with no invalid byte patterns"
+    );
     let len = values
         .len()
         .checked_mul(T::type_size())
         .expect("typed slice byte length overflow");
     let ptr = values.as_mut_ptr() as *mut u8;
-    // SAFETY: `values` is a live mutable slice and `T: H5Type` promises a plain
-    // byte-addressable representation with exactly `type_size()` bytes.
+    // SAFETY: The live elements have no padding, and arbitrary writes through
+    // the returned slice leave every element a valid value of T.
     unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+}
+
+pub(crate) fn supports_mut_byte_view<T: H5Type>() -> bool {
+    !T::has_padding() && !T::requires_validation()
+}
+
+pub(crate) fn initialized_spare_bytes<T>(storage: &mut [std::mem::MaybeUninit<T>]) -> &mut [u8] {
+    let len = std::mem::size_of_val(storage);
+    let ptr = storage.as_mut_ptr().cast::<u8>();
+    // SAFETY: The storage is writable for exactly len bytes. Initialize all
+    // bytes, including any padding in T, before borrowing them as u8 values.
+    unsafe {
+        ptr.write_bytes(0, len);
+        std::slice::from_raw_parts_mut(ptr, len)
+    }
+}
+
+pub(crate) fn copy_bytes_into<T: H5Type>(bytes: &[u8], out: &mut [T]) -> crate::Result<()> {
+    let expected = std::mem::size_of_val(out);
+    if bytes.len() != expected {
+        return Err(crate::Error::InvalidFormat(format!(
+            "typed output buffer has {expected} bytes, expected {}",
+            bytes.len()
+        )));
+    }
+    T::validate_byte_slice(bytes)?;
+    // SAFETY: Source and destination cannot overlap with out mutably borrowed.
+    // The full destination fits and validation guarantees every new T is valid.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+    Ok(())
 }
 
 /// View a typed slice as raw bytes only when doing so cannot expose padding.

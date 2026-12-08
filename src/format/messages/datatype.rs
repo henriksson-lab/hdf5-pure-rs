@@ -31,6 +31,17 @@ pub struct EnumMemberView<'a> {
     pub value: u64,
 }
 
+struct EnumMemberStorage<'a> {
+    name: &'a str,
+    name_image: &'a [u8],
+    value: &'a [u8],
+}
+
+pub(crate) enum EnumMemberOrder {
+    Name,
+    Value,
+}
+
 /// Floating-point bit-field layout as absolute bit positions within the
 /// datatype storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,15 +758,23 @@ impl DatatypeMessage {
         })
     }
 
-    /// Create a new enumeration datatype based on the supplied integer-like
+    pub(crate) fn enum_member_bytes(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<(&str, &[u8])>> + '_> {
+        let mut members = self.enum_members_iter()?;
+        Ok(std::iter::from_fn(move || {
+            members
+                .next_storage()
+                .map(|member| member.map(|member| (member.name, member.value)))
+        }))
+    }
+
+    /// Create a new enumeration datatype based on the supplied integer
     /// base type. Equivalent to libhdf5's `H5Tenum_create`.
     pub fn enum_create(base: DatatypeMessage) -> Result<Self> {
-        if !matches!(
-            base.class,
-            DatatypeClass::FixedPoint | DatatypeClass::BitField
-        ) {
+        if base.class != DatatypeClass::FixedPoint {
             return Err(Error::InvalidFormat(
-                "enum base datatype must be integer-like".into(),
+                "enum base datatype must be an integer".into(),
             ));
         }
         let embedded_len = datatype_message_image_len(&base)?;
@@ -770,9 +789,53 @@ impl DatatypeMessage {
         })
     }
 
+    /// Reorder names and values without converting the original storage bytes.
+    pub(crate) fn sort_enum_members(
+        &mut self,
+        order: EnumMemberOrder,
+        map: Option<&mut [usize]>,
+    ) -> Result<()> {
+        let mut members = self.enum_members_iter()?;
+        let base_end = members.names_pos;
+        let mut entries = Vec::with_capacity(members.len());
+        while let Some(member) = members.next_storage().transpose()? {
+            entries.push((entries.len(), member));
+        }
+        let values_end = members.values_pos;
+        match order {
+            EnumMemberOrder::Name => entries.sort_by(|(_, a), (_, b)| a.name.cmp(b.name)),
+            // H5T__sort_value uses memcmp over the declared storage width.
+            EnumMemberOrder::Value => entries.sort_by(|(_, a), (_, b)| a.value.cmp(b.value)),
+        }
+        if entries.iter().enumerate().all(|(i, (old, _))| i == *old) {
+            return Ok(());
+        }
+
+        let mut properties = Vec::with_capacity(self.properties.len());
+        properties.extend_from_slice(&self.properties[..base_end]);
+        for (_, member) in &entries {
+            properties.extend_from_slice(member.name_image);
+        }
+        for (_, member) in &entries {
+            properties.extend_from_slice(member.value);
+        }
+        properties.extend_from_slice(&self.properties[values_end..]);
+
+        if let Some(map) = map {
+            let old = map.to_vec();
+            for (dst, (src, _)) in map.iter_mut().zip(entries) {
+                if let Some(value) = old.get(src) {
+                    *dst = *value;
+                }
+            }
+        }
+        self.properties = properties;
+        Ok(())
+    }
+
     /// Insert a new (name, value) member into this enumeration datatype.
-    /// Both name and value must be unique within the enum. Mirrors
-    /// `H5Tenum_insert`.
+    /// Both name and encoded value must be unique within the enum. The value
+    /// holds the raw bits of the base datatype, including signed values.
     pub fn enum_insert(&mut self, name: &str, value: u64) -> Result<()> {
         if self.class != DatatypeClass::Enum {
             return Err(Error::InvalidFormat("not an enum datatype".into()));
@@ -787,25 +850,41 @@ impl DatatypeMessage {
                 "enum datatype member name contains NUL".into(),
             ));
         }
-        if self
-            .enum_members_iter()?
-            .any(|member| matches!(member, Ok(member) if member.name == name))
-        {
-            return Err(Error::InvalidFormat(format!(
-                "enum datatype member '{name}' already exists"
-            )));
-        }
-
         let nmembers = self.enum_nmembers().unwrap_or(0);
         let new_nmembers = nmembers
             .checked_add(1)
             .ok_or_else(|| Error::InvalidFormat("enum datatype member count overflow".into()))?;
-        let base = self.enum_base()?;
-        let base_len = datatype_encoded_len(&self.properties)?;
-        let base_size = base.size_usize("enum datatype base size")?;
-        let names_end = enum_member_names_end(self, base_len)?;
-        let values_end = self.properties.len();
-        let value_bytes = value.to_le_bytes();
+        let members = self.enum_members_iter()?;
+        let base_size = members.base_size;
+        let names_end = members.values_pos;
+        let values_end = names_end + members.len() * base_size;
+        let old_values = &self.properties[names_end..values_end];
+        let value_width = base_size.min(size_of::<u64>());
+        let (encoded, prefix_len, suffix_len) = if members.base_le {
+            (value.to_le_bytes(), 0, base_size - value_width)
+        } else {
+            (value.to_be_bytes(), base_size - value_width, 0)
+        };
+        let encoded_value = if members.base_le {
+            &encoded[..value_width]
+        } else {
+            &encoded[encoded.len() - value_width..]
+        };
+
+        for (member, stored) in members.zip(old_values.chunks_exact(base_size)) {
+            if member?.name == name {
+                return Err(Error::InvalidFormat(format!(
+                    "enum datatype member '{name}' already exists"
+                )));
+            }
+            let (prefix, stored) = stored.split_at(prefix_len);
+            let (stored_value, suffix) = stored.split_at(value_width);
+            if stored_value == encoded_value && prefix.iter().chain(suffix).all(|&byte| byte == 0) {
+                return Err(Error::InvalidFormat(
+                    "enum datatype member value already exists".into(),
+                ));
+            }
+        }
 
         let member_name_len = checked_usize_add(name.len(), 1, "enum datatype member name")?;
         let encoded_name_len = if self.version < 3 {
@@ -818,7 +897,10 @@ impl DatatypeMessage {
             &[self.properties.len(), encoded_name_len, base_size],
             "enum datatype properties",
         )?;
-        let mut new_properties = Vec::with_capacity(capacity);
+        let mut new_properties = Vec::new();
+        new_properties.try_reserve_exact(capacity).map_err(|err| {
+            Error::InvalidFormat(format!("enum datatype properties allocation failed: {err}"))
+        })?;
         new_properties.extend_from_slice(&self.properties[..names_end]);
         new_properties.extend_from_slice(name.as_bytes());
         new_properties.push(0);
@@ -826,16 +908,11 @@ impl DatatypeMessage {
         if name_padding != 0 {
             new_properties.resize(new_properties.len() + name_padding, 0);
         }
-        new_properties.extend_from_slice(&self.properties[names_end..values_end]);
-        new_properties.extend_from_slice(&value_bytes[..base_size.min(value_bytes.len())]);
-        if base_size > value_bytes.len() {
-            let padded_len = checked_usize_add(
-                new_properties.len(),
-                base_size - value_bytes.len(),
-                "enum datatype value padding",
-            )?;
-            new_properties.resize(padded_len, 0);
-        }
+        new_properties.extend_from_slice(old_values);
+        new_properties.resize(new_properties.len() + prefix_len, 0);
+        new_properties.extend_from_slice(encoded_value);
+        new_properties.resize(new_properties.len() + suffix_len, 0);
+        new_properties.extend_from_slice(&self.properties[values_end..]);
 
         self.properties = new_properties;
         self.class_bits[0] = (new_nmembers & 0xff) as u8;
@@ -1155,14 +1232,13 @@ impl<'a> Iterator for CompoundFields<'a> {
 
 impl ExactSizeIterator for CompoundFields<'_> {}
 
-impl<'a> Iterator for EnumMembers<'a> {
-    type Item = Result<EnumMemberView<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<'a> EnumMembers<'a> {
+    fn next_storage(&mut self) -> Option<Result<EnumMemberStorage<'a>>> {
         if self.remaining == 0 {
             return None;
         }
         self.remaining -= 1;
+        let name_start = self.names_pos;
 
         if self.names_pos >= self.data.len() {
             self.remaining = 0;
@@ -1265,10 +1341,28 @@ impl<'a> Iterator for EnumMembers<'a> {
                 "enum datatype member value is truncated".into(),
             )));
         }
-        let value = read_unsigned_value(&self.data[self.values_pos..end], self.base_le);
+        let value = &self.data[self.values_pos..end];
         self.values_pos = end;
 
-        Some(Ok(EnumMemberView { name, value }))
+        Some(Ok(EnumMemberStorage {
+            name,
+            name_image: &self.data[name_start..self.names_pos],
+            value,
+        }))
+    }
+}
+
+impl<'a> Iterator for EnumMembers<'a> {
+    type Item = Result<EnumMemberView<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let base_le = self.base_le;
+        self.next_storage().map(|member| {
+            member.map(|member| EnumMemberView {
+                name: member.name,
+                value: read_unsigned_value(member.value, base_le),
+            })
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1490,21 +1584,6 @@ fn datatype_advance_enum_member_name(data: &[u8], pos: usize, version: u8) -> Re
         ));
     }
     Ok(next)
-}
-
-/// Locate the byte offset within `message.properties` where the enum
-/// member-name table ends and the value table begins.
-fn enum_member_names_end(message: &DatatypeMessage, base_len: usize) -> Result<usize> {
-    let nmembers = usize::from(
-        message
-            .enum_nmembers()
-            .ok_or_else(|| Error::InvalidFormat("not an enum datatype".into()))?,
-    );
-    let mut pos = base_len;
-    for _ in 0..nmembers {
-        pos = datatype_advance_enum_member_name(&message.properties, pos, message.version)?;
-    }
-    Ok(pos)
 }
 
 /// Compute the encoded byte length of a compound datatype message by
@@ -1752,7 +1831,7 @@ fn read_unsigned_value(bytes: &[u8], little_endian: bool) -> u64 {
             value |= u64::from(*byte) << (idx * 8);
         }
     } else {
-        for byte in bytes.iter().take(8) {
+        for byte in &bytes[bytes.len().saturating_sub(8)..] {
             value = (value << 8) | u64::from(*byte);
         }
     }

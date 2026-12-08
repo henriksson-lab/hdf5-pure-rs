@@ -8,7 +8,11 @@ use crate::io::reader::{HdfReader, UNDEF_ADDR};
 
 /// Local heap magic: "HEAP"
 const HEAP_MAGIC: [u8; 4] = [b'H', b'E', b'A', b'P'];
-const MAX_LOCAL_HEAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const MAX_LOCAL_HEAP_BYTES: usize = if usize::BITS <= 32 {
+    isize::MAX as usize
+} else {
+    (4_u64 * 1024 * 1024 * 1024) as usize
+};
 
 /// Parsed local-heap prefix (the on-disk header that precedes the data
 /// segment). Mirrors the work `H5HL__cache_prefix_deserialize` does in

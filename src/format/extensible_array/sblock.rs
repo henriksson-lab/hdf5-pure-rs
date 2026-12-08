@@ -27,6 +27,7 @@ pub(super) struct ExtArraySuperBlock {
     pub(super) page_init: Vec<u8>,
     /// Bytes of page-init data per data block (0 if unpaginated).
     pub(super) page_init_size: usize,
+    page_bit_stride: usize,
     /// Addresses of the data blocks owned by this super-block.
     pub(super) data_block_addrs: Vec<u64>,
 }
@@ -120,6 +121,7 @@ pub(super) fn sblock_alloc(
     Ok(ExtArraySuperBlock {
         page_init: vec![0; page_init_len],
         page_init_size,
+        page_bit_stride: 0,
         data_block_addrs: vec![crate::io::reader::UNDEF_ADDR; data_blocks],
     })
 }
@@ -176,7 +178,7 @@ pub(super) fn decode_super_block<R: Read + Seek>(
         ));
     }
 
-    let _block_offset = reader.read_uint(header.array_offset_size)?;
+    let block_offset = reader.read_uint(header.array_offset_size)?;
     let data_block_pages = super::data_block_pages(header, info.data_block_elements);
     let page_init_size = if data_block_pages > 0 {
         data_block_pages.div_ceil(8)
@@ -195,6 +197,16 @@ pub(super) fn decode_super_block<R: Read + Seek>(
     } else {
         Vec::new()
     };
+    let page_bit_stride = if page_init_size > 0 {
+        super::page_init_bit_stride(
+            data_block_pages,
+            block_offset,
+            info.start_index,
+            header.index_block_elements,
+        )?
+    } else {
+        0
+    };
 
     let mut data_block_addrs = Vec::with_capacity(info.data_blocks);
     for _ in 0..info.data_blocks {
@@ -205,6 +217,7 @@ pub(super) fn decode_super_block<R: Read + Seek>(
     Ok(ExtArraySuperBlock {
         page_init,
         page_init_size,
+        page_bit_stride,
         data_block_addrs,
     })
 }
@@ -321,19 +334,12 @@ pub(super) fn read_super_block_with_scratch<R: Read + Seek>(
         )?;
         let count = info.data_block_elements.min(remaining);
         let page_init_for_block = if sblock.page_init_size > 0 {
-            let start = super::checked_usize_mul(
+            let first_bit = super::checked_usize_mul(
                 data_block_index,
-                sblock.page_init_size,
+                sblock.page_bit_stride,
                 "extensible array super block page-init offset",
             )?;
-            let end = super::checked_usize_add(
-                start,
-                sblock.page_init_size,
-                "extensible array super block page-init offset",
-            )?;
-            Some(sblock.page_init.get(start..end).ok_or_else(|| {
-                Error::InvalidFormat("extensible array page-init slice out of bounds".into())
-            })?)
+            Some((sblock.page_init.as_slice(), first_bit))
         } else {
             None
         };
@@ -395,6 +401,7 @@ mod tests {
         let info = SuperBlockInfo {
             data_blocks: 1,
             data_block_elements: 1,
+            start_index: 0,
             start_data_block: 0,
         };
         let mut reader = HdfReader::new(Cursor::new(bytes));
@@ -426,6 +433,7 @@ mod tests {
         let info = SuperBlockInfo {
             data_blocks: 1,
             data_block_elements: 1,
+            start_index: 0,
             start_data_block: 0,
         };
         let mut reader = HdfReader::new(Cursor::new(image));

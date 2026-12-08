@@ -24,7 +24,7 @@ ndarray = "0.15"
 # during parity/audit cleanups.
 lz4_flex = { version = "0.12", optional = true }
 hdf5-pure-rust-derive = { version = "0.3.5", path = "derive", optional = true }
-blosc2-pure-rs = { version = "0.2.1", optional = true }
+blosc2-pure-rs = { version = "0.2.5", optional = true }
 tracehash = { package = "tracehash-rs", version = "0.1", optional = true }
 
 [features]

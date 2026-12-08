@@ -990,6 +990,47 @@ fn test_dataset_metadata_queries() {
 }
 
 #[test]
+fn contiguous_offset_reports_the_physical_position_after_a_userblock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offset_userblock.h5");
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"import h5py, sys
+with h5py.File(sys.argv[1], 'w', userblock_size=1024, libver='latest') as f:
+    data = f.create_dataset('data', data=[17, 29], dtype='<i4')
+    f.create_dataset('unallocated', (2,), dtype='<i4')
+    f.create_dataset('chunked', data=[17, 29], chunks=(2,), dtype='<i4')
+    f.flush()
+    print(data.id.get_offset())
+"#,
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No module named 'h5py'") {
+        return;
+    }
+    assert!(output.status.success(), "{stderr}");
+    let expected: usize = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let file = File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("data").unwrap().offset().unwrap(),
+        Some(u64::try_from(expected).unwrap())
+    );
+    let image = std::fs::read(path).unwrap();
+    assert_eq!(&image[expected..expected + 8], &[17, 0, 0, 0, 29, 0, 0, 0]);
+    for name in ["unallocated", "chunked"] {
+        assert_eq!(file.dataset(name).unwrap().offset().unwrap(), None);
+    }
+}
+
+#[test]
 fn test_dataset_metadata_into_helpers_replace_stale_output() {
     let f = File::open("tests/data/datasets_v0.h5").unwrap();
     let chunked = f.dataset("chunked").unwrap();

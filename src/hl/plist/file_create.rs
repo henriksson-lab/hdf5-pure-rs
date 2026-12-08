@@ -248,148 +248,18 @@ fn read_file_space_info_from_extension(
 fn read_shared_message_info_from_extension(
     f: &crate::hl::file::File,
 ) -> crate::error::Result<(Vec<SharedMessageIndex>, (u32, u32))> {
-    let sb = f.superblock();
-    if sb.ext_addr == crate::io::reader::UNDEF_ADDR {
-        return Ok((Vec::new(), (50, 40)));
-    }
-
-    let oh = f.object_header_at(sb.ext_addr)?;
-    let Some(msg) = oh
-        .messages
-        .iter()
-        .find(|msg| msg.msg_type == crate::format::object_header::MSG_SHARED_MSG_TABLE)
-    else {
-        return Ok((Vec::new(), (50, 40)));
-    };
-    let (table_addr, nindexes) = decode_shared_message_table_message(&msg.data, sb.sizeof_addr)?;
-    decode_shared_message_table(f, table_addr, nindexes, sb.sizeof_addr)
-}
-
-fn decode_shared_message_table_message(
-    data: &[u8],
-    sizeof_addr: u8,
-) -> crate::error::Result<(u64, usize)> {
-    let mut pos = 0usize;
-    let version = read_u8_at(data, &mut pos, "shared-message table message version")?;
-    if version != 0 {
-        return Err(crate::error::Error::InvalidFormat(format!(
-            "shared-message table message version {version}"
-        )));
-    }
-    let table_addr = read_le_uint_at(
-        data,
-        &mut pos,
-        usize::from(sizeof_addr),
-        "shared-message table address",
-    )?;
-    if table_addr == encoded_undefined_value(sizeof_addr)? {
-        return Err(crate::error::Error::InvalidFormat(
-            "shared-message table address is undefined".into(),
-        ));
-    }
-    let nindexes = usize::from(read_u8_at(
-        data,
-        &mut pos,
-        "shared-message table index count",
-    )?);
-    if nindexes == 0 || nindexes > 8 {
-        return Err(crate::error::Error::InvalidFormat(
-            "shared-message table index count is invalid".into(),
-        ));
-    }
-    Ok((table_addr, nindexes))
-}
-
-fn decode_shared_message_table(
-    f: &crate::hl::file::File,
-    table_addr: u64,
-    nindexes: usize,
-    sizeof_addr: u8,
-) -> crate::error::Result<(Vec<SharedMessageIndex>, (u32, u32))> {
-    let per_index = 16usize
-        .checked_add(usize::from(sizeof_addr).checked_mul(2).ok_or_else(|| {
-            crate::error::Error::InvalidFormat("shared-message table index size overflow".into())
-        })?)
-        .ok_or_else(|| {
-            crate::error::Error::InvalidFormat("shared-message table index size overflow".into())
-        })?;
-    let table_len = 4usize
-        .checked_add(nindexes.checked_mul(per_index).ok_or_else(|| {
-            crate::error::Error::InvalidFormat("shared-message table size overflow".into())
-        })?)
-        .and_then(|len| len.checked_add(4))
-        .ok_or_else(|| {
-            crate::error::Error::InvalidFormat("shared-message table size overflow".into())
-        })?;
-    let data = f.read_at(table_addr, table_len)?;
-    if data.get(0..4) != Some(b"SMTB") {
-        return Err(crate::error::Error::InvalidFormat(
-            "shared-message table signature is invalid".into(),
-        ));
-    }
-    let checksum_pos = table_len - 4;
-    let stored_checksum = u32::from_le_bytes(
-        data[checksum_pos..table_len]
-            .try_into()
-            .map_err(|_| crate::error::Error::InvalidFormat("checksum slice".into()))?,
-    );
-    let actual_checksum = crate::format::checksum::checksum_metadata(&data[..checksum_pos]);
-    if stored_checksum != actual_checksum {
-        return Err(crate::error::Error::InvalidFormat(
-            "shared-message table checksum mismatch".into(),
-        ));
-    }
-
-    let mut pos = 4usize;
-    let mut indexes = Vec::with_capacity(nindexes);
-    let mut phase_change = (50, 40);
-    for index in 0..nindexes {
-        let version = read_u8_at(&data, &mut pos, "shared-message index version")?;
-        if version != 0 {
-            return Err(crate::error::Error::InvalidFormat(format!(
-                "shared-message index {index} version {version}"
-            )));
-        }
-        let index_type = read_u8_at(&data, &mut pos, "shared-message index type")?;
-        if index_type > 1 {
-            return Err(crate::error::Error::InvalidFormat(format!(
-                "shared-message index {index} type {index_type} is invalid"
-            )));
-        }
-        let message_type_flags = read_u16_le_at(&data, &mut pos, "shared-message type flags")?;
-        let minimum_message_size = read_u32_le_at(&data, &mut pos, "shared-message minimum size")?;
-        let max_list = u32::from(read_u16_le_at(
-            &data,
-            &mut pos,
-            "shared-message list cutoff",
-        )?);
-        let min_btree = u32::from(read_u16_le_at(
-            &data,
-            &mut pos,
-            "shared-message B-tree cutoff",
-        )?);
-        let _nmessages = read_u32_le_at(&data, &mut pos, "shared-message count")?;
-        let _index_addr = read_le_uint_at(
-            &data,
-            &mut pos,
-            usize::from(sizeof_addr),
-            "shared-message index address",
-        )?;
-        let _heap_addr = read_le_uint_at(
-            &data,
-            &mut pos,
-            usize::from(sizeof_addr),
-            "shared-message heap address",
-        )?;
-        if index == 0 {
-            phase_change = (max_list, min_btree);
-        }
-        indexes.push(SharedMessageIndex {
-            message_type_flags: u32::from(message_type_flags),
-            minimum_message_size,
-        });
-    }
-    Ok((indexes, phase_change))
+    let indexes = f.shared_message_indexes()?;
+    let phase_change = indexes.first().map_or((50, 40), |index| {
+        (u32::from(index.max_list), u32::from(index.min_btree))
+    });
+    let properties = indexes
+        .into_iter()
+        .map(|index| SharedMessageIndex {
+            message_type_flags: u32::from(index.type_flags),
+            minimum_message_size: index.minimum_message_size,
+        })
+        .collect();
+    Ok((properties, phase_change))
 }
 
 fn decode_file_space_info_message(
@@ -462,31 +332,6 @@ fn read_le_uint_at(
     }
     *pos = end;
     Ok(value)
-}
-
-fn read_u16_le_at(data: &[u8], pos: &mut usize, context: &str) -> crate::error::Result<u16> {
-    let value = read_le_uint_at(data, pos, 2, context)?;
-    u16::try_from(value)
-        .map_err(|_| crate::error::Error::InvalidFormat(format!("{context} does not fit in u16")))
-}
-
-fn read_u32_le_at(data: &[u8], pos: &mut usize, context: &str) -> crate::error::Result<u32> {
-    let value = read_le_uint_at(data, pos, 4, context)?;
-    u32::try_from(value)
-        .map_err(|_| crate::error::Error::InvalidFormat(format!("{context} does not fit in u32")))
-}
-
-fn encoded_undefined_value(width: u8) -> crate::error::Result<u64> {
-    if !matches!(width, 1 | 2 | 4 | 8) {
-        return Err(crate::error::Error::InvalidFormat(format!(
-            "address width {width} is invalid"
-        )));
-    }
-    if width == 8 {
-        Ok(u64::MAX)
-    } else {
-        Ok((1u64 << (u32::from(width) * 8)) - 1)
-    }
 }
 
 impl Default for FileCreate {

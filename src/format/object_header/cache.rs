@@ -13,15 +13,19 @@ use super::chunk::read_v1_continuation;
 use super::chunk::read_v2_continuation;
 use super::msg::{read_v1_messages, read_v2_messages};
 use super::{
-    ObjectHeader, HDR_ATTR_CRT_ORDER_TRACKED, HDR_ATTR_STORE_PHASE_CHANGE, HDR_CHUNK0_SIZE_MASK,
-    HDR_STORE_TIMES, HDR_V2_KNOWN_FLAGS, MSG_OBJ_REF_COUNT, OHDR_MAGIC,
+    decode_refcount_message, MessageLocationCollector, ObjectHeader, HDR_ATTR_CRT_ORDER_TRACKED,
+    HDR_ATTR_STORE_PHASE_CHANGE, HDR_CHUNK0_SIZE_MASK, HDR_STORE_TIMES, HDR_V2_KNOWN_FLAGS,
+    MSG_OBJ_REF_COUNT, OHDR_MAGIC,
 };
 
 impl ObjectHeader {
     /// Read a v1 object header. Mirrors `H5O__cache_deserialize` for
     /// version 1 prefixes (which are identified by version byte == 1
     /// rather than the v2 "OHDR" magic).
-    pub(super) fn read_v1<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<Self> {
+    pub(super) fn read_v1<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        collector: &mut MessageLocationCollector,
+    ) -> Result<Self> {
         let header_start = reader.position()?;
         let version = reader.read_u8()?;
         if version != 1 {
@@ -66,6 +70,7 @@ impl ObjectHeader {
             &mut continuations,
             &mut chunk_ranges,
             0,
+            collector,
         )?;
 
         // Process continuation chunks
@@ -79,6 +84,7 @@ impl ObjectHeader {
                 &mut chunk_ranges,
                 1,
                 &mut continuation_scratch,
+                collector,
             )?;
         }
 
@@ -113,6 +119,7 @@ impl ObjectHeader {
     pub(super) fn read_v2<R: Read + Seek>(
         reader: &mut HdfReader<R>,
         header_addr: u64,
+        collector: &mut MessageLocationCollector,
     ) -> Result<Self> {
         let _ = OHDR_MAGIC; // referenced for documentation; actually consumed by caller
         let version = reader.read_u8()?;
@@ -218,6 +225,8 @@ impl ObjectHeader {
             &mut continuations,
             &mut chunk_ranges,
             0,
+            (header_addr, check_len),
+            collector,
         )?;
 
         // Process continuation chunks
@@ -233,15 +242,15 @@ impl ObjectHeader {
                 1,
                 &mut continuation_scratch,
                 &mut checksum_scratch,
+                collector,
             )?;
         }
 
         let refcount = messages
             .iter()
             .find(|msg| msg.msg_type == MSG_OBJ_REF_COUNT)
-            .and_then(|msg| msg.data.get(0..4))
-            .and_then(|raw| raw.try_into().ok())
-            .map(u32::from_le_bytes)
+            .map(|msg| decode_refcount_message(&msg.data).map(|(count, _)| count))
+            .transpose()?
             .unwrap_or(1);
 
         Ok(ObjectHeader {

@@ -10,17 +10,38 @@ use crate::error::{Error, Result};
 /// - Otherwise: back-reference: length = high 3 bits + 2 (or read next byte for long match),
 ///   offset = ((control & 0x1f) << 8) | next_byte + 1
 pub fn decompress_into(data: &[u8], output: &mut [u8]) -> Result<()> {
-    let mut scratch = vec![0; output.len()];
-    decompress_checked(data, &mut scratch)?;
+    let mut scratch = Vec::new();
+    decompress_vec_into(data, Some(output.len()), &mut scratch)?;
     output.copy_from_slice(&scratch);
     Ok(())
 }
 
-fn decompress_checked(data: &[u8], output: &mut [u8]) -> Result<()> {
-    let expected_size = output.len();
-    let mut ip = 0; // input position
-    let mut op: usize = 0; // output position
+pub(super) fn decompress_filter_into(
+    data: &[u8],
+    client_data: &[u32],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    // Keep the original one-word exact-size convention. The stock plugin
+    // records [revision, version, nominal chunk size]. Earlier filters can
+    // change the size at this stage, so decode the lengths in the LZF stream.
+    let expected_size = if let [size] = client_data {
+        Some(
+            usize::try_from(*size)
+                .map_err(|_| Error::InvalidFormat("lzf expected size exceeds usize".into()))?,
+        )
+    } else {
+        None
+    };
+    decompress_vec_into(data, expected_size, output)
+}
 
+fn decompress_vec_into(
+    data: &[u8],
+    expected_size: Option<usize>,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    output.clear();
+    let mut ip = 0;
     while ip < data.len() {
         let ctrl = usize::from(data[ip]);
         ip += 1;
@@ -36,13 +57,8 @@ fn decompress_checked(data: &[u8], output: &mut [u8]) -> Result<()> {
                     "lzf: literal run exceeds input".into(),
                 ));
             }
-            if op.checked_add(count).is_none_or(|len| len > expected_size) {
-                return Err(Error::InvalidFormat(format!(
-                    "lzf: literal run exceeds expected output size {expected_size}"
-                )));
-            }
-            output[op..op + count].copy_from_slice(&data[ip..literal_end]);
-            op += count;
+            reserve_output(output, count, expected_size, "literal run")?;
+            output.extend_from_slice(&data[ip..literal_end]);
             ip = literal_end;
         } else {
             // Back-reference
@@ -69,39 +85,53 @@ fn decompress_checked(data: &[u8], output: &mut [u8]) -> Result<()> {
             offset += usize::from(data[ip]) + 1;
             ip += 1;
 
-            if offset > op {
+            if offset > output.len() {
                 return Err(Error::InvalidFormat(format!(
                     "lzf: back-reference offset {} exceeds output size {}",
-                    offset, op
+                    offset,
+                    output.len()
                 )));
             }
-            if op.checked_add(length).is_none_or(|len| len > expected_size) {
-                return Err(Error::InvalidFormat(format!(
-                    "lzf: back-reference exceeds expected output size {expected_size}"
-                )));
-            }
-
-            let start = op - offset;
-            for i in 0..length {
-                let src = start.checked_add(i).ok_or_else(|| {
-                    Error::InvalidFormat("lzf: back-reference source offset overflow".into())
-                })?;
-                let byte = *output.get(src).ok_or_else(|| {
-                    Error::InvalidFormat("lzf: back-reference source out of range".into())
-                })?;
-                output[op] = byte;
-                op += 1;
+            reserve_output(output, length, expected_size, "back-reference")?;
+            for _ in 0..length {
+                let byte = output[output.len() - offset];
+                output.push(byte);
             }
         }
     }
 
-    if op != expected_size {
-        return Err(Error::InvalidFormat(format!(
-            "lzf: output length mismatch: expected {expected_size}, got {op}"
-        )));
+    if let Some(expected_size) = expected_size {
+        if output.len() != expected_size {
+            return Err(Error::InvalidFormat(format!(
+                "lzf: output length mismatch: expected {expected_size}, got {}",
+                output.len()
+            )));
+        }
     }
 
     Ok(())
+}
+
+fn reserve_output(
+    output: &mut Vec<u8>,
+    additional: usize,
+    expected_size: Option<usize>,
+    token: &str,
+) -> Result<()> {
+    if let Some(expected_size) = expected_size {
+        if output
+            .len()
+            .checked_add(additional)
+            .is_none_or(|len| len > expected_size)
+        {
+            return Err(Error::InvalidFormat(format!(
+                "lzf: {token} exceeds expected output size {expected_size}"
+            )));
+        }
+    }
+    output
+        .try_reserve(additional)
+        .map_err(|err| Error::InvalidFormat(format!("lzf output allocation failed: {err}")))
 }
 
 #[cfg(test)]

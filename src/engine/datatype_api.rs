@@ -5,7 +5,7 @@ use std::fmt;
 use crate::error::{Error, Result};
 use crate::format::messages::datatype::{
     ArrayDims, ByteOrder, CompoundField, CompoundFieldView, CompoundFields, DatatypeClass,
-    DatatypeMessage, EnumMembers, FloatFields,
+    DatatypeMessage, EnumMemberOrder, EnumMembers, FloatFields,
 };
 use crate::hl::plist::datatype_create::DatatypeCreate;
 
@@ -928,25 +928,6 @@ pub fn H5Tenum_create(base: &RuntimeDatatype) -> Result<RuntimeDatatype> {
 /// Insert an entry into a datatype.
 #[allow(non_snake_case)]
 pub fn H5T__enum_insert(dtype: &mut RuntimeDatatype, name: &str, value: u64) -> Result<()> {
-    if dtype.message.class != DatatypeClass::Enum {
-        return Err(Error::InvalidFormat("not an enum datatype".into()));
-    }
-    if name.is_empty() {
-        return Err(Error::InvalidFormat(
-            "enum datatype member name must not be empty".into(),
-        ));
-    }
-    for member in dtype.message.enum_members_iter()? {
-        let member = member?;
-        let member_name = member.name;
-        let member_value = member.value;
-        if member_name == name {
-            return Err(Error::InvalidFormat("name redefinition".into()));
-        }
-        if member_value == value {
-            return Err(Error::InvalidFormat("value redefinition".into()));
-        }
-    }
     dtype.message.enum_insert(name, value)
 }
 
@@ -2309,44 +2290,7 @@ pub fn H5T__sort_value(dtype: &mut RuntimeDatatype, map: Option<&mut [usize]>) -
             dtype.immutable = immutable;
             Ok(())
         }
-        DatatypeClass::Enum => {
-            let base = dtype.message.enum_base()?;
-            let mut members = dtype
-                .message
-                .enum_members_iter()?
-                .map(|member| member.map(|member| (member.name.to_string(), member.value)))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .enumerate()
-                .collect::<Vec<_>>();
-            members.sort_by_key(|(_, (_, value))| *value);
-
-            let mut sorted = RuntimeDatatype {
-                name: None,
-                message: DatatypeMessage::enum_create(base)?,
-                locked: false,
-                committed: false,
-                immutable: false,
-                loc: None,
-                tag: None,
-                force_conv: false,
-                owned_vol_obj: None,
-            };
-            sorted.message.version = dtype.message.version;
-            for (_, (name, value)) in &members {
-                H5T__enum_insert(&mut sorted, name, *value)?;
-            }
-            if let Some(map) = map {
-                let old = map.to_vec();
-                for (idx, (old_idx, _)) in members.iter().enumerate().take(map.len()) {
-                    if let Some(value) = old.get(*old_idx) {
-                        map[idx] = *value;
-                    }
-                }
-            }
-            dtype.message = sorted.message;
-            Ok(())
-        }
+        DatatypeClass::Enum => dtype.message.sort_enum_members(EnumMemberOrder::Value, map),
         _ => Err(Error::InvalidFormat(
             "datatype members can only be sorted for compound and enum types".into(),
         )),
@@ -2388,44 +2332,7 @@ pub fn H5T__sort_name(dtype: &mut RuntimeDatatype, map: Option<&mut [usize]>) ->
             dtype.immutable = immutable;
             Ok(())
         }
-        DatatypeClass::Enum => {
-            let base = dtype.message.enum_base()?;
-            let mut members = dtype
-                .message
-                .enum_members_iter()?
-                .map(|member| member.map(|member| (member.name.to_string(), member.value)))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .enumerate()
-                .collect::<Vec<_>>();
-            members.sort_by(|(_, (left, _)), (_, (right, _))| left.cmp(right));
-
-            let mut sorted = RuntimeDatatype {
-                name: None,
-                message: DatatypeMessage::enum_create(base)?,
-                locked: false,
-                committed: false,
-                immutable: false,
-                loc: None,
-                tag: None,
-                force_conv: false,
-                owned_vol_obj: None,
-            };
-            sorted.message.version = dtype.message.version;
-            for (_, (name, value)) in &members {
-                H5T__enum_insert(&mut sorted, name, *value)?;
-            }
-            if let Some(map) = map {
-                let old = map.to_vec();
-                for (idx, (old_idx, _)) in members.iter().enumerate().take(map.len()) {
-                    if let Some(value) = old.get(*old_idx) {
-                        map[idx] = *value;
-                    }
-                }
-            }
-            dtype.message = sorted.message;
-            Ok(())
-        }
+        DatatypeClass::Enum => dtype.message.sort_enum_members(EnumMemberOrder::Name, map),
         _ => Err(Error::InvalidFormat(
             "datatype members can only be sorted for compound and enum types".into(),
         )),

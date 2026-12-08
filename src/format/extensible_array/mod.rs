@@ -341,11 +341,34 @@ pub(super) fn data_block_pages(
 }
 
 /// Test whether the given bit (MSB-first within a byte) is set in the bitmap.
-pub(super) fn bit_is_set(bytes: &[u8], bit: usize) -> bool {
+pub(crate) fn bit_is_set(bytes: &[u8], bit: usize) -> bool {
     bytes
         .get(bit / 8)
         .map(|byte| (byte & (0x80 >> (bit % 8))) != 0)
         .unwrap_or(false)
+}
+
+/// Native EASBs pack page bits across blocks. Earlier Rust-created EASBs
+/// used byte-aligned groups and stored the inline element count in the offset.
+pub(crate) fn page_init_bit_stride(
+    pages_per_block: usize,
+    stored_offset: u64,
+    start_index: u64,
+    inline_elements: u8,
+) -> Result<usize> {
+    if stored_offset == start_index {
+        Ok(pages_per_block)
+    } else if start_index.checked_add(u64::from(inline_elements)) == Some(stored_offset) {
+        checked_usize_mul(
+            pages_per_block.div_ceil(8),
+            8,
+            "extensible-array page bitmap stride",
+        )
+    } else {
+        Err(Error::InvalidFormat(
+            "extensible-array page bitmap has an unknown super-block offset".into(),
+        ))
+    }
 }
 
 /// Return `log2(value)`, requiring `value` to be a positive power of two.

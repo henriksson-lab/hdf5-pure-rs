@@ -904,16 +904,10 @@ impl Selection {
             Selection::None => Some(0),
             Selection::All => total_elements(ds_shape).ok(),
             Selection::Points(points) => u64::try_from(points.len()).ok(),
-            Selection::Hyperslab(dims) => {
-                if dims.is_empty() {
-                    return Some(1);
-                }
-                dims.iter().try_fold(1u64, |acc, dim| {
-                    dim.count
-                        .checked_mul(dim.block)
-                        .and_then(|dim_count| acc.checked_mul(dim_count))
-                })
+            Selection::Hyperslab(dims) if dims.len() == ds_shape.len() => {
+                hyperslab_point_count(dims).ok()
             }
+            Selection::Hyperslab(_) => None,
             Selection::Slice(slices) => {
                 if slices.is_empty() {
                     return Some(1);
@@ -932,6 +926,9 @@ impl Selection {
 
     /// Return whether this selection is valid for a dataspace shape.
     pub fn select_valid(&self, ds_shape: &[u64]) -> bool {
+        if let Selection::Hyperslab(dims) = self {
+            return validate_hyperslab_dims(ds_shape, dims).is_ok();
+        }
         if let Selection::Points(points) = self {
             return points.iter().all(|point| {
                 point.len() == ds_shape.len()
@@ -972,7 +969,7 @@ impl Selection {
                 true
             }
             Selection::Hyperslab(dims) => {
-                if !hyperslab_bounds_into(dims, start, end) {
+                if dims.len() != ds_shape.len() || !hyperslab_bounds_into(dims, start, end) {
                     return false;
                 }
                 true
@@ -1011,10 +1008,10 @@ impl Selection {
                 .ok()
                 .map(|count| u64::from(count > 0)),
             Selection::Hyperslab(dims) => {
-                if dims
-                    .iter()
-                    .any(|dim| dim.count == 0 || dim.block == 0 || dim.stride == 0)
-                {
+                if dims.len() != ds_shape.len() {
+                    return None;
+                }
+                if hyperslab_is_empty(dims).ok()? {
                     return Some(0);
                 }
                 dims.iter()
@@ -1052,6 +1049,7 @@ impl Selection {
                 Ok(true)
             }
             Selection::Hyperslab(dims) => {
+                check_hyperslab_rank(ds_shape, dims)?;
                 visit_hyperslab_blocks(dims, &mut callback)?;
                 Ok(true)
             }
@@ -1250,10 +1248,11 @@ impl Selection {
 
     /// Return true if the selection is representable as regular hyperslabs.
     pub fn is_regular(&self) -> bool {
-        matches!(
-            self,
-            Selection::All | Selection::None | Selection::Slice(_) | Selection::Hyperslab(_)
-        )
+        match self {
+            Selection::Hyperslab(dims) => hyperslab_is_empty(dims).is_ok(),
+            Selection::Points(_) => false,
+            _ => true,
+        }
     }
 
     /// Return the inclusive row-major linear bounds of this selection.
@@ -1445,9 +1444,13 @@ impl Selection {
     }
 
     fn selected_point_len(&self, ds_shape: &[u64]) -> Result<usize> {
-        let count = self
-            .selected_count(ds_shape)
-            .ok_or_else(|| Error::InvalidFormat("selection point count overflow".into()))?;
+        let count = if let Selection::Hyperslab(dims) = self {
+            check_hyperslab_rank(ds_shape, dims)?;
+            hyperslab_point_count(dims)?
+        } else {
+            self.selected_count(ds_shape)
+                .ok_or_else(|| Error::InvalidFormat("selection point count overflow".into()))?
+        };
         usize::try_from(count)
             .map_err(|_| Error::InvalidFormat("selection point count does not fit usize".into()))
     }
@@ -1502,7 +1505,10 @@ impl Selection {
                 Ok(())
             }
             Selection::Slice(slices) => visit_slice_points(slices, &mut callback),
-            Selection::Hyperslab(dims) => visit_hyperslab_points(dims, &mut callback),
+            Selection::Hyperslab(dims) => {
+                check_hyperslab_rank(ds_shape, dims)?;
+                visit_hyperslab_points(dims, &mut callback)
+            }
         }
     }
 
@@ -4179,9 +4185,8 @@ where
     while coord < slice.end {
         current[dim] = coord;
         visit_slice_points_recursive(slices, dim + 1, current, callback)?;
-        coord = coord
-            .checked_add(slice.step)
-            .ok_or_else(|| Error::InvalidFormat("selection coordinate overflow".into()))?;
+        // An overflowing next coordinate is beyond the finite exclusive end.
+        coord = coord.saturating_add(slice.step);
     }
     Ok(())
 }
@@ -4190,10 +4195,7 @@ fn visit_hyperslab_points<F>(dims: &[HyperslabDim], callback: &mut F) -> Result<
 where
     F: FnMut(&[u64]) -> Result<()>,
 {
-    if dims
-        .iter()
-        .any(|dim| dim.count == 0 || dim.block == 0 || dim.stride == 0)
-    {
+    if hyperslab_is_empty(dims)? {
         return Ok(());
     }
     let mut current = vec![0u64; dims.len()];
@@ -4273,9 +4275,7 @@ where
         start[dim] = coord;
         end[dim] = coord;
         visit_slice_blocks_recursive(slices, dim + 1, start, end, callback)?;
-        coord = coord
-            .checked_add(slice.step)
-            .ok_or_else(|| Error::InvalidFormat("slice block coordinate overflow".into()))?;
+        coord = coord.saturating_add(slice.step);
     }
     Ok(())
 }
@@ -4284,10 +4284,7 @@ fn visit_hyperslab_blocks<F>(dims: &[HyperslabDim], callback: &mut F) -> Result<
 where
     F: FnMut(&[u64], &[u64]) -> Result<()>,
 {
-    if dims
-        .iter()
-        .any(|dim| dim.count == 0 || dim.block == 0 || dim.stride == 0)
-    {
+    if hyperslab_is_empty(dims)? {
         return Ok(());
     }
     let mut start = vec![0u64; dims.len()];
@@ -4354,10 +4351,7 @@ fn slice_bounds_into(slices: &[SliceInfo], start: &mut Vec<u64>, end: &mut Vec<u
 }
 
 fn hyperslab_bounds_into(dims: &[HyperslabDim], start: &mut Vec<u64>, end: &mut Vec<u64>) -> bool {
-    if dims
-        .iter()
-        .any(|dim| dim.count == 0 || dim.block == 0 || dim.stride == 0)
-    {
+    if !matches!(hyperslab_is_empty(dims), Ok(false)) {
         return false;
     }
     start.reserve(dims.len());
@@ -4379,6 +4373,70 @@ fn hyperslab_bounds_into(dims: &[HyperslabDim], start: &mut Vec<u64>, end: &mut 
         end.push(last);
     }
     true
+}
+
+/// Validate a regular selection for dataset reads. Returns true if empty.
+pub(crate) fn validate_hyperslab_dims(shape: &[u64], dims: &[HyperslabDim]) -> Result<bool> {
+    check_hyperslab_rank(shape, dims)?;
+    if hyperslab_is_empty(dims)? {
+        return Ok(true);
+    }
+    for (index, (dim, &extent)) in dims.iter().zip(shape).enumerate() {
+        let end = (dim.count - 1)
+            .checked_mul(dim.stride)
+            .and_then(|offset| dim.start.checked_add(offset))
+            .and_then(|last| last.checked_add(dim.block))
+            .ok_or_else(|| Error::InvalidFormat("hyperslab extent overflow".into()))?;
+        if end > extent {
+            return Err(Error::InvalidFormat(format!(
+                "hyperslab dimension {index} exceeds extent {extent}"
+            )));
+        }
+    }
+    Ok(false)
+}
+
+fn check_hyperslab_rank(shape: &[u64], dims: &[HyperslabDim]) -> Result<()> {
+    if dims.len() != shape.len() {
+        return Err(Error::InvalidFormat(format!(
+            "hyperslab rank {} does not match dataset rank {}",
+            dims.len(),
+            shape.len()
+        )));
+    }
+    Ok(())
+}
+
+fn hyperslab_is_empty(dims: &[HyperslabDim]) -> Result<bool> {
+    // The public HDF5 entry point checks all strides first. Its regular
+    // selection builder then checks overlaps and empty axes in axis order.
+    if let Some(index) = dims.iter().position(|dim| dim.stride == 0) {
+        return Err(Error::InvalidFormat(format!(
+            "hyperslab dimension {index} has zero stride"
+        )));
+    }
+    for (index, dim) in dims.iter().enumerate() {
+        if dim.count > 1 && dim.stride < dim.block {
+            return Err(Error::InvalidFormat(format!(
+                "hyperslab blocks overlap in dimension {index}"
+            )));
+        }
+        if dim.count == 0 || dim.block == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn hyperslab_point_count(dims: &[HyperslabDim]) -> Result<u64> {
+    if hyperslab_is_empty(dims)? {
+        return Ok(0);
+    }
+    dims.iter().try_fold(1u64, |count, dim| {
+        count
+            .checked_mul(dim.checked_output_count()?)
+            .ok_or_else(|| Error::InvalidFormat("selection point count overflow".into()))
+    })
 }
 
 fn point_bounds_into(points: &[Vec<u64>], start: &mut Vec<u64>, end: &mut Vec<u64>) -> bool {

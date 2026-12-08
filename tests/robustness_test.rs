@@ -445,10 +445,11 @@ fn test_object_header_v2_decodes_refcount_message_like_libhdf5() {
     let mut data = b"OHDR".to_vec();
     data.push(2);
     data.push(0);
-    data.push(9); // chunk 0 size
+    data.push(10); // chunk 0 size
     data.push(MSG_OBJ_REF_COUNT as u8);
-    data.extend_from_slice(&5u16.to_le_bytes());
+    data.extend_from_slice(&6u16.to_le_bytes());
     data.push(0);
+    data.push(0); // refcount message version
     data.extend_from_slice(&7u32.to_le_bytes());
     data.push(0xaa); // trailing byte tolerated by H5O__refcount_decode
     let checksum = checksum_metadata(&data);
@@ -1991,7 +1992,7 @@ fn test_layout_rejects_invalid_ranks_flags_and_btree2_percents() {
     let err = DataLayoutMessage::decode(&v3_rank1, 8, 8).expect_err("v3 chunk rank < 2 must fail");
     assert!(format!("{err}").contains("rank"));
 
-    let mut bad_flags = vec![4u8, 2, 0x01, 1, 4];
+    let mut bad_flags = vec![4u8, 2, 0x04, 1, 4];
     bad_flags.extend_from_slice(&4u32.to_le_bytes());
     bad_flags.push(2);
     bad_flags.extend_from_slice(&0u64.to_le_bytes());
@@ -3322,9 +3323,9 @@ fn test_filter_pipeline_rejects_unterminated_names() {
     let mut v2 = vec![2, 1];
     v2.extend_from_slice(&256u16.to_le_bytes());
     v2.extend_from_slice(&4u16.to_le_bytes());
+    v2.extend_from_slice(&0u16.to_le_bytes());
+    v2.extend_from_slice(&0u16.to_le_bytes());
     v2.extend_from_slice(b"name");
-    v2.extend_from_slice(&0u16.to_le_bytes());
-    v2.extend_from_slice(&0u16.to_le_bytes());
     let err = hdf5_pure_rust::format::messages::filter_pipeline::FilterPipelineMessage::decode(&v2)
         .unwrap_err();
     assert!(format!("{err}").contains("not null-terminated"));
@@ -3345,9 +3346,9 @@ fn test_filter_pipeline_rejects_invalid_utf8_names() {
     let mut v2 = vec![2, 1];
     v2.extend_from_slice(&256u16.to_le_bytes());
     v2.extend_from_slice(&2u16.to_le_bytes());
+    v2.extend_from_slice(&0u16.to_le_bytes());
+    v2.extend_from_slice(&0u16.to_le_bytes());
     v2.extend_from_slice(&[0xff, 0]);
-    v2.extend_from_slice(&0u16.to_le_bytes());
-    v2.extend_from_slice(&0u16.to_le_bytes());
     let err = hdf5_pure_rust::format::messages::filter_pipeline::FilterPipelineMessage::decode(&v2)
         .unwrap_err();
     assert!(format!("{err}").contains("not UTF-8"));

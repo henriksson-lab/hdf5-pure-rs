@@ -3,8 +3,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use crate::error::{Error, Result};
 use crate::format::btree_v2::BTreeV2Header;
 use crate::format::checksum::checksum_metadata;
+use crate::format::object_header::MSG_LAYOUT;
 use crate::io::reader::HdfReader;
 
+use super::chunk_implicit::visit_new_chunks;
 use super::MutableFile;
 
 struct BTreeV2RecordLocation {
@@ -25,7 +27,157 @@ struct BuiltBTreeV2Node {
     total_records: u64,
 }
 
+pub(super) struct NewBTreeV2ChunkIndex {
+    header: BTreeV2Header,
+    layout_addr_position: u64,
+    layout_checksum: Option<(u64, usize)>,
+    chunk_size_width: usize,
+    record_count: usize,
+}
+
 impl MutableFile {
+    pub(super) fn prepare_new_btree_v2_chunk_index(
+        &self,
+        dataset_addr: u64,
+        info: &crate::hl::dataset::DatasetInfo,
+        chunk_dims: &[u64],
+        chunk_counts: &[u64],
+    ) -> Result<NewBTreeV2ChunkIndex> {
+        let location = self.find_message_in_oh(dataset_addr, MSG_LAYOUT)?;
+        let layout_pos = self.physical_addr(location.msg_data_offset, "data layout message")?;
+        let mut layout = vec![0; location.msg_data_len];
+        self.read_fresh_bytes_into(layout_pos, &mut layout)?;
+        let [4, 2, _, rank, width, ..] = layout.as_slice() else {
+            return Err(Error::InvalidFormat(
+                "invalid v2 B-tree chunk layout".into(),
+            ));
+        };
+        let index_type_at = 5 + usize::from(*rank) * usize::from(*width);
+        let [5, n0, n1, n2, n3, split, merge] = layout
+            .get(index_type_at..index_type_at + 7)
+            .ok_or_else(|| Error::InvalidFormat("truncated v2 B-tree layout parameters".into()))?
+        else {
+            return Err(Error::InvalidFormat(
+                "invalid v2 B-tree chunk index type".into(),
+            ));
+        };
+        let addr_offset = index_type_at + 7;
+        let addr_width = usize::from(self.superblock.sizeof_addr);
+        if !layout
+            .get(addr_offset..addr_offset + addr_width)
+            .is_some_and(|bytes| bytes.iter().all(|&byte| byte == u8::MAX))
+        {
+            return Err(Error::InvalidFormat(
+                "expected an unallocated v2 B-tree layout address".into(),
+            ));
+        }
+        let (filtered, chunk_size_width) = self.array_chunk_entry_format(info, chunk_dims)?;
+        let record_size = Self::btree_v2_chunk_record_size(
+            addr_width,
+            filtered,
+            chunk_size_width,
+            chunk_dims.len(),
+        )?;
+        let header = BTreeV2Header::hdr_alloc(
+            if filtered { 11 } else { 10 },
+            u32::from_le_bytes([*n0, *n1, *n2, *n3]),
+            u16::try_from(record_size)
+                .map_err(|_| Error::InvalidFormat("v2 B-tree record is too wide".into()))?,
+            *split,
+            *merge,
+        )?;
+        let record_count = chunk_counts.iter().try_fold(1usize, |total, &count| {
+            total
+                .checked_mul(Self::u64_to_usize(count, "v2 B-tree chunk count")?)
+                .ok_or_else(|| Error::InvalidFormat("v2 B-tree chunk count overflow".into()))
+        })?;
+        Self::encode_uint_le_into(
+            Self::usize_to_u64(record_count, "v2 B-tree record count")?,
+            &mut [0; 8],
+            usize::from(self.superblock.sizeof_size),
+            "v2 B-tree record count",
+        )?;
+        let layout_addr_position = layout_pos
+            .checked_add(Self::usize_to_u64(
+                addr_offset,
+                "v2 B-tree layout address offset",
+            )?)
+            .ok_or_else(|| {
+                Error::InvalidFormat("v2 B-tree layout address position overflow".into())
+            })?;
+        Ok(NewBTreeV2ChunkIndex {
+            header,
+            layout_addr_position,
+            layout_checksum: location.v2_checksum,
+            chunk_size_width,
+            record_count,
+        })
+    }
+
+    pub(super) fn allocate_new_btree_v2_for_resize(
+        &mut self,
+        mut index: NewBTreeV2ChunkIndex,
+        old_counts: &[u64],
+        new_counts: &[u64],
+        chunk_dims: &[u64],
+        mut allocate_chunk: impl FnMut(&mut Self, &[u64], usize) -> Result<(u64, u64)>,
+    ) -> Result<()> {
+        let addr_width = usize::from(self.superblock.sizeof_addr);
+        let size_width = usize::from(self.superblock.sizeof_size);
+        let depth = self.btree_v2_required_depth(&index.header, index.record_count, addr_width)?;
+        let node_info =
+            Self::btree_v2_mutable_node_info_for_depth(&index.header, addr_width, depth)?;
+        let mut sorted = Vec::new();
+        sorted
+            .try_reserve_exact(index.record_count)
+            .map_err(|err| {
+                Error::InvalidFormat(format!("v2 B-tree chunk record allocation failed: {err}"))
+            })?;
+        visit_new_chunks(old_counts, new_counts, chunk_dims, |offset| {
+            let scaled = Self::scaled_chunk_coords(offset, chunk_dims)?;
+            let (addr, size) = allocate_chunk(self, offset, index.chunk_size_width)?;
+            let record = Self::encode_btree_v2_chunk_record(
+                addr,
+                size,
+                &scaled,
+                index.header.tree_type == 11,
+                index.chunk_size_width,
+                addr_width,
+            )?;
+            sorted.push((scaled, record));
+            Ok(())
+        })?;
+        sorted.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let records = sorted
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect::<Vec<_>>();
+        let root = self.append_btree_v2_subtree(&index.header, &node_info, depth, &records)?;
+        index.header.depth = depth;
+        index.header.root_addr = root.addr;
+        index.header.root_nrecords = root.nrecords;
+        index.header.total_records = root.total_records;
+        let mut image = Vec::new();
+        index
+            .header
+            .cache_hdr_serialize_with_widths_into(addr_width, size_width, &mut image)?;
+        let index_addr = self.append_btree_v2_image(&image)?;
+        let mut encoded = [0; 8];
+        let address = Self::encode_uint_le_into(
+            index_addr,
+            &mut encoded,
+            addr_width,
+            "v2 B-tree layout address",
+        )?;
+        self.write_handle
+            .seek(SeekFrom::Start(index.layout_addr_position))?;
+        self.write_handle.write_all(address)?;
+        if let Some((oh_start, oh_check_len)) = index.layout_checksum {
+            self.rewrite_oh_checksum(oh_start, oh_check_len)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rewrite_btree_v2_chunk(
         &mut self,
@@ -257,7 +409,7 @@ impl MutableFile {
         Ok(true)
     }
 
-    fn chunk_unfiltered_byte_len(
+    pub(super) fn chunk_unfiltered_byte_len(
         info: &crate::hl::dataset::DatasetInfo,
         chunk_dims: &[u64],
     ) -> Result<usize> {
@@ -492,10 +644,7 @@ impl MutableFile {
     /// Allocate + encode + write a v2 B-tree leaf node.
     fn append_btree_v2_leaf(&mut self, header: &BTreeV2Header, records: &[Vec<u8>]) -> Result<u64> {
         let leaf = Self::encode_btree_v2_leaf(header, records)?;
-        let addr = self.append_aligned_zeros(leaf.len(), 8)?;
-        self.write_handle.seek(SeekFrom::Start(addr))?;
-        self.write_handle.write_all(&leaf)?;
-        Ok(addr)
+        self.append_btree_v2_image(&leaf)
     }
 
     /// Pure encoder for a v2 B-tree internal node (BTIN magic + separators +
@@ -627,9 +776,33 @@ impl MutableFile {
         children: &[BuiltBTreeV2Node],
     ) -> Result<u64> {
         let node = self.encode_btree_v2_internal(header, node_info, depth, separators, children)?;
-        let addr = self.append_aligned_zeros(node.len(), 8)?;
-        self.write_handle.seek(SeekFrom::Start(addr))?;
-        self.write_handle.write_all(&node)?;
+        self.append_btree_v2_image(&node)
+    }
+
+    fn append_btree_v2_image(&mut self, image: &[u8]) -> Result<u64> {
+        let eof = self.write_handle.seek(SeekFrom::End(0))?;
+        let padding = (8 - eof % 8) % 8;
+        let physical_addr = eof
+            .checked_add(padding)
+            .ok_or_else(|| Error::InvalidFormat("v2 B-tree aligned address overflow".into()))?;
+        let new_eof = physical_addr
+            .checked_add(Self::usize_to_u64(image.len(), "v2 B-tree image size")?)
+            .ok_or_else(|| Error::InvalidFormat("v2 B-tree end address overflow".into()))?;
+        let mut encoded = [0; 8];
+        let encoded = Self::encode_uint_le_into(
+            new_eof,
+            &mut encoded,
+            usize::from(self.superblock.sizeof_addr),
+            "v2 B-tree end address",
+        )?;
+        if encoded.iter().all(|&byte| byte == u8::MAX) {
+            return Err(Error::InvalidFormat(
+                "v2 B-tree end address exceeds file address range".into(),
+            ));
+        }
+        let addr = self.logical_addr_from_physical(physical_addr, "v2 B-tree address")?;
+        self.write_handle.write_all(&[0; 8][..padding as usize])?;
+        self.write_handle.write_all(image)?;
         Ok(addr)
     }
 
@@ -729,10 +902,11 @@ impl MutableFile {
     ) -> Result<()> {
         let sa = usize::from(self.superblock.sizeof_addr);
         let ss = usize::from(self.superblock.sizeof_size);
-        let depth_pos = header_addr
+        let header_pos = self.physical_addr(header_addr, "v2 B-tree header")?;
+        let depth_pos = header_pos
             .checked_add(u64::from(4u8 + 1 + 1 + 4 + 2))
             .ok_or_else(|| Error::InvalidFormat("v2 B-tree header offset overflow".into()))?;
-        let root_addr_pos = header_addr
+        let root_addr_pos = header_pos
             .checked_add(u64::from(4u8 + 1 + 1 + 4 + 2 + 2 + 1 + 1))
             .ok_or_else(|| Error::InvalidFormat("v2 B-tree header offset overflow".into()))?;
         let root_nrecords_pos = root_addr_pos
@@ -761,7 +935,7 @@ impl MutableFile {
         self.write_handle.seek(SeekFrom::Start(total_records_pos))?;
         self.write_uint_le(new_total_records, ss)?;
 
-        let check_len = usize::try_from(checksum_pos - header_addr).map_err(|_| {
+        let check_len = usize::try_from(checksum_pos - header_pos).map_err(|_| {
             Error::InvalidFormat("v2 B-tree header checksum span is too large".into())
         })?;
         let mut guard = self.inner.lock();
@@ -769,11 +943,11 @@ impl MutableFile {
         let mut header_bytes = vec![0u8; check_len];
         guard.reader.read_bytes_into(&mut header_bytes)?;
         drop(guard);
-        let depth_offset = Self::checked_header_relative_offset(depth_pos, header_addr)?;
-        let root_addr_offset = Self::checked_header_relative_offset(root_addr_pos, header_addr)?;
+        let depth_offset = Self::checked_header_relative_offset(depth_pos, header_pos)?;
+        let root_addr_offset = Self::checked_header_relative_offset(root_addr_pos, header_pos)?;
         let root_nrecords_offset =
-            Self::checked_header_relative_offset(root_nrecords_pos, header_addr)?;
-        let total_offset = Self::checked_header_relative_offset(total_records_pos, header_addr)?;
+            Self::checked_header_relative_offset(root_nrecords_pos, header_pos)?;
+        let total_offset = Self::checked_header_relative_offset(total_records_pos, header_pos)?;
         Self::header_window_mut(&mut header_bytes, depth_offset, 2)?
             .copy_from_slice(&new_depth.to_le_bytes());
         Self::header_window_mut(&mut header_bytes, root_addr_offset, sa)?.copy_from_slice(

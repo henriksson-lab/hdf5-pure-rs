@@ -3,6 +3,7 @@ use hdf5_pure_rust::hl::selection::{HyperslabDim, Selection, SliceInfo};
 use hdf5_pure_rust::{
     Dataset, DatasetAccess, Error, File, H5Type, VdsMissingSourcePolicy, VdsView,
 };
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -727,6 +728,81 @@ fn test_virtual_dataset_overlap_slice_uses_later_mapping() {
 }
 
 #[test]
+fn test_virtual_dataset_irregular_hyperslabs_map_in_row_major_order() {
+    let (_guard, _env_guard) = fixture_vds_env();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vds_interleaved_hyperslabs.h5");
+    let generated = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sys, h5py, numpy as np
+from h5py import h5d, h5p, h5s, h5t
+
+def striped_space(first_width, right_start, right_width):
+    space = h5s.create_simple((2, 4))
+    space.select_hyperslab((0, 0), (1, 1), block=(2, first_width))
+    space.select_hyperslab((0, right_start), (1, 1), block=(2, right_width), op=h5s.SELECT_OR)
+    assert not space.is_regular_hyperslab()
+    return space
+
+def create_virtual(f, name, shape, destination, source_name, source):
+    dcpl = h5p.create(h5p.DATASET_CREATE)
+    dcpl.set_fill_value(np.array(-7, dtype="<i4"))
+    dcpl.set_virtual(destination, b".", source_name, source)
+    h5d.create(f.id, name, h5t.STD_I32LE, h5s.create_simple(shape), dcpl=dcpl)
+
+with h5py.File(sys.argv[1], "w", libver=("v110", "v110")) as f:
+    f["source_1d"] = np.arange(10, 16, dtype="<i4")
+    f["source_2d"] = np.arange(8, dtype="<i4").reshape((2, 4))
+    create_virtual(f, b"irregular_source", (6,), h5s.create_simple((6,)),
+                   b"/source_2d", striped_space(2, 3, 1))
+    create_virtual(f, b"irregular_destination", (2, 4), striped_space(2, 3, 1),
+                   b"/source_1d", h5s.create_simple((6,)))
+    create_virtual(f, b"irregular_both", (2, 4), striped_space(1, 2, 2),
+                   b"/source_2d", striped_space(2, 3, 1))
+
+with h5py.File(sys.argv[1], "r") as f:
+    np.testing.assert_array_equal(f["irregular_source"][:], [0, 1, 3, 4, 5, 7])
+    np.testing.assert_array_equal(f["irregular_destination"][:], [[10, 11, -7, 12], [13, 14, -7, 15]])
+    np.testing.assert_array_equal(f["irregular_both"][:], [[0, -7, 1, 3], [4, -7, 5, 7]])
+"#,
+        )
+        .arg(&path)
+        .output()
+        .expect("run h5py VDS fixture generator");
+    assert!(
+        generated.status.success(),
+        "h5py VDS fixture generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let file = File::open(&path).unwrap();
+    for (name, expected) in [
+        ("irregular_source", &[0, 1, 3, 4, 5, 7][..]),
+        ("irregular_destination", &[10, 11, -7, 12, 13, 14, -7, 15]),
+        ("irregular_both", &[0, -7, 1, 3, 4, -7, 5, 7]),
+    ] {
+        let dataset = file.dataset(name).unwrap();
+        let mut values = vec![0; expected.len()];
+        read_into(&dataset, &mut values);
+        assert_eq!(values, expected, "{name}");
+    }
+
+    let dataset = file.dataset("irregular_destination").unwrap();
+    let mut bottom_right = [0; 2];
+    dataset
+        .read_slice_into((1..2, 2..4), &mut bottom_right)
+        .unwrap();
+    assert_eq!(bottom_right, [-7, 15]);
+    let dataset = file.dataset("irregular_both").unwrap();
+    assert_eq!(
+        dataset.read_slice::<i32, _>((1..2, 1..4)).unwrap(),
+        [-7, 5, 7]
+    );
+}
+
+#[test]
 fn test_virtual_dataset_irregular_hyperslab_read() {
     let (_guard, _env_guard) = fixture_vds_env();
     let f = File::open("tests/data/hdf5_ref/vds_irregular_hyperslab.h5").unwrap();
@@ -1039,7 +1115,7 @@ fn test_virtual_dataset_hdf5_vds_prefix_searches_multiple_directories() {
     )
     .unwrap();
 
-    let prefixes = format!("{}:{}", missing_dir.display(), prefixed_dir.display());
+    let prefixes = std::env::join_paths([&missing_dir, &prefixed_dir]).unwrap();
     let _env_guard = EnvVarGuard::set("HDF5_VDS_PREFIX", prefixes);
     let f = File::open(&vds_path).unwrap();
     let ds = f.dataset("vds_all").unwrap();
@@ -1075,6 +1151,108 @@ fn test_virtual_dataset_uses_explicit_access_prefix_directory() {
     read_into_with_access(&ds, &access, &mut vals);
 
     assert_eq!(vals, (0..24).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_virtual_source_search_preserves_subdirectories_and_falls_back() {
+    let (_guard, _env_guard) = fixture_vds_env();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vds/view.h5");
+    let make_fixture = r#"
+import h5py, os, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+for folder, value in [('prop/nested', 11), ('prop', 22), ('env/nested', 33),
+                      ('vds/nested', 44), ('vds', 55)]:
+    target = base / folder
+    target.mkdir(parents=True, exist_ok=True)
+    with h5py.File(target / 'source.h5', 'w') as f:
+        f.create_dataset('data', data=[value], dtype='<i4')
+with h5py.File(base / 'vds/view.h5', 'w', libver=('v110', 'v110')) as f:
+    for name, source in [('relative', 'nested/source.h5'),
+                         ('absolute', str(base / 'gone/source.h5'))]:
+        layout = h5py.VirtualLayout(shape=(1,), dtype='<i4')
+        layout[:] = h5py.VirtualSource(source, 'data', shape=(1,))
+        f.create_virtual_dataset(name, layout)
+with h5py.File(base / 'vds/view.h5') as f:
+    for prefix, expected in [('prop', 11), ('missing', 44)]:
+        access = h5py.h5p.create(h5py.h5p.DATASET_ACCESS)
+        access.set_virtual_prefix(os.fsencode(base / prefix))
+        assert h5py.Dataset(h5py.h5d.open(f.id, b'relative', dapl=access))[:].tolist() == [expected]
+    assert f['absolute'][:].tolist() == [55]
+"#;
+    let generated = std::process::Command::new("python3")
+        .args(["-c", make_fixture])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "libhdf5 source search failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let file = File::open(&path).unwrap();
+    let relative = file.dataset("relative").unwrap();
+    let property = DatasetAccess::new().with_virtual_prefix(dir.path().join("prop"));
+    let missing = DatasetAccess::new().with_virtual_prefix(dir.path().join("missing"));
+    assert_eq!(relative.read_with_access::<i32>(&property).unwrap(), [11]);
+    assert_eq!(relative.read_with_access::<i32>(&missing).unwrap(), [44]);
+    assert_eq!(
+        file.dataset("absolute").unwrap().read::<i32>().unwrap(),
+        [55]
+    );
+
+    #[cfg(unix)]
+    {
+        let alias_dir = dir.path().join("alias");
+        std::fs::create_dir(&alias_dir).unwrap();
+        let alias = alias_dir.join("view.h5");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let reference = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import h5py, sys\nwith h5py.File(sys.argv[1]) as f: assert f['relative'][:].tolist() == [44]",
+            ])
+            .arg(&alias)
+            .output()
+            .unwrap();
+        assert!(
+            reference.status.success(),
+            "libhdf5 resolved-path search failed: {}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        let linked = File::open(alias).unwrap().dataset("relative").unwrap();
+        assert_eq!(linked.read::<i32>().unwrap(), [44]);
+    }
+
+    let check_env = r#"
+import h5py, os, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+with h5py.File(base / 'vds/view.h5') as f:
+    access = h5py.h5p.create(h5py.h5p.DATASET_ACCESS)
+    access.set_virtual_prefix(os.fsencode(base / 'prop'))
+    assert h5py.Dataset(h5py.h5d.open(f.id, b'relative', dapl=access))[:].tolist() == [int(sys.argv[2])]
+"#;
+    for (prefix, expected) in [("env", 33), ("missing", 44)] {
+        let _prefix = EnvVarGuard::set("HDF5_VDS_PREFIX", dir.path().join(prefix));
+        let reference = std::process::Command::new("python3")
+            .args(["-c", check_env])
+            .arg(dir.path())
+            .arg(expected.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            reference.status.success(),
+            "libhdf5 environment prefix search failed: {}",
+            String::from_utf8_lossy(&reference.stderr)
+        );
+        assert_eq!(
+            relative.read_with_access::<i32>(&property).unwrap(),
+            [expected]
+        );
+    }
 }
 
 #[test]

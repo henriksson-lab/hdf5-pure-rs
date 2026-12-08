@@ -145,15 +145,7 @@ impl GlobalHeapCollection {
     /// On-disk image size of this collection, parametrized by the file's
     /// configured size field width.
     pub fn cache_heap_image_len_with_size(&self, sizeof_size: u8) -> Result<usize> {
-        if sizeof_size == 0 || sizeof_size > 8 {
-            return Err(Error::InvalidFormat(
-                "global heap size field width is invalid".into(),
-            ));
-        }
-        let header_len = 8usize
-            .checked_add(usize::from(sizeof_size))
-            .ok_or_else(|| Error::InvalidFormat("global heap header length overflow".into()))?;
-        let object_header_len = header_len;
+        let header_len = aligned_global_heap_header_len(sizeof_size)?;
         let mut len = header_len;
         for (_, data) in &self.objects {
             let padded = data
@@ -162,13 +154,11 @@ impl GlobalHeapCollection {
                 .map(|size| size & !7)
                 .ok_or_else(|| Error::InvalidFormat("global heap object image overflow".into()))?;
             len = len
-                .checked_add(object_header_len)
+                .checked_add(header_len)
                 .and_then(|value| value.checked_add(padded))
                 .ok_or_else(|| Error::InvalidFormat("global heap image length overflow".into()))?;
         }
-        len.checked_add(7)
-            .map(|value| value & !7)
-            .ok_or_else(|| Error::InvalidFormat("global heap image length overflow".into()))
+        Ok(len)
     }
 
     /// Serialize this collection to `out`, using the supplied size-field
@@ -176,11 +166,7 @@ impl GlobalHeapCollection {
     ///
     /// The output buffer is replaced after the full image has been validated.
     pub fn cache_heap_serialize_into(&self, sizeof_size: u8, out: &mut Vec<u8>) -> Result<()> {
-        if sizeof_size == 0 || sizeof_size > 8 {
-            return Err(Error::InvalidFormat(
-                "global heap size field width is invalid".into(),
-            ));
-        }
+        let header_len = aligned_global_heap_header_len(sizeof_size)?;
         let image_len = self.cache_heap_image_len_with_size(sizeof_size)?;
         let mut image = Vec::new();
         image.try_reserve_exact(image_len).map_err(|err| {
@@ -190,6 +176,7 @@ impl GlobalHeapCollection {
         image.push(1);
         image.extend_from_slice(&[0; 3]);
         encode_heap_size(&mut image, 0, sizeof_size, "global heap collection size")?;
+        image.resize(header_len, 0);
 
         for (index, data) in &self.objects {
             if *index == 0 {
@@ -205,6 +192,7 @@ impl GlobalHeapCollection {
                 .map(|size| size & !7)
                 .ok_or_else(|| Error::InvalidFormat("global heap object image overflow".into()))?;
 
+            let object_start = image.len();
             image.extend_from_slice(
                 &u16::try_from(*index)
                     .map_err(|_| {
@@ -220,6 +208,7 @@ impl GlobalHeapCollection {
                 sizeof_size,
                 "global heap object size",
             )?;
+            image.resize(object_start + header_len, 0);
             image.extend_from_slice(data);
             let padded_end = image
                 .len()
@@ -227,13 +216,6 @@ impl GlobalHeapCollection {
                 .ok_or_else(|| Error::InvalidFormat("global heap object image overflow".into()))?;
             image.resize(padded_end, 0);
         }
-
-        let padded_collection_len = image
-            .len()
-            .checked_add(7)
-            .map(|value| value & !7)
-            .ok_or_else(|| Error::InvalidFormat("global heap collection size overflow".into()))?;
-        image.resize(padded_collection_len, 0);
 
         let collection_size = u64::try_from(image.len())
             .map_err(|_| Error::InvalidFormat("global heap collection size exceeds u64".into()))?;
@@ -339,9 +321,7 @@ impl GlobalHeapCollection {
 
         // Collection size (includes header)
         let collection_size = reader.read_length()?;
-        let header_len = 8u64
-            .checked_add(u64::from(reader.sizeof_size()))
-            .ok_or_else(|| Error::InvalidFormat("global heap header length overflow".into()))?;
+        let header_len = aligned_global_heap_header_len(reader.sizeof_size())? as u64;
         if collection_size < header_len {
             return Err(Error::InvalidFormat(
                 "global heap collection is smaller than its header".into(),
@@ -351,6 +331,14 @@ impl GlobalHeapCollection {
             return Err(Error::InvalidFormat(
                 "global heap collection size is not 8-byte aligned".into(),
             ));
+        }
+        let packed_len = 8 + u64::from(reader.sizeof_size());
+        if packed_len != header_len {
+            let selected_len =
+                narrow_global_heap_layout(reader, addr, collection_size, packed_len, header_len)?;
+            reader.seek(addr.checked_add(selected_len).ok_or_else(|| {
+                Error::InvalidFormat("global heap header address overflow".into())
+            })?)?;
         }
         Ok(GlobalHeapHeader {
             addr,
@@ -370,11 +358,7 @@ impl GlobalHeapCollection {
             .addr
             .checked_add(header.collection_size)
             .ok_or_else(|| Error::InvalidFormat("global heap collection size overflow".into()))?;
-        let object_header_len = 8u64
-            .checked_add(u64::from(reader.sizeof_size()))
-            .ok_or_else(|| {
-                Error::InvalidFormat("global heap object header size overflow".into())
-            })?;
+        let object_header_len = global_heap_entry_width(reader, header)?;
         let file_len = reader.len()?;
         let mut pos = reader.position()?;
 
@@ -433,6 +417,9 @@ impl GlobalHeapCollection {
 
             let mut data = Vec::new();
             resize_heap_object_buffer(&mut data, obj_len)?;
+            if object_header_len != 8 + u64::from(reader.sizeof_size()) {
+                reader.seek(data_pos)?;
+            }
             reader.read_bytes_into(&mut data)?;
             objects.push((index, data));
 
@@ -461,6 +448,134 @@ impl GlobalHeapCollection {
             .iter()
             .map(|(index, data)| (*index, data.as_slice()))
     }
+}
+
+pub(crate) fn aligned_global_heap_header_len(sizeof_size: u8) -> Result<usize> {
+    if sizeof_size == 0 || sizeof_size > 8 {
+        return Err(Error::InvalidFormat(
+            "global heap size field width is invalid".into(),
+        ));
+    }
+    Ok((8 + usize::from(sizeof_size)).next_multiple_of(8))
+}
+
+fn max_global_heap_collection_size(sizeof_size: u8) -> Result<usize> {
+    aligned_global_heap_header_len(sizeof_size)?;
+    let encoded_max = u64::MAX >> (64 - usize::from(sizeof_size) * 8);
+    let host_max = usize::try_from(encoded_max).unwrap_or(usize::MAX);
+    Ok(host_max.min(isize::MAX as usize) & !7)
+}
+
+pub(crate) fn global_heap_collection_size(used: usize, sizeof_size: u8) -> Result<usize> {
+    const MIN_COLLECTION_SIZE: usize = 4096;
+    let max = max_global_heap_collection_size(sizeof_size)?;
+    let used = used.max(MIN_COLLECTION_SIZE);
+    let aligned = used
+        .checked_next_multiple_of(8)
+        .filter(|&size| size <= max)
+        .ok_or_else(|| {
+            Error::InvalidFormat(format!(
+                "global heap collection size {used} does not fit in {sizeof_size} bytes"
+            ))
+        })?;
+    // Keep page-sized allocations where they fit. Native heaps only require
+    // eight-byte alignment once the minimum collection size is satisfied.
+    Ok(used
+        .checked_next_multiple_of(MIN_COLLECTION_SIZE)
+        .filter(|&size| size <= max)
+        .unwrap_or(aligned))
+}
+
+pub(crate) fn global_heap_collection_repeat_limit(
+    payload_len: usize,
+    sizeof_size: u8,
+) -> Result<usize> {
+    let header = aligned_global_heap_header_len(sizeof_size)?;
+    let object = payload_len
+        .checked_next_multiple_of(8)
+        .and_then(|len| len.checked_add(header))
+        .ok_or_else(|| Error::InvalidFormat("global heap object size overflow".into()))?;
+    let used = header
+        .checked_add(object)
+        .ok_or_else(|| Error::InvalidFormat("global heap collection size overflow".into()))?;
+    global_heap_collection_size(used, sizeof_size)?;
+    let max = max_global_heap_collection_size(sizeof_size)?;
+    Ok(((max - header) / object).min(usize::from(u16::MAX)))
+}
+
+fn global_heap_entry_width<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header: &GlobalHeapHeader,
+) -> Result<u64> {
+    let aligned = aligned_global_heap_header_len(reader.sizeof_size())? as u64;
+    let packed = 8 + u64::from(reader.sizeof_size());
+    let start = reader.position()?.checked_sub(header.addr);
+    if start == Some(packed) {
+        Ok(packed)
+    } else {
+        Ok(aligned)
+    }
+}
+
+fn narrow_global_heap_layout<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    addr: u64,
+    collection_size: u64,
+    packed: u64,
+    aligned: u64,
+) -> Result<u64> {
+    let mut pad = [0; 8];
+    let pad = &mut pad[..(aligned - packed) as usize];
+    reader.read_bytes_into(pad)?;
+    if pad.iter().all(|&byte| byte == 0) {
+        return Ok(aligned);
+    }
+
+    // Older versions of this crate put the first object where libhdf5
+    // places alignment padding. Prefer any coherent native collection.
+    let end = addr
+        .checked_add(collection_size)
+        .ok_or_else(|| Error::InvalidFormat("global heap collection size overflow".into()))?;
+    if end <= reader.len()?
+        && !probe_heap_records(reader, addr + aligned, end, aligned, false)?
+        && probe_heap_records(reader, addr + packed, end, packed, true)?
+    {
+        return Ok(packed);
+    }
+    Ok(aligned)
+}
+
+fn probe_heap_records<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    mut pos: u64,
+    end: u64,
+    width: u64,
+    legacy: bool,
+) -> Result<bool> {
+    while end - pos >= width {
+        reader.seek(pos)?;
+        let index = reader.read_u16()?;
+        let refs = reader.read_u16()?;
+        let reserved = reader.read_u32()?;
+        let size = reader.read_length()?;
+        if legacy && (refs != 0 || reserved != 0) {
+            return Ok(false);
+        }
+        let next = if index == 0 {
+            if size < width || (!legacy && !size.is_multiple_of(8)) {
+                return Ok(false);
+            }
+            pos.checked_add(size).filter(|&next| !legacy || next == end)
+        } else {
+            size.checked_add(7)
+                .and_then(|size| (pos + width).checked_add(size & !7))
+        };
+        let Some(next) = next.filter(|&next| next <= end) else {
+            return Ok(false);
+        };
+        pos = next;
+    }
+    Ok(true)
 }
 
 /// Convert a heap-encoded object size into a `usize`, rejecting values
@@ -614,18 +729,19 @@ struct CachedGlobalHeapCollection {
 impl CachedGlobalHeapCollection {
     fn read_at<R: Read + Seek>(reader: &mut HdfReader<R>, addr: u64) -> Result<Self> {
         let header = GlobalHeapCollection::decode_header(reader, addr)?;
+        let header_len = heap_object_len(
+            global_heap_entry_width(reader, &header)?,
+            "global heap header length",
+        )?;
         let image_len = heap_object_len(header.collection_size, "global heap collection size")?;
         let mut image = vec![0u8; image_len];
         reader.seek(addr)?;
         reader.read_bytes_into(&mut image)?;
-        Self::from_image(image, reader.sizeof_size())
+        Self::from_image(image, reader.sizeof_size(), header_len)
     }
 
-    fn from_image(image: Vec<u8>, sizeof_size: u8) -> Result<Self> {
+    fn from_image(image: Vec<u8>, sizeof_size: u8, header_len: usize) -> Result<Self> {
         let sizeof_size = usize::from(sizeof_size);
-        let header_len = 8usize
-            .checked_add(sizeof_size)
-            .ok_or_else(|| Error::InvalidFormat("global heap header length overflow".into()))?;
         let object_header_len = header_len;
         if image.len() < header_len {
             return Err(Error::InvalidFormat(
@@ -744,15 +860,24 @@ impl GlobalHeapObjectCache {
             })
     }
 
+    /// Borrow the payload from the cache after reading the collection if needed.
+    pub(crate) fn read_object_bytes<R: Read + Seek>(
+        &mut self,
+        reader: &mut HdfReader<R>,
+        gh_ref: &GlobalHeapRef,
+    ) -> Result<&[u8]> {
+        let data = self.object_data(reader, gh_ref)?;
+        trace_global_heap_deref(gh_ref, data);
+        Ok(data)
+    }
+
     pub fn visit_object<R: Read + Seek, T>(
         &mut self,
         reader: &mut HdfReader<R>,
         gh_ref: &GlobalHeapRef,
         visitor: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
-        let data = self.object_data(reader, gh_ref)?;
-        trace_global_heap_deref(gh_ref, data);
-        visitor(data)
+        visitor(self.read_object_bytes(reader, gh_ref)?)
     }
 }
 
@@ -784,14 +909,10 @@ fn read_global_heap_object_from_decoded_header_into<R: Read + Seek>(
         .addr
         .checked_add(header.collection_size)
         .ok_or_else(|| Error::InvalidFormat("global heap collection size overflow".into()))?;
+    let object_header_len = global_heap_entry_width(reader, header)?;
 
     while reader.position()? < data_end {
         let pos = reader.position()?;
-        let object_header_len = 8u64
-            .checked_add(u64::from(reader.sizeof_size()))
-            .ok_or_else(|| {
-                Error::InvalidFormat("global heap object header size overflow".into())
-            })?;
         let min_entry_end = pos.checked_add(object_header_len).ok_or_else(|| {
             Error::InvalidFormat("global heap object header offset overflow".into())
         })?;
@@ -825,7 +946,7 @@ fn read_global_heap_object_from_decoded_header_into<R: Read + Seek>(
             .checked_add(7)
             .map(|size| size & !7)
             .ok_or_else(|| Error::InvalidFormat("global heap object size overflow".into()))?;
-        let data_pos = reader.position()?;
+        let data_pos = min_entry_end;
         let next_pos = data_pos
             .checked_add(padded)
             .ok_or_else(|| Error::InvalidFormat("global heap object offset overflow".into()))?;
@@ -845,6 +966,9 @@ fn read_global_heap_object_from_decoded_header_into<R: Read + Seek>(
                 ));
             }
             resize_heap_object_buffer(out, obj_len)?;
+            if object_header_len != 8 + u64::from(reader.sizeof_size()) {
+                reader.seek(data_pos)?;
+            }
             reader.read_bytes_into(out)?;
             return Ok(());
         }
@@ -875,6 +999,7 @@ fn trace_global_heap_deref(_gh_ref: &GlobalHeapRef, _data: &[u8]) {}
 #[cfg(test)]
 mod tests {
     use super::{
+        global_heap_collection_repeat_limit, global_heap_collection_size,
         read_global_heap_object_into, read_global_heap_objects_batched,
         read_global_heap_objects_batched_into, visit_global_heap_object, GlobalHeapCollection,
         GlobalHeapRef,
@@ -882,6 +1007,21 @@ mod tests {
     use crate::error::Error;
     use crate::io::reader::HdfReader;
     use std::io::Cursor;
+
+    #[test]
+    fn narrow_heap_batches_use_the_encoded_size_and_object_index_limits() {
+        assert_eq!(global_heap_collection_size(64, 2).unwrap(), 4096);
+        assert_eq!(global_heap_collection_size(62_032, 2).unwrap(), 62_032);
+        assert_eq!(global_heap_collection_size(65_528, 2).unwrap(), 65_528);
+        assert!(global_heap_collection_size(65_529, 2).is_err());
+        assert_eq!(global_heap_collection_repeat_limit(5200, 2).unwrap(), 12);
+        assert_eq!(global_heap_collection_repeat_limit(62_000, 2).unwrap(), 1);
+        assert!(global_heap_collection_repeat_limit(65_500, 2).is_err());
+        assert_eq!(
+            global_heap_collection_repeat_limit(8, 8).unwrap(),
+            usize::from(u16::MAX)
+        );
+    }
 
     fn heap_with_size(collection_size: u64) -> Vec<u8> {
         let mut heap = b"GCOL".to_vec();
@@ -988,12 +1128,16 @@ mod tests {
         let object_size = 4u64 * 1024 * 1024 * 1024 + 8;
         let collection_size = 16 + 16 + object_size;
         let image = heap_with_declared_object(collection_size, object_size);
+        let expected = if usize::try_from(object_size).is_ok() {
+            "global heap object data extends past end of file"
+        } else {
+            "global heap object size does not fit in usize"
+        };
 
         let mut reader = HdfReader::new(Cursor::new(image.clone()));
         let err = GlobalHeapCollection::read_at(&mut reader, 0).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("global heap object data extends past end of file"),
+            err.to_string().contains(expected),
             "unexpected error: {err}"
         );
 
@@ -1009,8 +1153,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.to_string()
-                .contains("global heap object data extends past end of file"),
+            err.to_string().contains(expected),
             "unexpected error: {err}"
         );
         assert_eq!(out, b"unchanged");

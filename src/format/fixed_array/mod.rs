@@ -38,6 +38,13 @@ pub struct FixedArrayElementLocation {
     pub checksum_addr: u64,
 }
 
+pub(crate) struct UninitializedFixedArrayPage {
+    pub(crate) prefix_addr: u64,
+    pub(crate) prefix_len: usize,
+    pub(crate) bitmap_byte: usize,
+    pub(crate) bitmap_mask: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixedArray {
     elements: Vec<FixedArrayElement>,
@@ -312,6 +319,17 @@ pub fn read_fixed_array_chunks_into<R: Read + Seek>(
     dblock::read_data_block_into(reader, addr, &header, filtered, chunk_size_len, elements)
 }
 
+pub(crate) fn fixed_array_stored_element_count<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    addr: u64,
+) -> Result<usize> {
+    let header = read_header(reader, addr)?;
+    if is_undef_addr(header.data_block_addr) {
+        return Ok(0);
+    }
+    usize_from_u64(header.elements, "fixed array element count")
+}
+
 /// Visit each decoded chunk record in a fixed array.
 pub fn visit_fixed_array_chunks<R, F>(
     reader: &mut HdfReader<R>,
@@ -371,6 +389,26 @@ pub fn locate_fixed_array_element_with_checksum<R: Read + Seek>(
     chunk_size_len: usize,
     element_index: usize,
 ) -> Result<FixedArrayElementLocation> {
+    let (location, vacant_page) =
+        locate_fixed_array_slot(reader, addr, filtered, chunk_size_len, element_index)?;
+    if vacant_page.is_some() {
+        return Err(Error::Unsupported(
+            "cannot update uninitialized fixed-array chunk page".into(),
+        ));
+    }
+    Ok(location)
+}
+
+pub(crate) fn locate_fixed_array_slot<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    addr: u64,
+    filtered: bool,
+    chunk_size_len: usize,
+    element_index: usize,
+) -> Result<(
+    FixedArrayElementLocation,
+    Option<UninitializedFixedArrayPage>,
+)> {
     let header = read_header(reader, addr)?;
     let expected_class = if filtered { 1 } else { 0 };
     if header.class_id != expected_class {
@@ -422,27 +460,16 @@ pub fn locate_fixed_array_element_with_checksum<R: Read + Seek>(
     )?;
 
     if element_count > page_elements {
-        reader.seek(checked_u64_add(
-            header.data_block_addr,
-            u64_from_usize(data_prefix_size, "fixed array data block prefix size")?,
-            "fixed array data block page-init address",
-        )?)?;
-        let pages = element_count.div_ceil(page_elements);
-        let page_init_size = pages.div_ceil(8);
-        let mut page_init = vec![0; page_init_size];
-        reader.read_bytes_into(&mut page_init)?;
+        let prefix =
+            dblock::decode_data_block_prefix(reader, addr, &header, filtered, chunk_size_len)?;
         let page_index = element_index / page_elements;
-        if !bit_is_set(&page_init, page_index) {
-            return Err(Error::Unsupported(
-                "cannot update uninitialized fixed-array chunk page".into(),
-            ));
-        }
-        let prefix_size = checked_usize_add(
-            data_prefix_size,
-            page_init_size,
-            "fixed array data block prefix size",
-        )
-        .and_then(|value| checked_usize_add(value, 4, "fixed array data block prefix size"))?;
+        let vacant_page =
+            (!bit_is_set(&prefix.page_init, page_index)).then_some(UninitializedFixedArrayPage {
+                prefix_addr: header.data_block_addr,
+                prefix_len: prefix.prefix_size,
+                bitmap_byte: data_prefix_size + page_index / 8,
+                bitmap_mask: 0x80 >> (page_index % 8),
+            });
         let within_page = element_index % page_elements;
         let page_payload = dblock::dblk_page_payload_len(
             element_count,
@@ -458,7 +485,7 @@ pub fn locate_fixed_array_element_with_checksum<R: Read + Seek>(
             "fixed array data block element offset",
         )?;
         let page_addr_offset = checked_usize_add(
-            prefix_size,
+            prefix.prefix_size,
             page_offset,
             "fixed array data block page offset",
         )?;
@@ -482,12 +509,15 @@ pub fn locate_fixed_array_element_with_checksum<R: Read + Seek>(
             u64_from_usize(page_payload, "fixed array data block page checksum offset")?,
             "fixed array data block page checksum address",
         )?;
-        Ok(FixedArrayElementLocation {
-            element_addr,
-            checksum_start: page_addr,
-            checksum_len: page_payload,
-            checksum_addr,
-        })
+        Ok((
+            FixedArrayElementLocation {
+                element_addr,
+                checksum_start: page_addr,
+                checksum_len: page_payload,
+                checksum_addr,
+            },
+            vacant_page,
+        ))
     } else {
         let element_offset = checked_usize_mul(
             element_index,
@@ -519,12 +549,15 @@ pub fn locate_fixed_array_element_with_checksum<R: Read + Seek>(
             u64_from_usize(checksum_offset, "fixed array data block checksum offset")?,
             "fixed array data block checksum address",
         )?;
-        Ok(FixedArrayElementLocation {
-            element_addr,
-            checksum_start: header.data_block_addr,
-            checksum_len: checksum_offset,
-            checksum_addr,
-        })
+        Ok((
+            FixedArrayElementLocation {
+                element_addr,
+                checksum_start: header.data_block_addr,
+                checksum_len: checksum_offset,
+                checksum_addr,
+            },
+            None,
+        ))
     }
 }
 

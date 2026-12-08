@@ -1,9 +1,7 @@
-use hdf5_pure_rust::format::checksum::checksum_metadata;
 use hdf5_pure_rust::format::messages::data_layout::ChunkIndexType;
 use hdf5_pure_rust::{Dataset, File, H5Type, MutableFile, Result, WritableFile};
 
 const V0_BASE_ADDR_OFFSET: usize = 24;
-const V2_BASE_ADDR_OFFSET: usize = 12;
 const USERBLOCK_SIZE: usize = 512;
 
 fn dataset_shape_into(ds: &Dataset, shape: &mut Vec<u64>) -> Result<()> {
@@ -54,36 +52,22 @@ fn assert_h5py_script(path: &std::path::Path, script: &str, context: &str) {
     }
 }
 
-fn assert_logical_eoa_matches_file_len(path: &std::path::Path) {
+fn assert_eoa_matches_file_len(path: &std::path::Path) {
     let f = File::open(path).unwrap();
     let physical_len = std::fs::metadata(path).unwrap().len();
-    assert_eq!(f.eoa(), physical_len - f.userblock());
+    assert_eq!(f.eoa(), physical_len);
 }
 
 fn copy_v0_fixture_with_userblock(src: &str, dst: &std::path::Path) {
     let mut original = std::fs::read(src).unwrap();
     original[V0_BASE_ADDR_OFFSET..V0_BASE_ADDR_OFFSET + 8]
         .copy_from_slice(&(USERBLOCK_SIZE as u64).to_le_bytes());
+    let eof_offset = V0_BASE_ADDR_OFFSET + 16;
+    let eof = u64::from_le_bytes(original[eof_offset..eof_offset + 8].try_into().unwrap());
+    original[eof_offset..eof_offset + 8]
+        .copy_from_slice(&(eof + USERBLOCK_SIZE as u64).to_le_bytes());
     let mut with_userblock = vec![0u8; USERBLOCK_SIZE];
     with_userblock[..b"resize test userblock\0".len()].copy_from_slice(b"resize test userblock\0");
-    with_userblock.extend_from_slice(&original);
-    std::fs::write(dst, with_userblock).unwrap();
-}
-
-fn copy_v2_v3_fixture_with_userblock(src: &str, dst: &std::path::Path) {
-    let mut original = std::fs::read(src).unwrap();
-    assert!(original[8] >= 2, "expected a v2/v3 superblock fixture");
-    let sizeof_addr = usize::from(original[9]);
-    let checksum_offset = V2_BASE_ADDR_OFFSET + 4 * sizeof_addr;
-    let encoded_base = (USERBLOCK_SIZE as u64).to_le_bytes();
-    original[V2_BASE_ADDR_OFFSET..V2_BASE_ADDR_OFFSET + sizeof_addr]
-        .copy_from_slice(&encoded_base[..sizeof_addr]);
-    let checksum = checksum_metadata(&original[..checksum_offset]);
-    original[checksum_offset..checksum_offset + 4].copy_from_slice(&checksum.to_le_bytes());
-
-    let mut with_userblock = vec![0u8; USERBLOCK_SIZE];
-    with_userblock[..b"resize test modern userblock\0".len()]
-        .copy_from_slice(b"resize test modern userblock\0");
     with_userblock.extend_from_slice(&original);
     std::fs::write(dst, with_userblock).unwrap();
 }
@@ -489,7 +473,7 @@ fn test_resize_then_write_appended_chunk() {
         assert_eq!(vals, (0..15).collect::<Vec<_>>());
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "data", "resized fixed-array appended chunk file");
     assert_h5py_script(
         &path,
@@ -553,7 +537,7 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
         assert_eq!(vals, (0..15).collect::<Vec<_>>());
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "data",
@@ -638,7 +622,7 @@ fn test_resize_btree_v2_shrink_then_grow_does_not_reexpose_pruned_chunks() {
         );
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "data", "B-tree v2 shrink-grow pruned file");
     assert_h5py_script(
         &path,
@@ -689,7 +673,7 @@ fn test_resize_btree_v2_partial_shrink_then_grow_scrubs_boundary_chunk_tail() {
         );
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "data", "B-tree v2 partial shrink-grow scrubbed file");
     assert_h5py_script(
         &path,
@@ -728,7 +712,7 @@ fn test_resize_2d_btree_v2_partial_shrink_then_grow_scrubs_boundary_chunk_tail()
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "btree_v2",
@@ -779,7 +763,7 @@ fn test_resize_fixed_array_partial_shrink_then_grow_scrubs_boundary_chunk_tail()
         assert_eq!(vals, vec![0, 1, 2, 3, 4, 5, 6, -7, -7, -7]);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "data",
@@ -792,6 +776,56 @@ fn test_resize_fixed_array_partial_shrink_then_grow_scrubs_boundary_chunk_tail()
          assert d.chunks == (5,)\n\
          assert d[:].tolist() == [0, 1, 2, 3, 4, 5, 6, -7, -7, -7]",
         "fixed-array partial shrink-grow scrubbed file",
+    );
+}
+
+#[test]
+fn test_resize_sparse_boundary_keeps_unallocated_chunks_sparse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse_boundary.h5");
+    let source = r#"
+import h5py, sys
+with h5py.File(sys.argv[1], 'w', libver='latest') as f:
+    d = f.create_dataset('data', (8, 8), maxshape=(8, 8), chunks=(4, 4), dtype='<i4', fillvalue=-7)
+    d[:4, :4] = 42
+    assert d.id.get_num_chunks() == 1
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-c", source])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "h5py fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        file.resize_dataset("data", &[5, 8]).unwrap();
+        file.resize_dataset("data", &[8, 8]).unwrap();
+    }
+
+    let dataset = File::open(&path).unwrap().dataset("data").unwrap();
+    assert_eq!(dataset.num_chunks().unwrap(), 1);
+    let expected: Vec<i32> = (0..64)
+        .map(|index| {
+            if index / 8 < 4 && index % 8 < 4 {
+                42
+            } else {
+                -7
+            }
+        })
+        .collect();
+    assert_eq!(dataset.read::<i32>().unwrap(), expected);
+    assert_h5py_script(
+        &path,
+        "d = f['data']\n\
+         assert d.id.get_num_chunks() == 1\n\
+         assert (d[:4, :4] == 42).all()\n\
+         assert (d[4:, :] == -7).all()",
+        "shrunken sparse boundary",
     );
 }
 
@@ -832,7 +866,7 @@ fn test_resize_extensible_array_partial_shrink_then_grow_scrubs_boundary_chunk_t
         assert_eq!(vals, vec![0, 1, 2, 3, 4, 5, 6, -7, -7]);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "data",
@@ -880,7 +914,7 @@ fn test_resize_v1_btree_partial_shrink_then_grow_scrubs_boundary_chunk_tail() {
         assert_eq!(&vals[320..325], &[320, 321, -1, -1, -1]);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "btree_v1_full_leaf_gap",
@@ -928,7 +962,7 @@ fn test_resize_v1_btree_userblock_partial_shrink_scrubs_without_corrupting_prefi
     dataset_read_into(&ds, &mut vals).unwrap();
     assert_eq!(&vals[..320], &(0..320).collect::<Vec<_>>());
     assert_eq!(&vals[320..325], &[320, 321, -1, -1, -1]);
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
 }
 
 #[test]
@@ -953,10 +987,222 @@ fn test_resize_v1_btree_userblock_chunk_boundary_updates_dataspace_only() {
     dataset_read_into(&ds, &mut vals).unwrap();
     assert_eq!(vals, (0..320).collect::<Vec<_>>());
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     // This synthetic userblock fixture is made by shifting the v0 superblock
     // only. libhdf5 can inspect its headers but cannot read its raw chunk data,
     // so this test verifies the in-place dataspace rewrite with the pure reader.
+}
+
+#[test]
+fn test_resize_v1_btree_prunes_interleaved_and_empty_subtrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1_prune_subtrees.h5");
+    let generated = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sys, h5py, numpy as np
+
+with h5py.File(sys.argv[1], "w", libver="earliest", userblock_size=512) as f:
+    data = f.create_dataset("data", data=np.arange(66 * 66, dtype="<i4").reshape((66, 66)),
+                            chunks=(1, 1), maxshape=(None, None), fillvalue=-7, compression="gzip")
+    f["alias"] = data
+    f.create_dataset("empty", data=np.arange(4, dtype="<i4"),
+                     chunks=(1,), maxshape=(None,), fillvalue=-7)
+with open(sys.argv[1], "rb+") as f:
+    f.write(b"v1 prune userblock")
+"#,
+        )
+        .arg(&path)
+        .output()
+        .expect("run h5py fixture generator");
+    assert!(
+        generated.status.success(),
+        "h5py fixture generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let (data_root, empty_root, alias_addr) = {
+        let file = File::open(&path).unwrap();
+        let data = file.dataset("data").unwrap();
+        let empty = file.dataset("empty").unwrap();
+        (
+            data.info().unwrap().layout.chunk_index_addr.unwrap(),
+            empty.info().unwrap().layout.chunk_index_addr.unwrap(),
+            file.dataset("alias").unwrap().addr(),
+        )
+    };
+    let before = std::fs::read(&path).unwrap();
+    let data_pos = USERBLOCK_SIZE + usize::try_from(data_root).unwrap();
+    assert_eq!(&before[data_pos..data_pos + 4], b"TREE");
+    assert!(before[data_pos + 5] >= 2, "expected a multilevel v1 B-tree");
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        file.resize_dataset("data", &[60, 1]).unwrap();
+        file.resize_dataset("data", &[66, 66]).unwrap();
+        file.resize_dataset("empty", &[0]).unwrap();
+        file.resize_dataset("empty", &[4]).unwrap();
+    }
+
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(&before[..USERBLOCK_SIZE], &after[..USERBLOCK_SIZE]);
+    let empty_pos = USERBLOCK_SIZE + usize::try_from(empty_root).unwrap();
+    assert_eq!(&after[empty_pos..empty_pos + 8], b"TREE\x01\x00\x00\x00");
+    let file = File::open(&path).unwrap();
+    let data = file.dataset("alias").unwrap();
+    let empty = file.dataset("empty").unwrap();
+    assert_eq!(data.addr(), alias_addr);
+    assert_eq!(
+        data.info().unwrap().layout.chunk_index_addr,
+        Some(data_root)
+    );
+    assert_eq!(
+        empty.info().unwrap().layout.chunk_index_addr,
+        Some(empty_root)
+    );
+    assert_eq!(data.num_chunks().unwrap(), 60);
+    assert_eq!(empty.num_chunks().unwrap(), 0);
+    let mut expected = vec![-7; 66 * 66];
+    for row in 0..60 {
+        expected[row * 66] = i32::try_from(row * 66).unwrap();
+    }
+    assert_eq!(data.read::<i32>().unwrap(), expected);
+    assert_eq!(empty.read::<i32>().unwrap(), [-7; 4]);
+    drop(file);
+
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    file.write_chunk("data", &[0, 0], &901_i32.to_le_bytes())
+        .unwrap();
+    file.write_chunk("empty", &[3], &902_i32.to_le_bytes())
+        .unwrap();
+    drop(file);
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() > after.len());
+    assert_eq!(&bytes[..USERBLOCK_SIZE], &before[..USERBLOCK_SIZE]);
+    let file = File::open(&path).unwrap();
+    assert_eq!(file.eoa(), bytes.len() as u64);
+    let data = file.dataset("alias").unwrap();
+    assert_eq!(
+        data.info().unwrap().layout.chunk_index_addr,
+        Some(data_root)
+    );
+    assert_eq!(data.num_chunks().unwrap(), 60);
+    expected[0] = 901;
+    assert_eq!(data.read::<i32>().unwrap(), expected);
+    let empty = file.dataset("empty").unwrap();
+    assert_eq!(
+        empty.info().unwrap().layout.chunk_index_addr,
+        Some(empty_root)
+    );
+    assert_eq!(empty.num_chunks().unwrap(), 1);
+    assert_eq!(empty.read::<i32>().unwrap(), [-7, -7, -7, 902]);
+    assert_h5py_script(
+        &path,
+        "import numpy as np\n\
+         data = f['data']\n\
+         assert data.id == f['alias'].id\n\
+         assert data.id.get_num_chunks() == 60\n\
+         expected = np.full((66, 66), -7)\n\
+         expected[:60, 0] = np.arange(60) * 66\n\
+         expected[0, 0] = 901\n\
+         np.testing.assert_array_equal(data[:], expected)\n\
+         assert f['empty'].id.get_num_chunks() == 1\n\
+         np.testing.assert_array_equal(f['empty'][:], [-7, -7, -7, 902])",
+        "v1 B-tree pruning and writes with a userblock",
+    );
+}
+
+#[test]
+fn test_resize_implicit_matches_hdf5_for_alloc_ifset_and_never_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("implicit_resize.h5");
+    let generated = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sys, h5py, numpy as np
+from h5py import h5d, h5p, h5s, h5t
+
+with h5py.File(sys.argv[1], "w", libver=("v110", "v110"), userblock_size=512) as f:
+    for policy, mode in [
+        ("alloc", h5d.FILL_TIME_ALLOC),
+        ("ifset", h5d.FILL_TIME_IFSET),
+        ("never", h5d.FILL_TIME_NEVER),
+    ]:
+        dcpl = h5p.create(h5p.DATASET_CREATE)
+        dcpl.set_chunk((2, 2))
+        dcpl.set_alloc_time(h5d.ALLOC_TIME_EARLY)
+        dcpl.set_fill_value(np.array(-7, dtype="<i4"))
+        dcpl.set_fill_time(mode)
+        for prefix in ("rust", "reference"):
+            name = (prefix + "_" + policy).encode()
+            space = h5s.create_simple((4, 6), (6, 8))
+            dataset = h5py.Dataset(h5d.create(f.id, name, h5t.STD_I32LE, space, dcpl=dcpl))
+            dataset[:] = np.arange(24, dtype="<i4").reshape((4, 6))
+with h5py.File(sys.argv[1], "r+") as f:
+    for policy in ("alloc", "ifset", "never"):
+        dataset = f["reference_" + policy]
+        dataset.resize((3, 3))
+        dataset.resize((5, 7))
+with open(sys.argv[1], "rb+") as f:
+    f.write(b"implicit resize userblock")
+"#,
+        )
+        .arg(&path)
+        .output()
+        .expect("run h5py fixture generator");
+    assert!(
+        generated.status.success(),
+        "h5py fixture generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let prefix = std::fs::read(&path).unwrap()[..USERBLOCK_SIZE].to_vec();
+    let size = std::fs::metadata(&path).unwrap().len();
+    let policies = ["alloc", "ifset", "never"];
+    let mut addresses = Vec::new();
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        for policy in policies {
+            let name = format!("rust_{policy}");
+            let layout = file.dataset(&name).unwrap().info().unwrap().layout;
+            assert_eq!(layout.chunk_index_type, Some(ChunkIndexType::Implicit));
+            addresses.push(layout.chunk_index_addr);
+            file.resize_dataset(&name, &[3, 3]).unwrap();
+            file.resize_dataset(&name, &[5, 7]).unwrap();
+        }
+    }
+
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+    assert_eq!(&std::fs::read(&path).unwrap()[..USERBLOCK_SIZE], prefix);
+    let file = File::open(&path).unwrap();
+    for (policy, address) in policies.into_iter().zip(addresses) {
+        let data = file.dataset(&format!("rust_{policy}")).unwrap();
+        let reference = file.dataset(&format!("reference_{policy}")).unwrap();
+        assert_eq!(data.info().unwrap().layout.chunk_index_addr, address);
+        assert_eq!(data.shape().unwrap(), [5, 7]);
+        let values = data.read::<i32>().unwrap();
+        assert_eq!(values, reference.read::<i32>().unwrap(), "{policy}");
+        assert_eq!(&values[..4], &[0, 1, 2, -7]);
+        assert_eq!(
+            &values[4..6],
+            if policy == "never" {
+                &[4, 5]
+            } else {
+                &[-7, -7]
+            }
+        );
+    }
+    assert_h5py_script(
+        &path,
+        "import numpy as np\n\
+         for mode in ('alloc', 'ifset', 'never'):\n    \
+             np.testing.assert_array_equal(f['rust_' + mode][:], f['reference_' + mode][:])",
+        "implicit resize across allocation fill policies",
+    );
 }
 
 #[test]
@@ -1037,7 +1283,7 @@ fn test_write_chunk_replaces_existing_chunk() {
         assert_eq!(vals, vec![0, 1, 2, 3, 4, 100, 101, 102, 103, 104]);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "data", "simple replaced chunk file");
     assert_h5py_script(
         &path,
@@ -1089,7 +1335,7 @@ fn test_write_chunk_splits_full_v1_btree_leaf() {
         assert_eq!(vals, (0..325).collect::<Vec<_>>());
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "btree_v1_full_leaf_gap", "split v1 B-tree file");
     assert_h5py_script(
         &path,
@@ -1166,42 +1412,7 @@ fn test_write_chunk_updates_v0_userblock_v1_btree_without_corrupting_prefix() {
         dataset_read_into(&ds, &mut vals).unwrap();
         assert_eq!(vals, (0..325).collect::<Vec<_>>());
     }
-    assert_logical_eoa_matches_file_len(&path);
-}
-
-#[test]
-fn test_write_chunk_rejects_modern_userblock_file_without_corrupting_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("userblock_v4_fixed_array.h5");
-    copy_v2_v3_fixture_with_userblock("tests/data/hdf5_ref/v4_fixed_array_chunks.h5", &path);
-    let before = std::fs::read(&path).unwrap();
-
-    {
-        let f = File::open(&path).unwrap();
-        assert_eq!(f.userblock(), USERBLOCK_SIZE as u64);
-        assert_logical_eoa_matches_file_len(&path);
-        let ds = f.dataset("fixed_array").unwrap();
-        let mut vals = vec![0; ds.size().unwrap() as usize];
-        dataset_read_into(&ds, &mut vals).unwrap();
-        assert_eq!(vals, (0..100).collect::<Vec<_>>());
-    }
-
-    {
-        let mut mf = MutableFile::open_rw(&path).unwrap();
-        let chunk: Vec<i32> = (1000..1010).collect();
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                chunk.as_ptr() as *const u8,
-                chunk.len() * std::mem::size_of::<i32>(),
-            )
-        };
-        let err = mf
-            .write_chunk("fixed_array", &[0], bytes)
-            .expect_err("write_chunk should reject modern userblock files before appending data");
-        assert!(err.to_string().contains("userblock"));
-    }
-
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eoa_matches_file_len(&path);
 }
 
 #[test]
@@ -1258,7 +1469,7 @@ fn test_resize_then_write_appended_extensible_array_chunk() {
         assert_eq!(vals, (0..330).collect::<Vec<_>>());
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "data", "writer-created extensible-array append file");
     assert_h5py_script(
         &path,
@@ -1297,7 +1508,7 @@ fn test_write_chunk_replaces_existing_v4_fixed_array_chunk() {
         expected[..10].copy_from_slice(&(1000..1010).collect::<Vec<_>>());
         assert_eq!(vals, expected);
     }
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "fixed_array", "replaced fixed-array file");
     assert_h5py_script(
         &path,
@@ -1307,6 +1518,220 @@ fn test_write_chunk_replaces_existing_v4_fixed_array_chunk() {
          assert list(x[10:13]) == [10, 11, 12]\n\
          assert int(x[-1]) == 99",
         "replaced fixed-array file",
+    );
+}
+
+#[test]
+fn test_write_chunk_uses_reference_array_slot_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replace_multidim_array_chunks.h5");
+    let fixture = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"import sys
+import h5py
+import numpy as np
+
+values = np.arange(16, dtype="<i4").reshape((4, 4))
+with h5py.File(sys.argv[1], "w", libver="latest") as f:
+    f.create_dataset("fixed", data=values, chunks=(2, 2), maxshape=(4, 8))
+    f.create_dataset("extensible_stride", data=values, chunks=(2, 2), maxshape=(None, 8))
+    f.create_dataset("extensible_axis", data=values, chunks=(2, 2), maxshape=(4, None))
+"#,
+        )
+        .arg(&path)
+        .output()
+        .unwrap();
+    if !fixture.status.success() {
+        let stderr = String::from_utf8_lossy(&fixture.stderr);
+        if stderr.contains("No module named 'h5py'") || stderr.contains("No module named 'numpy'") {
+            return;
+        }
+        panic!("h5py fixture creation failed: {stderr}");
+    }
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        let replacement = [100_i32.to_le_bytes(); 4].concat();
+        for (name, index_type, coords) in [
+            ("fixed", ChunkIndexType::FixedArray, [2, 0]),
+            ("extensible_stride", ChunkIndexType::ExtensibleArray, [2, 0]),
+            ("extensible_axis", ChunkIndexType::ExtensibleArray, [0, 2]),
+        ] {
+            let info = file.dataset(name).unwrap().info().unwrap();
+            assert_eq!(info.layout.chunk_index_type, Some(index_type));
+            file.write_chunk(name, &coords, &replacement).unwrap();
+        }
+    }
+    assert_eoa_matches_file_len(&path);
+    assert_h5py_script(
+        &path,
+        "import numpy as np\n\
+         lower_left = np.arange(16).reshape((4, 4))\n\
+         lower_left[2:4, 0:2] = 100\n\
+         upper_right = np.arange(16).reshape((4, 4))\n\
+         upper_right[0:2, 2:4] = 100\n\
+         np.testing.assert_array_equal(f['fixed'][:], lower_left)\n\
+         np.testing.assert_array_equal(f['extensible_stride'][:], lower_left)\n\
+         np.testing.assert_array_equal(f['extensible_axis'][:], upper_right)",
+        "multidimensional array index chunk replacement",
+    );
+}
+
+#[test]
+fn test_array_index_shrink_prunes_whole_chunks_before_regrow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prune_array_index_chunks.h5");
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"import sys
+import h5py
+import numpy as np
+
+with h5py.File(sys.argv[1], "w", libver="latest") as f:
+    for name, cols, maxshape in [("fixed", 2060, (4, 2080)),
+                                ("extensible", 300, (4, None))]:
+        values = np.arange(4 * cols, dtype="<i4").reshape((4, cols))
+        f.create_dataset(name, data=values, chunks=(2, 2), maxshape=maxshape,
+                         compression="gzip", fillvalue=-7)
+"#,
+        )
+        .arg(&path)
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("No module named 'h5py'") || stderr.contains("No module named 'numpy'") {
+            return;
+        }
+        panic!("h5py fixture creation failed: {stderr}");
+    }
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        for (name, cols, index) in [
+            ("fixed", 2060, ChunkIndexType::FixedArray),
+            ("extensible", 300, ChunkIndexType::ExtensibleArray),
+        ] {
+            assert_eq!(
+                file.dataset(name)
+                    .unwrap()
+                    .info()
+                    .unwrap()
+                    .layout
+                    .chunk_index_type,
+                Some(index)
+            );
+            file.resize_dataset(name, &[2, 8]).unwrap();
+            file.resize_dataset(name, &[4, cols]).unwrap();
+            let dataset = file.dataset(name).unwrap();
+            let actual = dataset.read::<i32>().unwrap();
+            let cols = cols as usize;
+            let mut expected = vec![-7; 4 * cols];
+            for idx in 0..8 {
+                expected[idx] = idx as i32;
+                expected[cols + idx] = (cols + idx) as i32;
+            }
+            assert_eq!(actual, expected, "{name}");
+            let mut chunks = Vec::new();
+            dataset.chunk_infos_into(&mut chunks).unwrap();
+            assert_eq!(chunks.len(), 4, "{name}");
+        }
+    }
+
+    assert_h5py_script(
+        &path,
+        r#"import numpy as np
+for name in ['fixed', 'extensible']:
+    dataset = f[name]
+    expected = np.arange(dataset.size).reshape(dataset.shape)
+    expected[2:, :] = -7
+    expected[:, 8:] = -7
+    np.testing.assert_array_equal(dataset[:], expected)"#,
+        "array indexes after shrink and regrow",
+    );
+}
+
+#[test]
+fn test_fixed_array_without_max_shape_reindexes_trailing_dimension_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("resize_fixed_array_implicit_max.h5");
+    {
+        let mut file = WritableFile::create(&path).unwrap();
+        file.new_dataset_builder("data")
+            .shape(&[4, 6])
+            .chunk(&[2, 2])
+            .deflate(1)
+            .fill_value(-7_i32)
+            .write(&(0..24_i32).collect::<Vec<_>>())
+            .unwrap();
+        file.flush().unwrap();
+    }
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        let info = file.dataset("data").unwrap().info().unwrap();
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
+        assert_eq!(info.dataspace.max_dims, None);
+        file.resize_dataset("data", &[4, 4]).unwrap();
+        assert_eq!(
+            file.dataset("data").unwrap().read::<i32>().unwrap(),
+            [0, 1, 2, 3, 6, 7, 8, 9, 12, 13, 14, 15, 18, 19, 20, 21]
+        );
+    }
+    assert_h5py_script(
+        &path,
+        "assert f['data'][:].tolist() == [[0, 1, 2, 3], [6, 7, 8, 9], [12, 13, 14, 15], [18, 19, 20, 21]]",
+        "fixed array with inferred maximum dimensions after shrink",
+    );
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        file.resize_dataset("data", &[4, 8]).unwrap();
+        assert_eq!(
+            file.dataset("data").unwrap().read::<i32>().unwrap(),
+            [
+                0, 1, 2, 3, -7, -7, -7, -7, 6, 7, 8, 9, -7, -7, -7, -7, 12, 13, 14, 15, -7, -7, -7,
+                -7, 18, 19, 20, 21, -7, -7, -7, -7
+            ]
+        );
+    }
+    assert_h5py_script(
+        &path,
+        r#"d = f['data']
+assert d[:, :4].tolist() == [[0, 1, 2, 3], [6, 7, 8, 9], [12, 13, 14, 15], [18, 19, 20, 21]]
+assert (d[:, 4:] == -7).all()"#,
+        "fixed array with inferred maximum dimensions after growth",
+    );
+
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        file.resize_dataset("data", &[4, 0]).unwrap();
+        assert!(file
+            .dataset("data")
+            .unwrap()
+            .read::<i32>()
+            .unwrap()
+            .is_empty());
+        file.resize_dataset("data", &[4, 6]).unwrap();
+        assert_eq!(
+            file.dataset("data").unwrap().read::<i32>().unwrap(),
+            [-7; 24]
+        );
+        let chunk = [100_i32.to_le_bytes(); 4].concat();
+        file.write_chunk("data", &[2, 4], &chunk).unwrap();
+    }
+    assert_eoa_matches_file_len(&path);
+    assert_h5py_script(
+        &path,
+        r#"d = f['data']
+assert d[:2, :].tolist() == [[-7] * 6] * 2
+assert d[2:, :].tolist() == [[-7, -7, -7, -7, 100, 100]] * 2"#,
+        "fixed array after shrinking an axis to zero, regrowing and writing",
     );
 }
 
@@ -1335,7 +1760,7 @@ fn test_write_chunk_replaces_paged_v4_fixed_array_chunk() {
         assert_eq!(vals[2049], 2049);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "fixed_array_paged",
@@ -1392,7 +1817,7 @@ fn test_write_chunk_replaces_paged_v4_fixed_array_partial_final_page() {
         assert_eq!(vals[4104], 910_405);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "data",
@@ -1439,7 +1864,7 @@ fn test_write_chunk_replaces_existing_v4_extensible_array_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "extensible_array", "replaced extensible-array file");
     assert_h5py_script(
         &path,
@@ -1486,7 +1911,7 @@ fn test_write_chunk_replaces_existing_v4_btree2_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "btree_v2", "replaced v2 B-tree file");
     assert_h5py_script(
         &path,
@@ -1557,7 +1982,7 @@ fn test_write_chunk_replaces_existing_deep_v4_btree2_chunk() {
         assert_eq!(vals[25_599], 25_599);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "btree_v2_deep_internal",
@@ -1610,7 +2035,7 @@ fn test_resize_then_write_appended_v4_btree2_chunk() {
         }
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "btree_v2", "appended v2 B-tree file");
     assert_h5py_script(
         &path,
@@ -1655,7 +2080,7 @@ fn test_resize_then_write_appended_v4_extensible_array_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "extensible_array", "appended extensible-array file");
     assert_h5py_script(
         &path,
@@ -1707,7 +2132,7 @@ fn test_resize_then_write_non_next_v4_extensible_array_data_block_chunk() {
         );
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "extensible_array",
@@ -1777,7 +2202,7 @@ fn test_write_chunk_replaces_appended_v4_extensible_array_data_block_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "extensible_array",
@@ -1846,7 +2271,7 @@ fn test_write_chunk_replaces_later_v4_extensible_array_index_data_block_chunk() 
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "extensible_array",
@@ -1896,7 +2321,7 @@ fn test_resize_then_write_v4_extensible_array_into_super_block() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "extensible_array",
@@ -1952,7 +2377,7 @@ fn test_resize_then_write_sparse_v4_extensible_array_super_block_chunk() {
         );
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "extensible_array",
@@ -2018,7 +2443,7 @@ fn test_write_chunk_replaces_paged_v4_extensible_array_super_block_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(
         &path,
         "extensible_array",
@@ -2073,7 +2498,7 @@ fn test_write_chunk_replaces_filtered_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "data", "replaced shuffle-deflate chunk file");
     assert_h5py_script(
         &path,
@@ -2119,7 +2544,7 @@ fn test_write_chunk_replaces_fletcher32_chunk() {
         assert_eq!(vals, expected);
     }
 
-    assert_logical_eoa_matches_file_len(&path);
+    assert_eoa_matches_file_len(&path);
     assert_h5dump_dataset_read(&path, "chunked_fletcher", "replaced fletcher32 chunk file");
     assert_h5py_script(
         &path,

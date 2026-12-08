@@ -2,7 +2,6 @@ use crate::error::{Error, Result};
 use crate::format::messages::data_layout::LayoutClass;
 use crate::format::messages::dataspace::DataspaceType;
 use crate::format::messages::fill_value::FILL_TIME_NEVER;
-use crate::format::object_header::ObjectHeader;
 
 use super::{u64_from_usize, usize_from_u64, Dataset, DatasetAccess, DatasetInfo, VdsView};
 
@@ -25,15 +24,7 @@ impl Dataset {
     }
 
     fn read_raw_vec_with_access(&self, access: &DatasetAccess) -> Result<Vec<u8>> {
-        let info = {
-            let mut guard = self.inner.lock();
-            let sizeof_addr = guard.superblock.sizeof_addr;
-            let sizeof_size = guard.superblock.sizeof_size;
-            let oh = ObjectHeader::read_at(&mut guard.reader, self.addr)?;
-            Self::parse_info(&oh.messages, sizeof_addr, sizeof_size)?
-        };
-
-        self.read_raw_with_info(info, access)
+        self.read_raw_with_info(self.info()?, access)
     }
 
     /// Read all raw bytes into caller-provided storage.
@@ -52,34 +43,39 @@ impl Dataset {
 
     /// Read all raw bytes into caller-provided storage, overriding access properties.
     pub fn read_raw_into_with_access(&self, access: &DatasetAccess, out: &mut [u8]) -> Result<()> {
-        let info = {
-            let mut guard = self.inner.lock();
-            let sizeof_addr = guard.superblock.sizeof_addr;
-            let sizeof_size = guard.superblock.sizeof_size;
-            let oh = ObjectHeader::read_at(&mut guard.reader, self.addr)?;
-            Self::parse_info(&oh.messages, sizeof_addr, sizeof_size)?
-        };
-
-        self.read_raw_into_with_info(&info, access, out)
+        self.read_raw_into_with_info(&self.info()?, access, out)
     }
 
     fn read_raw_with_info(&self, info: DatasetInfo, access: &DatasetAccess) -> Result<Vec<u8>> {
         if info.layout.layout_class == LayoutClass::Virtual {
-            return self.read_virtual_raw_with_info(info, access);
+            return self.read_virtual_raw_with_info(&info, access);
         }
 
         let (_, _, total_bytes) = Self::raw_read_size(&info)?;
 
-        // Sanity limit: refuse to allocate more than 4GB in a single read
-        const MAX_READ_BYTES: usize = 4 * 1024 * 1024 * 1024;
+        // A single read is limited by the byte vector and the 4 GiB cap.
+        const MAX_READ_BYTES: usize = if usize::BITS <= 32 {
+            isize::MAX as usize
+        } else {
+            (4_u64 * 1024 * 1024 * 1024) as usize
+        };
         if total_bytes > MAX_READ_BYTES {
             return Err(Error::InvalidFormat(format!(
                 "dataset too large for single read: {total_bytes} bytes (max {MAX_READ_BYTES})"
             )));
         }
 
-        let mut out = vec![0; total_bytes];
+        let mut out = Self::allocate_raw_read_buffer(total_bytes)?;
         self.read_raw_into_with_info(&info, access, &mut out)?;
+        Ok(out)
+    }
+
+    pub(super) fn allocate_raw_read_buffer(total_bytes: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(total_bytes).map_err(|err| {
+            Error::InvalidFormat(format!("raw dataset buffer allocation failed: {err}"))
+        })?;
+        out.resize(total_bytes, 0);
         Ok(out)
     }
 
@@ -90,7 +86,7 @@ impl Dataset {
         out: &mut [u8],
     ) -> Result<()> {
         if info.layout.layout_class == LayoutClass::Virtual {
-            return self.read_virtual_raw_into_with_info(info, access, out);
+            return self.read_virtual_raw_into_with_info(info, access, None, out);
         }
 
         let (element_size, total_elements_usize, total_bytes) = Self::raw_read_size(info)?;
@@ -130,10 +126,10 @@ impl Dataset {
 
                 if crate::io::reader::is_undef_addr(addr) {
                     if info.external_file_list.is_some() {
-                        let path = guard.path.clone();
+                        let origin = guard.origins.open_dir.clone();
                         Self::read_external_raw_data_into(
                             &mut guard.reader,
-                            path.as_deref(),
+                            origin.as_deref(),
                             access,
                             info,
                             out,
@@ -160,9 +156,9 @@ impl Dataset {
         }
     }
 
-    fn read_virtual_raw_with_info(
+    pub(super) fn read_virtual_raw_with_info(
         &self,
-        info: DatasetInfo,
+        info: &DatasetInfo,
         access: &DatasetAccess,
     ) -> Result<Vec<u8>> {
         let mut guard = self.inner.lock();
@@ -172,7 +168,7 @@ impl Dataset {
         let heap_index = info.layout.virtual_heap_index.ok_or_else(|| {
             Error::InvalidFormat("virtual dataset missing global heap index".into())
         })?;
-        let path = guard.path.clone();
+        let path = guard.anchored_path();
         let mut heap_data = Vec::new();
         crate::format::global_heap::read_global_heap_object_into(
             &mut guard.reader,
@@ -184,13 +180,14 @@ impl Dataset {
         )?;
         let sizeof_size = usize::from(guard.reader.sizeof_size());
         drop(guard);
-        Self::read_virtual_dataset(&heap_data, sizeof_size, path.as_deref(), &info, access)
+        Self::read_virtual_dataset(&heap_data, sizeof_size, path.as_deref(), info, access)
     }
 
-    fn read_virtual_raw_into_with_info(
+    pub(super) fn read_virtual_raw_into_with_info(
         &self,
         info: &DatasetInfo,
         access: &DatasetAccess,
+        stored_extent: Option<&[u64]>,
         out: &mut [u8],
     ) -> Result<()> {
         let mut guard = self.inner.lock();
@@ -200,7 +197,7 @@ impl Dataset {
         let heap_index = info.layout.virtual_heap_index.ok_or_else(|| {
             Error::InvalidFormat("virtual dataset missing global heap index".into())
         })?;
-        let path = guard.path.clone();
+        let path = guard.anchored_path();
         let mut heap_data = Vec::new();
         crate::format::global_heap::read_global_heap_object_into(
             &mut guard.reader,
@@ -212,7 +209,15 @@ impl Dataset {
         )?;
         let sizeof_size = usize::from(guard.reader.sizeof_size());
         drop(guard);
-        Self::read_virtual_dataset_into(&heap_data, sizeof_size, path.as_deref(), info, access, out)
+        Self::read_virtual_dataset_into(
+            &heap_data,
+            sizeof_size,
+            path.as_deref(),
+            info,
+            access,
+            stored_extent,
+            out,
+        )
     }
 
     pub(super) fn raw_read_size(info: &DatasetInfo) -> Result<(usize, usize, usize)> {
@@ -238,13 +243,13 @@ impl Dataset {
             .checked_mul(element_size)
             .ok_or_else(|| Error::InvalidFormat("fill buffer size overflow".into()))?;
         let Some(fill) = &info.fill_value else {
-            return Ok(vec![0u8; total_bytes]);
+            return Self::allocate_raw_read_buffer(total_bytes);
         };
         if fill.fill_time == FILL_TIME_NEVER {
-            return Ok(vec![0u8; total_bytes]);
+            return Self::allocate_raw_read_buffer(total_bytes);
         }
         let Some(value) = fill.value.as_deref() else {
-            return Ok(vec![0u8; total_bytes]);
+            return Self::allocate_raw_read_buffer(total_bytes);
         };
         if value.len() != element_size {
             return Err(Error::Unsupported(format!(
@@ -254,7 +259,7 @@ impl Dataset {
             )));
         }
 
-        let mut out = vec![0u8; total_bytes];
+        let mut out = Self::allocate_raw_read_buffer(total_bytes)?;
         Self::filled_data_into(total_elements, element_size, info, &mut out)?;
         Ok(out)
     }
@@ -329,11 +334,14 @@ impl Dataset {
         let info = self.info()?;
         let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
         if conversion.is_same_size_bytes() {
-            let (total_elements, total_bytes) = self.typed_read_size_with_info(&info, access)?;
-            let mut values = Vec::<T>::with_capacity(total_elements);
-            let raw_out = unsafe {
-                std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, total_bytes)
-            };
+            let (total_elements, _) = self.typed_read_size_with_info(&info, access)?;
+            let mut values = Vec::<T>::new();
+            values.try_reserve_exact(total_elements).map_err(|err| {
+                Error::InvalidFormat(format!("typed dataset buffer allocation failed: {err}"))
+            })?;
+            let raw_out = crate::hl::types::initialized_spare_bytes(
+                &mut values.spare_capacity_mut()[..total_elements],
+            );
             self.read_raw_into_with_info(&info, access, raw_out)?;
             conversion.convert_bytes_in_place(raw_out);
             T::validate_byte_slice(raw_out)?;
@@ -344,10 +352,10 @@ impl Dataset {
         }
 
         let raw = if info.layout.layout_class == LayoutClass::Virtual {
-            self.read_virtual_raw_with_info(info, access)?
+            self.read_virtual_raw_with_info(&info, access)?
         } else {
             let (_, _, total_bytes) = Self::raw_read_size(&info)?;
-            let mut raw = vec![0; total_bytes];
+            let mut raw = Self::allocate_raw_read_buffer(total_bytes)?;
             self.read_raw_into_with_info(&info, access, &mut raw)?;
             raw
         };
@@ -418,7 +426,7 @@ impl Dataset {
             )));
         }
 
-        if conversion.is_same_size_bytes() && !T::requires_validation() {
+        if conversion.is_same_size_bytes() && crate::hl::types::supports_mut_byte_view::<T>() {
             let raw_out = crate::hl::types::slice_as_bytes_mut(out);
             self.read_raw_into_with_info(&info, access, raw_out)?;
             conversion.convert_bytes_in_place(raw_out);
@@ -434,15 +442,8 @@ impl Dataset {
         } else {
             Self::raw_read_size(&info)?
         };
-        let mut raw = vec![0; total_bytes];
+        let mut raw = Self::allocate_raw_read_buffer(total_bytes)?;
         self.read_raw_into_with_info(&info, access, &mut raw)?;
-        if conversion.is_same_size_bytes() {
-            conversion.convert_bytes_in_place(&mut raw);
-            T::validate_byte_slice(&raw)?;
-            let raw_out = crate::hl::types::slice_as_bytes_mut(out);
-            raw_out.copy_from_slice(&raw);
-            return Ok(());
-        }
         conversion.bytes_into_slice(&raw, out)
     }
 
@@ -482,31 +483,22 @@ impl Dataset {
             )));
         }
 
-        if conversion.is_same_size_bytes() && !T::requires_validation() {
+        if conversion.is_same_size_bytes() {
             let mut value = std::mem::MaybeUninit::<T>::uninit();
-            let raw_out = unsafe {
-                std::slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, T::type_size())
-            };
+            let raw_out =
+                crate::hl::types::initialized_spare_bytes(std::slice::from_mut(&mut value));
             self.read_raw_into_with_info(&info, access, raw_out)?;
             conversion.convert_bytes_in_place(raw_out);
+            T::validate_bytes(raw_out)?;
             return Ok(unsafe { value.assume_init() });
         }
 
         let raw = if info.layout.layout_class == LayoutClass::Virtual {
-            let mut raw = self.read_virtual_raw_with_info(info, access)?;
-            if conversion.is_same_size_bytes() {
-                conversion.convert_bytes_in_place(&mut raw);
-                return crate::hl::types::bytes_to_vec::<T>(raw).map(|mut values| values.remove(0));
-            }
-            raw
+            self.read_virtual_raw_with_info(&info, access)?
         } else {
             let (_, _, total_bytes) = Self::raw_read_size(&info)?;
-            let mut raw = vec![0; total_bytes];
+            let mut raw = Self::allocate_raw_read_buffer(total_bytes)?;
             self.read_raw_into_with_info(&info, access, &mut raw)?;
-            if conversion.is_same_size_bytes() {
-                conversion.convert_bytes_in_place(&mut raw);
-                return crate::hl::types::bytes_to_vec::<T>(raw).map(|mut values| values.remove(0));
-            }
             raw
         };
         conversion.bytes_to_scalar_from_slice(&raw)
@@ -550,7 +542,7 @@ impl Dataset {
             )));
         }
 
-        if conversion.is_same_size_bytes() && !T::requires_validation() {
+        if conversion.is_same_size_bytes() && crate::hl::types::supports_mut_byte_view::<T>() {
             let output = std::slice::from_mut(out);
             let raw_out = crate::hl::types::slice_as_bytes_mut(output);
             self.read_raw_into_with_info(&info, access, raw_out)?;
@@ -559,15 +551,8 @@ impl Dataset {
         }
 
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
-        let mut raw = vec![0u8; element_size];
+        let mut raw = Self::allocate_raw_read_buffer(element_size)?;
         self.read_raw_into_with_info(&info, access, &mut raw)?;
-        if conversion.is_same_size_bytes() {
-            conversion.convert_bytes_in_place(&mut raw);
-            T::validate_bytes(&raw)?;
-            let raw_out = crate::hl::types::slice_as_bytes_mut(std::slice::from_mut(out));
-            raw_out.copy_from_slice(&raw);
-            return Ok(());
-        }
         conversion.bytes_into_slice(&raw, std::slice::from_mut(out))
     }
 
@@ -624,5 +609,16 @@ impl Dataset {
         )?;
         ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&dims), vec)
             .map_err(|e| Error::Other(format!("ndarray shape error: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Dataset;
+
+    #[test]
+    fn raw_read_buffer_rejects_unaddressable_capacity() {
+        assert!(Dataset::allocate_raw_read_buffer(isize::MAX as usize + 1).is_err());
+        assert_eq!(Dataset::allocate_raw_read_buffer(3).unwrap(), [0; 3]);
     }
 }

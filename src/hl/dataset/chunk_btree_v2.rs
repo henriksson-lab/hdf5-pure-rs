@@ -146,26 +146,25 @@ impl Dataset {
                     &mut raw_scratch,
                 )?;
 
-                if let Some(ref pipeline) = info.filter_pipeline {
-                    if !pipeline.filters.is_empty() {
-                        filters::apply_pipeline_reverse_with_mask_expected_into(
-                            &raw_scratch,
-                            pipeline,
-                            chunk_ctx.element_size,
-                            chunk.filter_mask,
-                            chunk_ctx.chunk_bytes,
-                            &mut filtered_scratch,
-                        )?;
-                        Self::copy_chunk_to_output(
-                            &filtered_scratch,
-                            &chunk.coords,
-                            chunk_ctx.data_dims,
-                            chunk_ctx.chunk_dims,
-                            chunk_ctx.element_size,
-                            output,
-                        )?;
-                        continue;
-                    }
+                if let Some(pipeline) = Self::chunk_filter_pipeline(info, chunk_ctx, &chunk.coords)
+                {
+                    filters::apply_pipeline_reverse_with_mask_expected_into(
+                        &raw_scratch,
+                        pipeline,
+                        chunk_ctx.element_size,
+                        chunk.filter_mask,
+                        chunk_ctx.chunk_bytes,
+                        &mut filtered_scratch,
+                    )?;
+                    Self::copy_chunk_to_output(
+                        &filtered_scratch,
+                        &chunk.coords,
+                        chunk_ctx.data_dims,
+                        chunk_ctx.chunk_dims,
+                        chunk_ctx.element_size,
+                        output,
+                    )?;
+                    continue;
                 }
 
                 Self::copy_chunk_to_output(
@@ -248,18 +247,6 @@ impl Dataset {
                 chunk.read_size,
                 &mut raw_scratch,
             )?;
-
-            if let Some(ref pipeline) = info.filter_pipeline {
-                if !pipeline.filters.is_empty() {
-                    raw_scratch = filters::apply_pipeline_reverse_with_mask_expected(
-                        &raw_scratch,
-                        pipeline,
-                        chunk_ctx.element_size,
-                        chunk.filter_mask,
-                        chunk_ctx.chunk_bytes,
-                    )?;
-                }
-            }
 
             Self::copy_chunk_to_output(
                 &raw_scratch,

@@ -405,20 +405,8 @@ fn apply_filter_reverse<'a>(
             Ok(Cow::Owned(out))
         }
         32000 => {
-            // LZF filter -- need the uncompressed size
-            // LZF stores the original size in the first client_data parameter
-            let expected = if let Some(&encoded) = filter.client_data.first() {
-                usize::try_from(encoded)
-                    .map_err(|_| Error::InvalidFormat("lzf expected size exceeds usize".into()))?
-            } else {
-                bytes
-                    .len()
-                    .checked_mul(2)
-                    .ok_or_else(|| Error::InvalidFormat("lzf expected size hint overflow".into()))?
-            };
             let mut out = Vec::new();
-            resize_zeroed_checked(&mut out, expected, "lzf output allocation")?;
-            lzf::decompress_into(bytes, &mut out)?;
+            lzf::decompress_filter_into(bytes, &filter.client_data, &mut out)?;
             Ok(Cow::Owned(out))
         }
         _ => Err(Error::Unsupported(format!(
@@ -488,16 +476,7 @@ fn apply_filter_reverse_into(
             lz4::decompress_into(data, expected_len, out)?;
         }
         32000 => {
-            let expected = if let Some(&encoded) = filter.client_data.first() {
-                usize::try_from(encoded)
-                    .map_err(|_| Error::InvalidFormat("lzf expected size exceeds usize".into()))?
-            } else {
-                data.len()
-                    .checked_mul(2)
-                    .ok_or_else(|| Error::InvalidFormat("lzf expected size hint overflow".into()))?
-            };
-            resize_zeroed_checked(out, expected, "lzf output allocation")?;
-            lzf::decompress_into(data, out)?;
+            lzf::decompress_filter_into(data, &filter.client_data, out)?;
         }
         _ => {
             return Err(Error::Unsupported(format!(
@@ -539,7 +518,7 @@ fn deflate_exact_len_hint(
     current_index: usize,
     expected_len: Option<usize>,
 ) -> Option<usize> {
-    let expected_len = expected_len?;
+    let mut intermediate_len = expected_len?;
     if pipeline.filters[current_index].id != FILTER_DEFLATE {
         return None;
     }
@@ -547,12 +526,15 @@ fn deflate_exact_len_hint(
         if filter_mask & (1u32 << index) != 0 {
             continue;
         }
-        let preserves_len = matches!(filter.id, FILTER_SHUFFLE | FILTER_FLETCHER32);
-        if !preserves_len {
-            return None;
+        match filter.id {
+            FILTER_SHUFFLE => {}
+            FILTER_FLETCHER32 => {
+                intermediate_len = intermediate_len.checked_add(size_of::<u32>())?;
+            }
+            _ => return None,
         }
     }
-    Some(expected_len)
+    Some(intermediate_len)
 }
 
 #[cfg(test)]
@@ -670,6 +652,54 @@ mod tests {
             apply_pipeline_reverse_with_mask_expected(&compressed, &deflate_pipeline(), 1, 0, 4)
                 .unwrap();
         assert_eq!(out, b"abcd");
+    }
+
+    #[test]
+    fn deflate_expected_length_includes_active_fletcher32_checksums() {
+        let data = b"abcdefgh";
+        let checksum = FilterDesc {
+            id: FILTER_FLETCHER32,
+            name: Some("fletcher32".into()),
+            flags: 0,
+            client_data: Vec::new(),
+        };
+        let mut pipeline = shuffle_pipeline(2);
+        pipeline.filters.push(checksum.clone());
+        pipeline.filters.push(checksum);
+        pipeline.filters.extend(deflate_pipeline().filters);
+
+        for filter_mask in [0, 0b010, 0b100, 0b110] {
+            let mut stored = vec![0; data.len()];
+            shuffle::shuffle_into(data, 2, &mut stored).unwrap();
+            for index in 1..=2 {
+                if filter_mask & (1 << index) == 0 {
+                    fletcher32::append_checksum_in_place(&mut stored).unwrap();
+                }
+            }
+            let stored = deflate_compress(&stored, 4);
+
+            let read = apply_pipeline_reverse_with_mask_expected(
+                &stored,
+                &pipeline,
+                2,
+                filter_mask,
+                data.len(),
+            )
+            .unwrap();
+            assert_eq!(read, data);
+
+            let mut read_into = Vec::new();
+            apply_pipeline_reverse_with_mask_expected_into(
+                &stored,
+                &pipeline,
+                2,
+                filter_mask,
+                data.len(),
+                &mut read_into,
+            )
+            .unwrap();
+            assert_eq!(read_into, data);
+        }
     }
 
     #[test]

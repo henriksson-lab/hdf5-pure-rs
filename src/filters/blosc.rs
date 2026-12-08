@@ -26,14 +26,16 @@ mod tests {
 
     #[test]
     fn blosc_feature_decompresses_blosc2_frame() {
-        let data = (0..128u32)
-            .flat_map(|value| value.to_le_bytes())
+        let data = (0..4096u32)
+            .flat_map(|value| (value % 128).to_le_bytes())
             .collect::<Vec<_>>();
         let params = blosc2_pure_rs::compress::CParams {
             typesize: 4,
+            filters: [0, 0, 0, 0, 0, blosc2_pure_rs::constants::BLOSC_BITSHUFFLE],
             ..Default::default()
         };
         let compressed = blosc2_pure_rs::compress::compress(&data, &params).unwrap();
+        assert!(compressed.len() < data.len());
         let decoded = decompress(&compressed).unwrap();
         assert_eq!(decoded, data);
     }

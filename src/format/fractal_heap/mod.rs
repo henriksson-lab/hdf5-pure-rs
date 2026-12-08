@@ -37,7 +37,11 @@ pub(super) const FRHP_MAGIC: [u8; 4] = [b'F', b'R', b'H', b'P'];
 pub(super) const FHDB_MAGIC: [u8; 4] = [b'F', b'H', b'D', b'B'];
 /// Indirect block magic: "FHIB"
 pub(super) const FHIB_MAGIC: [u8; 4] = [b'F', b'H', b'I', b'B'];
-const MAX_HEAP_OBJECT_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const MAX_HEAP_OBJECT_BYTES: usize = if usize::BITS <= 32 {
+    isize::MAX as usize
+} else {
+    (4_u64 * 1024 * 1024 * 1024) as usize
+};
 const FRACTAL_HEAP_DTABLE_IMAGE_LEN: usize = 24;
 const HUGE_FILTERED_DIRECT_RECORD_LEN: usize = 28;
 
@@ -2547,7 +2551,7 @@ pub(super) fn resize_heap_buffer_zeroed(
     context: &str,
 ) -> Result<()> {
     if len > out.capacity() {
-        out.try_reserve_exact(len - out.capacity())
+        out.try_reserve_exact(len - out.len())
             .map_err(|err| Error::InvalidFormat(format!("{context} allocation failed: {err}")))?;
     }
     out.clear();

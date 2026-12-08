@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
 use crate::filters;
+use crate::format::chunk_grid::{chunk_skips_filters, ChunkGrid, DONT_FILTER_PARTIAL_BOUND_CHUNKS};
 use crate::format::fixed_array::FixedArrayElement;
 use crate::format::messages::data_layout::{ChunkIndexType, LayoutClass};
+use crate::hl::selection::Selection;
 use crate::io::reader::HdfReader;
 
 use super::{u64_from_usize, usize_from_u64, Dataset, DatasetInfo};
@@ -39,7 +42,195 @@ struct ChunkRead {
     size: usize,
 }
 
+struct ChunkGather {
+    offsets: Vec<(usize, usize)>,
+    storage: Option<(u64, u64, u32)>,
+}
+
+type ChunkPointVisitor<'a> = dyn FnMut(&[u64]) -> Result<()> + 'a;
+
 impl Dataset {
+    pub(super) fn read_chunked_gather(
+        &self,
+        info: &DatasetInfo,
+        selection: &Selection,
+        count: usize,
+        element_size: usize,
+    ) -> Result<Vec<u8>> {
+        self.read_chunked_gather_from_points(info, element_size, Some(count), |point| {
+            selection.visit_points(&info.dataspace.dims, point)
+        })
+    }
+
+    pub(super) fn read_chunked_gather_from_points(
+        &self,
+        info: &DatasetInfo,
+        element_size: usize,
+        expected_count: Option<usize>,
+        visit: impl FnOnce(&mut ChunkPointVisitor<'_>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let shape = &info.dataspace.dims;
+        let raw_chunk_dims = info
+            .layout
+            .chunk_dims
+            .as_deref()
+            .ok_or_else(|| Error::InvalidFormat("chunked dataset missing chunk dims".into()))?;
+        let chunk_dims = Self::chunk_data_dims(shape, raw_chunk_dims)?;
+        if chunk_dims.contains(&0) {
+            return Err(Error::InvalidFormat("chunk dimension is zero".into()));
+        }
+        let chunk_bytes = Self::chunk_byte_len(raw_chunk_dims, chunk_dims, element_size)?;
+        let idx_addr = info
+            .layout
+            .chunk_index_addr
+            .ok_or_else(|| Error::InvalidFormat("chunked dataset missing index address".into()))?;
+        let unallocated = crate::io::reader::is_undef_addr(idx_addr);
+        if let Some(count) = expected_count.filter(|_| unallocated) {
+            return Self::filled_data(count, element_size, info);
+        }
+
+        let mut chunks = HashMap::<Vec<u64>, ChunkGather>::new();
+        let mut origin = vec![0; shape.len()];
+        let mut count = 0usize;
+        let mut output_offset = 0;
+        visit(&mut |point| {
+            count = count
+                .checked_add(1)
+                .filter(|&count| expected_count.is_none_or(|expected| count <= expected))
+                .ok_or_else(|| Error::InvalidFormat("chunk selection exceeds its output".into()))?;
+            if unallocated {
+                return Ok(());
+            }
+            let mut input_offset = 0u64;
+            for ((&coord, &dim), start) in point.iter().zip(chunk_dims).zip(&mut origin) {
+                let local = coord % dim;
+                *start = coord - local;
+                input_offset = input_offset
+                    .checked_mul(dim)
+                    .and_then(|offset| offset.checked_add(local))
+                    .ok_or_else(|| Error::InvalidFormat("chunk point offset overflow".into()))?;
+            }
+            let input_offset = usize_from_u64(input_offset, "chunk point offset")?
+                .checked_mul(element_size)
+                .ok_or_else(|| Error::InvalidFormat("chunk point byte offset overflow".into()))?;
+            let position = (input_offset, output_offset);
+            if let Some(chunk) = chunks.get_mut(origin.as_slice()) {
+                chunk.offsets.push(position);
+            } else {
+                chunks.insert(
+                    origin.clone(),
+                    ChunkGather {
+                        offsets: vec![position],
+                        storage: None,
+                    },
+                );
+            }
+            output_offset = output_offset
+                .checked_add(element_size)
+                .ok_or_else(|| Error::InvalidFormat("chunk selection exceeds its output".into()))?;
+            Ok(())
+        })?;
+        if expected_count.is_some_and(|expected| count != expected) {
+            return Err(Error::InvalidFormat(
+                "chunk selection yielded an unexpected number of elements".into(),
+            ));
+        }
+        let mut output = Self::filled_data(count, element_size, info)?;
+        if chunks.is_empty() {
+            return Ok(output);
+        }
+
+        let index_type = info
+            .layout
+            .chunk_index_type
+            .or_else(|| (info.layout.version <= 3).then_some(ChunkIndexType::BTreeV1));
+        match index_type {
+            Some(ChunkIndexType::BTreeV1) => {
+                let mut guard = self.inner.lock();
+                for (origin, chunk) in &mut chunks {
+                    chunk.storage = Self::lookup_btree_v1_chunk(
+                        &mut guard.reader,
+                        idx_addr,
+                        shape.len(),
+                        chunk_dims,
+                        element_size,
+                        origin,
+                    )?
+                    .map(|record| (record.chunk_addr, record.chunk_size, record.filter_mask));
+                }
+            }
+            Some(ChunkIndexType::Implicit) => {
+                Self::validate_implicit_chunk_filters(info)?;
+                let grid = Self::stored_chunk_grid(info, chunk_dims)?;
+                let size = u64_from_usize(chunk_bytes, "implicit chunk size")?;
+                for (origin, chunk) in &mut chunks {
+                    let slot = u64_from_usize(grid.index(origin)?, "implicit chunk index")?;
+                    let addr = slot
+                        .checked_mul(size)
+                        .and_then(|offset| idx_addr.checked_add(offset))
+                        .ok_or_else(|| {
+                            Error::InvalidFormat("implicit chunk address overflow".into())
+                        })?;
+                    chunk.storage = Some((addr, size, 0));
+                }
+            }
+            _ => self.visit_chunk_infos(|offset, mask, addr, size| {
+                if let Some(chunk) = chunks.get_mut(offset) {
+                    chunk.storage = Some((addr, size, mask));
+                }
+                Ok(())
+            })?,
+        }
+
+        let ctx = ChunkReadContext {
+            idx_addr,
+            data_dims: shape,
+            chunk_dims,
+            chunk_bytes,
+            element_size,
+            total_bytes: output.len(),
+        };
+        let mut guard = self.inner.lock();
+        let mut stored = Vec::new();
+        let mut decoded = Vec::new();
+        for (origin, chunk) in chunks {
+            let Some((addr, size, mask)) = chunk.storage else {
+                continue;
+            };
+            if crate::io::reader::is_undef_addr(addr) {
+                continue;
+            }
+            stored.resize(usize_from_u64(size, "stored chunk size")?, 0);
+            guard.reader.seek(addr)?;
+            guard.reader.read_exact(&mut stored)?;
+            let payload = if let Some(pipeline) = Self::chunk_filter_pipeline(info, &ctx, &origin) {
+                filters::apply_pipeline_reverse_with_mask_expected_into(
+                    &stored,
+                    pipeline,
+                    element_size,
+                    mask,
+                    chunk_bytes,
+                    &mut decoded,
+                )?;
+                &decoded
+            } else {
+                &stored
+            };
+            for (input, dest) in chunk.offsets {
+                let source = payload
+                    .get(input..)
+                    .and_then(|bytes| bytes.get(..element_size))
+                    .ok_or_else(|| {
+                        Error::InvalidFormat(
+                            "chunk data is shorter than selected point offset".into(),
+                        )
+                    })?;
+                output[dest..dest + element_size].copy_from_slice(source);
+            }
+        }
+        Ok(output)
+    }
+
     pub(super) fn read_chunked_hyperslab_direct_into(
         &self,
         info: &DatasetInfo,
@@ -55,6 +246,9 @@ impl Dataset {
                 .any(|dim| dim.stride != 1 || (dim.block != 1 && dim.count != 1))
         {
             return Ok(false);
+        }
+        if info.layout.chunk_index_type == Some(ChunkIndexType::Implicit) {
+            Self::validate_implicit_chunk_filters(info)?;
         }
 
         let raw_chunk_dims = info
@@ -140,7 +334,14 @@ impl Dataset {
             guard.reader.read_exact(&mut chunk_scratch)?;
 
             if let Some(ref pipeline) = info.filter_pipeline {
-                if !pipeline.filters.is_empty() {
+                if !pipeline.filters.is_empty()
+                    && !chunk_skips_filters(
+                        info.layout.chunk_flags,
+                        &info.dataspace.dims,
+                        chunk_dims,
+                        &read.coords,
+                    )
+                {
                     let filtered = filters::apply_pipeline_reverse_with_mask_expected(
                         &chunk_scratch,
                         pipeline,
@@ -278,15 +479,9 @@ impl Dataset {
         };
 
         match info.layout.chunk_index_type {
-            Some(ChunkIndexType::SingleChunk) => Self::read_single_chunk_into(
-                reader,
-                chunk_ctx.idx_addr,
-                info,
-                chunk_ctx.chunk_bytes,
-                chunk_ctx.element_size,
-                chunk_ctx.total_bytes,
-                out,
-            ),
+            Some(ChunkIndexType::SingleChunk) => {
+                Self::read_single_chunk_into(reader, info, &chunk_ctx, out)
+            }
             Some(ChunkIndexType::BTreeV1) => {
                 Self::read_chunked_btree_v1_into(reader, info, &chunk_ctx, out)
             }
@@ -475,14 +670,27 @@ impl Dataset {
         chunk_ctx: &ChunkReadContext<'_>,
     ) -> Result<Vec<u8>> {
         match info.layout.chunk_index_type {
-            Some(ChunkIndexType::SingleChunk) => Self::read_single_chunk(
-                reader,
-                chunk_ctx.idx_addr,
-                info,
-                chunk_ctx.chunk_bytes,
-                chunk_ctx.element_size,
-                chunk_ctx.total_bytes,
-            ),
+            Some(ChunkIndexType::SingleChunk) => {
+                let mut raw = Self::read_single_chunk_payload(
+                    reader,
+                    info,
+                    chunk_ctx.idx_addr,
+                    chunk_ctx.chunk_bytes,
+                    chunk_ctx.element_size,
+                )?;
+                if Self::single_chunk_is_contiguous(chunk_ctx) {
+                    if raw.len() < chunk_ctx.total_bytes {
+                        return Err(Error::InvalidFormat(
+                            "single-chunk data shorter than dataset size".into(),
+                        ));
+                    }
+                    raw.truncate(chunk_ctx.total_bytes);
+                    return Ok(raw);
+                }
+                let mut output = Self::scratch_output(chunk_ctx.total_bytes);
+                Self::copy_single_chunk_to_output(&raw, chunk_ctx, &mut output)?;
+                Ok(output)
+            }
             Some(ChunkIndexType::BTreeV1) => Self::read_chunked_btree_v1(reader, info, chunk_ctx),
             Some(ChunkIndexType::Implicit) => Self::read_chunked_implicit(reader, info, chunk_ctx),
             Some(ChunkIndexType::FixedArray) => {
@@ -543,13 +751,12 @@ impl Dataset {
             .ok_or_else(|| Error::InvalidFormat("chunk byte size overflow".into()))
     }
 
-    fn read_single_chunk<R: Read + Seek>(
+    pub(in crate::hl) fn read_single_chunk_payload<R: Read + Seek>(
         reader: &mut HdfReader<R>,
-        chunk_addr: u64,
         info: &DatasetInfo,
+        chunk_addr: u64,
         chunk_bytes: usize,
         element_size: usize,
-        total_bytes: usize,
     ) -> Result<Vec<u8>> {
         reader.seek(chunk_addr)?;
         let read_size = usize_from_u64(
@@ -561,8 +768,23 @@ impl Dataset {
         let mut raw = vec![0u8; read_size];
         reader.read_bytes_into(&mut raw)?;
 
+        let flags = info.layout.chunk_flags;
+        let skip_filters = if flags.unwrap_or(0) & DONT_FILTER_PARTIAL_BOUND_CHUNKS != 0 {
+            let data_dims = &info.dataspace.dims;
+            let chunk_dims = info.layout.chunk_dims.as_deref().ok_or_else(|| {
+                Error::InvalidFormat("single-chunk layout is missing chunk dimensions".into())
+            })?;
+            chunk_skips_filters(
+                flags,
+                data_dims,
+                Self::chunk_data_dims(data_dims, chunk_dims)?,
+                &vec![0; data_dims.len()],
+            )
+        } else {
+            false
+        };
         if let Some(ref pipeline) = info.filter_pipeline {
-            if !pipeline.filters.is_empty() {
+            if !pipeline.filters.is_empty() && !skip_filters {
                 raw = filters::apply_pipeline_reverse_with_mask_expected(
                     &raw,
                     pipeline,
@@ -573,69 +795,84 @@ impl Dataset {
             }
         }
 
-        if raw.len() < total_bytes {
+        if raw.len() < chunk_bytes {
             return Err(Error::InvalidFormat(
-                "single-chunk data shorter than dataset size".into(),
+                "single-chunk data shorter than chunk extent".into(),
             ));
         }
-        raw.truncate(total_bytes);
+        raw.truncate(chunk_bytes);
         Ok(raw)
     }
 
     fn read_single_chunk_into<R: Read + Seek>(
         reader: &mut HdfReader<R>,
-        chunk_addr: u64,
         info: &DatasetInfo,
-        chunk_bytes: usize,
-        element_size: usize,
-        total_bytes: usize,
+        chunk_ctx: &ChunkReadContext<'_>,
         out: &mut [u8],
     ) -> Result<()> {
-        reader.seek(chunk_addr)?;
-        let read_size = usize_from_u64(
-            info.layout
-                .single_chunk_filtered_size
-                .unwrap_or(u64_from_usize(chunk_bytes, "single-chunk size")?),
-            "single-chunk size",
-        )?;
-
         let filtered = info
             .filter_pipeline
             .as_ref()
             .map(|pipeline| !pipeline.filters.is_empty())
             .unwrap_or(false);
-        if !filtered && read_size >= total_bytes {
+        if !filtered && Self::single_chunk_is_contiguous(chunk_ctx) {
+            let read_size = usize_from_u64(
+                info.layout
+                    .single_chunk_filtered_size
+                    .unwrap_or(u64_from_usize(chunk_ctx.chunk_bytes, "single-chunk size")?),
+                "single-chunk size",
+            )?;
+            if read_size < out.len() {
+                return Err(Error::InvalidFormat(
+                    "single-chunk data shorter than dataset size".into(),
+                ));
+            }
+            reader.seek(chunk_ctx.idx_addr)?;
             reader.read_exact(out)?;
-            if read_size > total_bytes {
+            if read_size > out.len() {
                 reader.skip(u64_from_usize(
-                    read_size - total_bytes,
+                    read_size - out.len(),
                     "single-chunk trailing bytes",
                 )?)?;
             }
             return Ok(());
         }
 
-        let mut raw = vec![0u8; read_size];
-        reader.read_bytes_into(&mut raw)?;
-        if let Some(ref pipeline) = info.filter_pipeline {
-            if !pipeline.filters.is_empty() {
-                raw = filters::apply_pipeline_reverse_with_mask_expected(
-                    &raw,
-                    pipeline,
-                    element_size,
-                    info.layout.single_chunk_filter_mask.unwrap_or(0),
-                    chunk_bytes,
-                )?;
-            }
-        }
+        let raw = Self::read_single_chunk_payload(
+            reader,
+            info,
+            chunk_ctx.idx_addr,
+            chunk_ctx.chunk_bytes,
+            chunk_ctx.element_size,
+        )?;
+        Self::copy_single_chunk_to_output(&raw, chunk_ctx, out)
+    }
 
-        if raw.len() < total_bytes {
-            return Err(Error::InvalidFormat(
-                "single-chunk data shorter than dataset size".into(),
-            ));
+    fn single_chunk_is_contiguous(chunk_ctx: &ChunkReadContext<'_>) -> bool {
+        chunk_ctx.data_dims.get(1..) == chunk_ctx.chunk_dims.get(1..)
+    }
+
+    fn copy_single_chunk_to_output(
+        raw: &[u8],
+        chunk_ctx: &ChunkReadContext<'_>,
+        out: &mut [u8],
+    ) -> Result<()> {
+        if Self::single_chunk_is_contiguous(chunk_ctx) {
+            let prefix = raw.get(..out.len()).ok_or_else(|| {
+                Error::InvalidFormat("single-chunk data shorter than dataset size".into())
+            })?;
+            out.copy_from_slice(prefix);
+            return Ok(());
         }
-        out.copy_from_slice(&raw[..total_bytes]);
-        Ok(())
+        let origin = vec![0; chunk_ctx.data_dims.len()];
+        Self::copy_chunk_to_output(
+            raw,
+            &origin,
+            chunk_ctx.data_dims,
+            chunk_ctx.chunk_dims,
+            chunk_ctx.element_size,
+            out,
+        )
     }
 
     pub(super) fn read_chunked_implicit<R: Read + Seek>(
@@ -661,16 +898,11 @@ impl Dataset {
                 chunk_ctx.total_bytes
             )));
         }
-        if let Some(ref pipeline) = info.filter_pipeline {
-            if !pipeline.filters.is_empty() {
-                return Err(Error::Unsupported(
-                    "v4 implicit chunk index with filters is not implemented".into(),
-                ));
-            }
-        }
+        Self::validate_implicit_chunk_filters(info)?;
 
         let ndims = chunk_ctx.data_dims.len();
         let chunks_per_dim = Self::chunks_per_dim(chunk_ctx.data_dims, chunk_ctx.chunk_dims)?;
+        let stored_grid = Self::stored_chunk_grid(info, chunk_ctx.chunk_dims)?;
         let total_chunks: usize = chunks_per_dim
             .iter()
             .try_fold(1usize, |acc, &count| acc.checked_mul(count))
@@ -712,8 +944,9 @@ impl Dataset {
                 &chunks_per_dim,
                 &mut coords,
             )?;
+            let stored_index = stored_grid.index(&coords)?;
             let offset =
-                Self::implicit_chunk_offset(chunk_ctx.idx_addr, chunk_index, chunk_bytes_u64)?;
+                Self::implicit_chunk_offset(chunk_ctx.idx_addr, stored_index, chunk_bytes_u64)?;
             if Self::try_read_full_chunk_1d_into_output(
                 reader,
                 info,
@@ -741,6 +974,19 @@ impl Dataset {
             )?;
         }
 
+        Ok(())
+    }
+
+    fn validate_implicit_chunk_filters(info: &DatasetInfo) -> Result<()> {
+        if info
+            .filter_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| !pipeline.filters.is_empty())
+        {
+            return Err(Error::Unsupported(
+                "v4 implicit chunk index with filters is not implemented".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1209,7 +1455,11 @@ impl Dataset {
         Ok(())
     }
 
-    fn implicit_chunk_offset(idx_addr: u64, chunk_index: usize, chunk_bytes: u64) -> Result<u64> {
+    pub(super) fn implicit_chunk_offset(
+        idx_addr: u64,
+        chunk_index: usize,
+        chunk_bytes: u64,
+    ) -> Result<u64> {
         u64_from_usize(chunk_index, "implicit chunk index")?
             .checked_mul(chunk_bytes)
             .and_then(|off| idx_addr.checked_add(off))
@@ -1239,6 +1489,15 @@ impl Dataset {
                 .map_err(|_| Error::InvalidFormat("chunk size bit count overflow".into()))?
         };
         Ok(((bits + 15) / 8).clamp(2, 8))
+    }
+
+    pub(super) fn stored_chunk_grid(info: &DatasetInfo, chunk_dims: &[u64]) -> Result<ChunkGrid> {
+        let max_dims = info
+            .dataspace
+            .max_dims
+            .as_deref()
+            .unwrap_or(&info.dataspace.dims);
+        ChunkGrid::new(max_dims, chunk_dims)
     }
 
     pub(super) fn chunks_per_dim(data_dims: &[u64], chunk_dims: &[u64]) -> Result<Vec<usize>> {

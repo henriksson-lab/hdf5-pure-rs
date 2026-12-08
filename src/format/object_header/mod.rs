@@ -9,6 +9,11 @@
 mod cache;
 mod chunk;
 mod msg;
+mod shared;
+
+pub(crate) use shared::{
+    read_shared_message_indexes, resolve_shared_payload, resolve_sohm_payload, SharedMessageIndex,
+};
 
 use std::io::{Read, Seek};
 
@@ -34,7 +39,7 @@ pub const HDR_V2_KNOWN_FLAGS: u8 = HDR_CHUNK0_SIZE_MASK
     | HDR_ATTR_STORE_PHASE_CHANGE
     | HDR_STORE_TIMES;
 
-pub(super) const MSG_FLAG_SHARED: u8 = 0x02;
+pub(crate) const MSG_FLAG_SHARED: u8 = 0x02;
 pub(super) const SHARED_MESSAGE_TABLE_VERSION: u8 = 0;
 pub(super) const SHARED_MESSAGE_MAX_INDEXES: u8 = 8;
 pub(super) const SHARED_REFERENCE_VERSION_1: u8 = 1;
@@ -70,6 +75,20 @@ pub const MSG_ATTR_INFO: u16 = 0x0015;
 pub const MSG_OBJ_REF_COUNT: u16 = 0x0016;
 pub const MSG_FILE_SPACE_INFO: u16 = 0x0017;
 pub const MSG_MDCI: u16 = 0x0018;
+
+pub(crate) fn decode_refcount_message(data: &[u8]) -> Result<(u32, u64)> {
+    match data {
+        // Earlier versions of this crate wrote a four-byte count.
+        &[a, b, c, d] => Ok((u32::from_le_bytes([a, b, c, d]), 0)),
+        &[0, a, b, c, d, ..] => Ok((u32::from_le_bytes([a, b, c, d]), 1)),
+        &[version, _, _, _, _, ..] => Err(Error::Unsupported(format!(
+            "object refcount message version {version}"
+        ))),
+        _ => Err(Error::InvalidFormat(
+            "object refcount message is truncated".into(),
+        )),
+    }
+}
 
 /// A raw message from an object header.
 #[derive(Debug, Clone)]
@@ -111,6 +130,45 @@ pub struct ObjectHeader {
     pub messages: Vec<RawMessage>,
 }
 
+pub(crate) struct ObjectRefcountLocation {
+    pub(crate) value_offset: u64,
+    pub(crate) checksum: Option<(u64, usize)>,
+    pub(crate) count: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct ObjectHeaderMessageLocation {
+    pub(crate) type_offset: u64,
+    pub(crate) data_offset: u64,
+    pub(crate) checksum: Option<(u64, usize)>,
+    pub(crate) trailing_gap: usize,
+}
+
+#[derive(Default)]
+struct MessageLocationCollector {
+    tracked_type: Option<u16>,
+    locations: Vec<ObjectHeaderMessageLocation>,
+}
+
+impl MessageLocationCollector {
+    fn record(
+        &mut self,
+        msg_type: u16,
+        type_offset: u64,
+        data_offset: u64,
+        checksum: Option<(u64, usize)>,
+    ) {
+        if self.tracked_type == Some(msg_type) {
+            self.locations.push(ObjectHeaderMessageLocation {
+                type_offset,
+                data_offset,
+                checksum,
+                trailing_gap: 0,
+            });
+        }
+    }
+}
+
 /// Message input for v2 object-header encoding.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectHeaderMessageRef<'a> {
@@ -140,17 +198,74 @@ impl ObjectHeader {
     /// to decide whether this is a v2 (OHDR magic) or v1 (version byte)
     /// header, then hand off to the version-specific decoder in `cache.rs`.
     pub fn read_at<R: Read + Seek>(reader: &mut HdfReader<R>, addr: u64) -> Result<Self> {
+        Self::read_at_inner(reader, addr, &mut MessageLocationCollector::default())
+    }
+
+    pub(crate) fn read_with_refcount_location<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+    ) -> Result<Option<ObjectRefcountLocation>> {
+        let (header, locations) =
+            Self::read_with_message_locations(reader, addr, MSG_OBJ_REF_COUNT)?;
+        if header.version == 1 {
+            let value_offset = addr.checked_add(4).ok_or_else(|| {
+                Error::InvalidFormat("object-header refcount offset overflow".into())
+            })?;
+            return Ok(Some(ObjectRefcountLocation {
+                value_offset,
+                checksum: None,
+                count: header.refcount,
+            }));
+        }
+        let Some(location) = locations.first() else {
+            return Ok(None);
+        };
+        let message = header
+            .messages
+            .iter()
+            .find(|message| message.msg_type == MSG_OBJ_REF_COUNT)
+            .ok_or_else(|| Error::InvalidFormat("object-header refcount is missing".into()))?;
+        let (count, offset) = decode_refcount_message(&message.data)?;
+        let value_offset = location
+            .data_offset
+            .checked_add(offset)
+            .ok_or_else(|| Error::InvalidFormat("object-header refcount offset overflow".into()))?;
+        Ok(Some(ObjectRefcountLocation {
+            value_offset,
+            checksum: location.checksum,
+            count,
+        }))
+    }
+
+    pub(crate) fn read_with_message_locations<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+        msg_type: u16,
+    ) -> Result<(Self, Vec<ObjectHeaderMessageLocation>)> {
+        let mut collector = MessageLocationCollector {
+            tracked_type: Some(msg_type),
+            locations: Vec::new(),
+        };
+        let header = Self::read_at_inner(reader, addr, &mut collector)?;
+        Ok((header, collector.locations))
+    }
+
+    fn read_at_inner<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+        collector: &mut MessageLocationCollector,
+    ) -> Result<Self> {
         reader.seek(addr)?;
 
         let mut first_bytes = [0u8; 4];
         reader.read_bytes_into(&mut first_bytes)?;
 
         let result = if first_bytes == OHDR_MAGIC {
-            Self::read_v2(reader, addr)
+            Self::read_v2(reader, addr, collector)
         } else {
             // Seek back and re-read as v1. The first byte is the version.
             reader.seek(addr)?;
-            Self::read_v1(reader)
+            Self::read_v1(reader, collector)
         };
 
         #[cfg(feature = "tracehash")]
@@ -202,6 +317,103 @@ pub fn encode_v2_with_continuations(
     sizeof_addr: u8,
     sizeof_size: u8,
 ) -> Result<EncodedV2ObjectHeader> {
+    let properties = V2ObjectHeaderProperties {
+        flags,
+        timestamps: (flags & HDR_STORE_TIMES != 0).then_some([0; 4]),
+        attr_phase_change: (flags & HDR_ATTR_STORE_PHASE_CHANGE != 0).then_some([8, 6]),
+    };
+    encode_v2_with_properties(
+        messages,
+        properties,
+        continuation_addrs,
+        chunk0_data_limit,
+        continuation_data_limit,
+        sizeof_addr,
+        sizeof_size,
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct V2ObjectHeaderProperties {
+    flags: u8,
+    timestamps: Option<[u32; 4]>,
+    attr_phase_change: Option<[u16; 2]>,
+}
+
+impl From<&ObjectHeader> for V2ObjectHeaderProperties {
+    fn from(header: &ObjectHeader) -> Self {
+        Self {
+            flags: header.flags,
+            timestamps: header.atime.map(|atime| {
+                [
+                    atime,
+                    header.mtime.unwrap_or_default(),
+                    header.ctime.unwrap_or_default(),
+                    header.btime.unwrap_or_default(),
+                ]
+            }),
+            attr_phase_change: header
+                .max_compact_attrs
+                .zip(header.min_dense_attrs)
+                .map(|(max_compact, min_dense)| [max_compact, min_dense]),
+        }
+    }
+}
+
+pub(crate) fn encode_v2_with_properties(
+    messages: &[ObjectHeaderMessageRef<'_>],
+    properties: V2ObjectHeaderProperties,
+    continuation_addrs: &[u64],
+    chunk0_data_limit: usize,
+    continuation_data_limit: usize,
+    sizeof_addr: u8,
+    sizeof_size: u8,
+) -> Result<EncodedV2ObjectHeader> {
+    encode_v2_header(
+        messages,
+        properties,
+        continuation_addrs,
+        chunk0_data_limit,
+        continuation_data_limit,
+        sizeof_addr,
+        sizeof_size,
+        false,
+    )
+}
+
+pub(crate) fn encode_v2_with_fixed_chunk0(
+    messages: &[ObjectHeaderMessageRef<'_>],
+    properties: V2ObjectHeaderProperties,
+    continuation_addrs: &[u64],
+    chunk0_data_len: usize,
+    continuation_data_limit: usize,
+    sizeof_addr: u8,
+    sizeof_size: u8,
+) -> Result<EncodedV2ObjectHeader> {
+    encode_v2_header(
+        messages,
+        properties,
+        continuation_addrs,
+        chunk0_data_len,
+        continuation_data_limit,
+        sizeof_addr,
+        sizeof_size,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_v2_header(
+    messages: &[ObjectHeaderMessageRef<'_>],
+    properties: V2ObjectHeaderProperties,
+    continuation_addrs: &[u64],
+    chunk0_data_limit: usize,
+    continuation_data_limit: usize,
+    sizeof_addr: u8,
+    sizeof_size: u8,
+    fixed_chunk0: bool,
+) -> Result<EncodedV2ObjectHeader> {
+    let flags = properties.flags;
     if flags & !HDR_V2_KNOWN_FLAGS != 0 {
         return Err(Error::InvalidFormat(format!(
             "object header v2 flags contain reserved bits: {flags:#04x}"
@@ -253,6 +465,10 @@ pub fn encode_v2_with_continuations(
             sizeof_size,
         )?;
     }
+    if fixed_chunk0 {
+        let remaining = chunk0_data_limit - chunk0_data.len();
+        pad_v2_chunk0(&mut chunk0_data, remaining, has_crt_order);
+    }
 
     let chunk0_size_len = chunk0_size_len(chunk0_data.len())?;
     let chunk0_flag = match chunk0_size_len {
@@ -266,11 +482,21 @@ pub fn encode_v2_with_continuations(
             )));
         }
     };
-    let oh_flags = flags | chunk0_flag;
+    let oh_flags = (flags & !HDR_CHUNK0_SIZE_MASK) | chunk0_flag;
     let mut prefix = Vec::new();
     prefix.extend_from_slice(&OHDR_MAGIC);
     prefix.push(2);
     prefix.push(oh_flags);
+    if let Some(timestamps) = properties.timestamps {
+        for value in timestamps {
+            prefix.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    if let Some(attr_phase_change) = properties.attr_phase_change {
+        for value in attr_phase_change {
+            prefix.extend_from_slice(&value.to_le_bytes());
+        }
+    }
     write_le_uint_width(&mut prefix, chunk0_data.len() as u64, chunk0_size_len)?;
     prefix.extend_from_slice(&chunk0_data);
     let checksum = checksum_metadata(&prefix);
@@ -312,6 +538,78 @@ pub fn encode_v2_with_continuations(
         prefix,
         continuation_chunks,
     })
+}
+
+pub(crate) const REPLACEMENT_CAPACITY_ERROR: &str =
+    "object header cannot fit a continuation message at its existing address";
+
+pub(crate) fn encode_v2_replacement(
+    mut prefix: Vec<u8>,
+    chunk0_len: usize,
+    messages: &[ObjectHeaderMessageRef<'_>],
+    continuation_addr: u64,
+    sizeof_addr: u8,
+    sizeof_size: u8,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let tracks_order = prefix[5] & HDR_ATTR_CRT_ORDER_TRACKED != 0;
+    let header_len = v2_message_header_len(tracks_order);
+    let continuation_message_len = header_len + usize::from(sizeof_addr) + usize::from(sizeof_size);
+    let messages = messages
+        .iter()
+        .map(|message| encode_v2_message(message, tracks_order))
+        .collect::<Result<Vec<_>>>()?;
+    let total_len = messages.iter().try_fold(0usize, |total, message| {
+        checked_usize_add(total, message.len(), "object header replacement size")
+    })?;
+    if total_len > chunk0_len && chunk0_len < continuation_message_len {
+        return Err(Error::Unsupported(REPLACEMENT_CAPACITY_ERROR.into()));
+    }
+
+    let chunks =
+        pack_v2_message_chunks(&messages, chunk0_len, usize::MAX, continuation_message_len)?;
+    let mut chunk0 = chunks.into_iter();
+    let chunk0_data = chunk0.next().expect("encoder always creates chunk zero");
+    let mut remaining = chunk0_len - chunk0_data.len();
+    prefix.extend_from_slice(&chunk0_data);
+    let continuation = if let Some(data) = chunk0.next() {
+        append_v2_continuation_message(
+            &mut prefix,
+            continuation_addr,
+            continuation_chunk_file_len(data.len())?,
+            tracks_order,
+            sizeof_addr,
+            sizeof_size,
+        )?;
+        remaining -= continuation_message_len;
+        let mut image = Vec::new();
+        image.extend_from_slice(&OCHK_MAGIC);
+        image.extend_from_slice(&data);
+        image.extend_from_slice(&checksum_metadata(&image).to_le_bytes());
+        Some(image)
+    } else {
+        None
+    };
+
+    pad_v2_chunk0(&mut prefix, remaining, tracks_order);
+    prefix.extend_from_slice(&checksum_metadata(&prefix).to_le_bytes());
+    Ok((prefix, continuation))
+}
+
+fn pad_v2_chunk0(prefix: &mut Vec<u8>, mut remaining: usize, tracks_order: bool) {
+    // A final sub-header-size gap is permitted only with no NIL messages.
+    let header_len = v2_message_header_len(tracks_order);
+    while remaining >= header_len {
+        let mut payload = (remaining - header_len).min(usize::from(u16::MAX));
+        let tail = remaining - header_len - payload;
+        if tail != 0 && tail < header_len {
+            payload -= header_len - tail;
+        }
+        let start = prefix.len();
+        prefix.resize(start + header_len + payload, 0);
+        prefix[start + 1..start + 3].copy_from_slice(&(payload as u16).to_le_bytes());
+        remaining -= header_len + payload;
+    }
+    prefix.resize(prefix.len() + remaining, 0);
 }
 
 fn encode_v2_message(message: &ObjectHeaderMessageRef<'_>, has_crt_order: bool) -> Result<Vec<u8>> {
@@ -607,8 +905,16 @@ mod tests {
             data,
         });
         let continuation_addrs = [64, 128, 192, 256, 320, 384, 448];
-        let encoded =
-            encode_v2_with_continuations(&messages, 0, &continuation_addrs, 25, 25, 8, 8).unwrap();
+        let encoded = encode_v2_with_continuations(
+            &messages,
+            HDR_CHUNK0_SIZE_MASK,
+            &continuation_addrs,
+            25,
+            25,
+            8,
+            8,
+        )
+        .unwrap();
 
         assert_eq!(encoded.continuation_chunks.len(), continuation_addrs.len());
         assert!(encoded.prefix.contains(&(MSG_HEADER_CONTINUATION as u8)));
@@ -626,6 +932,7 @@ mod tests {
         let mut reader = HdfReader::new(Cursor::new(file));
         let header = ObjectHeader::read_at(&mut reader, 0).unwrap();
         assert_eq!(header.version, 2);
+        assert_eq!(header.flags & HDR_CHUNK0_SIZE_MASK, 0);
         assert_eq!(header.messages.len(), messages.len());
         assert_eq!(
             header

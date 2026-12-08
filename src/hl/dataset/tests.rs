@@ -214,6 +214,36 @@ fn virtual_irregular_hyperslab_selection_decodes_and_materializes() {
 }
 
 #[test]
+fn virtual_irregular_hyperslab_visitor_clips_and_merges_overlapping_blocks() {
+    let selection = VirtualSelection::Irregular(vec![
+        IrregularHyperslabBlock {
+            start: vec![1, 1],
+            block: vec![3, 3],
+        },
+        IrregularHyperslabBlock {
+            start: vec![0, 0],
+            block: vec![2, 2],
+        },
+    ]);
+
+    let points = Dataset::materialize_virtual_selection_points(&selection, &[3, 4]).unwrap();
+    assert_eq!(
+        points,
+        [
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [1, 2],
+            [1, 3],
+            [2, 1],
+            [2, 2],
+            [2, 3],
+        ]
+    );
+}
+
+#[test]
 fn virtual_hyperslab_selection_rejects_unknown_flags() {
     let mut encoded = Vec::new();
     le_u32(2, &mut encoded); // H5S_SEL_HYPERSLABS
@@ -657,7 +687,8 @@ fn old_fill_value_must_match_datatype_size_during_dataset_parse() {
         },
     ];
 
-    let err = Dataset::parse_info(&messages, 8, 8)
+    let mut reader = HdfReader::new(Cursor::new([]));
+    let err = Dataset::parse_info(&messages, &mut reader)
         .expect_err("old fill value with mismatched datatype size should fail");
     assert!(
         err.to_string().contains("does not match datatype size"),
@@ -685,7 +716,7 @@ fn vlen_sequence_reads_only_requested_bytes() {
     descriptor.extend_from_slice(&heap_addr.to_le_bytes());
     descriptor.extend_from_slice(&1u32.to_le_bytes());
 
-    let value = Dataset::decode_vlen_value(Some(&base), &descriptor, 8, &mut reader)
+    let value = Dataset::decode_vlen_value(Some(&base), false, &descriptor, 8, &mut reader)
         .expect("exact-length vlen read should succeed");
     match value {
         H5Value::VarLen(values) => {
@@ -717,7 +748,7 @@ fn vlen_string_rejects_short_heap_payload() {
     descriptor.extend_from_slice(&heap_addr.to_le_bytes());
     descriptor.extend_from_slice(&1u32.to_le_bytes());
 
-    let err = Dataset::decode_vlen_value(Some(&base), &descriptor, 8, &mut reader)
+    let err = Dataset::decode_vlen_value(Some(&base), true, &descriptor, 8, &mut reader)
         .expect_err("short vlen string payload should fail");
     assert!(
         err.to_string().contains("payload too short"),

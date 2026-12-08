@@ -1,9 +1,11 @@
 use std::fs;
 
-use hdf5_pure_rust::engine::writer::{DatasetSpec, DtypeSpec, FillValueSpec, HdfFileWriter};
+use hdf5_pure_rust::engine::writer::{
+    ChunkWriteSpec, DatasetSpec, DtypeSpec, FillValueSpec, HdfFileWriter,
+};
 use hdf5_pure_rust::format::messages::data_layout::ChunkIndexType;
 use hdf5_pure_rust::io::reader::UNDEF_ADDR;
-use hdf5_pure_rust::{Dataset, File, H5Type, HyperslabDim, Result, Selection};
+use hdf5_pure_rust::{Dataset, File, H5Type, HyperslabDim, MutableFile, Result, Selection};
 
 fn assert_dataset_shape(ds: &Dataset, expected: &[u64]) -> Result<()> {
     let space = ds.space()?;
@@ -501,6 +503,196 @@ fn test_write_chunked_max_shape_uses_extensible_array_index() {
 }
 
 #[test]
+fn test_write_extensible_array_unlimited_last_axis() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("written_ea_unlimited_last_axis.h5");
+    let data: Vec<u8> = (0..144).collect();
+    let shape = [4, 6, 6];
+    let max_shape = [4, 6, u64::MAX];
+    let chunk_dims = [2, 3, 2];
+
+    let mut writer = HdfFileWriter::new(fs::File::create(&path).unwrap());
+    writer.begin().unwrap();
+    writer.create_root_group().unwrap();
+    for (name, compression) in [("raw", None), ("deflated", Some(3))] {
+        writer
+            .create_chunked_dataset(
+                "/",
+                &DatasetSpec {
+                    name,
+                    shape: &shape,
+                    max_shape: Some(&max_shape),
+                    dtype: DtypeSpec::U8,
+                    data: &data,
+                },
+                &chunk_dims,
+                compression,
+                false,
+            )
+            .unwrap();
+    }
+    let fill = [255];
+    let supplied_chunk = [200; 12];
+    writer
+        .create_chunked_dataset_from_chunks_with_attrs_and_fill(
+            "/",
+            &DatasetSpec {
+                name: "sparse",
+                shape: &shape,
+                max_shape: Some(&max_shape),
+                dtype: DtypeSpec::U8,
+                data: &[],
+            },
+            &chunk_dims,
+            &[ChunkWriteSpec {
+                coords: &[0, 0, 2],
+                data: &supplied_chunk,
+            }],
+            None,
+            false,
+            false,
+            Some(FillValueSpec::with_value(1, 2, &fill)),
+            &[],
+        )
+        .unwrap();
+    writer.finalize().unwrap();
+
+    assert_h5py_script(
+        &path,
+        "import numpy as np\n\
+         assert f['raw'].maxshape == (4, 6, None)\n\
+         dense = np.arange(144, dtype='u1').reshape(4, 6, 6)\n\
+         np.testing.assert_array_equal(f['raw'][:], dense)\n\
+         np.testing.assert_array_equal(f['deflated'][:], dense)\n\
+         sparse = np.full((4, 6, 6), 255, dtype='u1')\n\
+         sparse[:2, :3, 2:4] = 200\n\
+         np.testing.assert_array_equal(f['sparse'][:], sparse)",
+        "extensible arrays with a non-leading unlimited axis",
+    );
+
+    let file = File::open(&path).unwrap();
+    for name in ["raw", "deflated"] {
+        let dataset = file.dataset(name).unwrap();
+        assert_eq!(
+            dataset.info().unwrap().layout.chunk_index_type,
+            Some(ChunkIndexType::ExtensibleArray)
+        );
+        assert_eq!(dataset.read::<u8>().unwrap(), data);
+    }
+    let sparse = file.dataset("sparse").unwrap();
+    assert_eq!(
+        sparse.info().unwrap().layout.chunk_index_type,
+        Some(ChunkIndexType::ExtensibleArray)
+    );
+    let mut expected = vec![255; 144];
+    for plane in 0..2 {
+        for row in 0..3 {
+            let start = plane * 36 + row * 6 + 2;
+            expected[start..start + 2].fill(200);
+        }
+    }
+    assert_eq!(sparse.read::<u8>().unwrap(), expected);
+}
+
+#[test]
+fn test_write_partial_chunks_use_fill_on_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("written_edge_chunk_fill.h5");
+    let mut writer = HdfFileWriter::new(fs::File::create(&path).unwrap());
+    writer.begin().unwrap();
+    writer.create_root_group().unwrap();
+    let fill = 0x1234u16;
+    let fill_bytes = fill.to_le_bytes();
+    let data: Vec<u8> = (1..=12u16).flat_map(u16::to_le_bytes).collect();
+    let cases = [
+        ("raw_slab", None, 4, 4, 0),
+        ("deflated_slab", Some(3), 4, 4, 2),
+        ("raw_grid", None, 3, 2, 2),
+        ("deflated_grid", Some(3), 3, 2, 0),
+        ("never_fill", None, 4, 4, 1),
+    ];
+
+    for (name, compression, column_count, chunk_width, fill_time) in cases {
+        writer
+            .create_chunked_dataset_with_fill(
+                "/",
+                &DatasetSpec {
+                    name,
+                    shape: &[3, column_count],
+                    max_shape: Some(&[u64::MAX, 4]),
+                    dtype: DtypeSpec::U16,
+                    data: &data[..6 * column_count as usize],
+                },
+                &[2, chunk_width],
+                compression,
+                false,
+                Some(FillValueSpec::with_value(1, fill_time, &fill_bytes)),
+            )
+            .unwrap();
+    }
+
+    let supplied_chunk: Vec<u8> = [7u16, 9].into_iter().flat_map(u16::to_le_bytes).collect();
+    writer
+        .create_chunked_dataset_from_chunks_with_attrs_and_fill(
+            "/",
+            &DatasetSpec {
+                name: "explicit",
+                shape: &[3],
+                max_shape: Some(&[u64::MAX]),
+                dtype: DtypeSpec::U16,
+                data: &[],
+            },
+            &[2],
+            &[ChunkWriteSpec {
+                coords: &[2],
+                data: &supplied_chunk,
+            }],
+            None,
+            false,
+            false,
+            Some(FillValueSpec::with_value(1, 2, &fill_bytes)),
+            &[],
+        )
+        .unwrap();
+    writer.finalize().unwrap();
+    drop(writer);
+
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    for (name, _, column_count, _, fill_time) in cases {
+        file.resize_dataset(name, &[4, 4]).unwrap();
+        let mut expected = [if fill_time == 1 { 0 } else { fill }; 16];
+        for row in 0..3 {
+            for col in 0..column_count as usize {
+                expected[row * 4 + col] = (row * column_count as usize + col + 1) as u16;
+            }
+        }
+        assert_eq!(file.dataset(name).unwrap().read::<u16>().unwrap(), expected);
+    }
+    file.resize_dataset("explicit", &[4]).unwrap();
+    assert_eq!(
+        file.dataset("explicit").unwrap().read::<u16>().unwrap(),
+        [fill, fill, 7, 9]
+    );
+    drop(file);
+
+    assert_h5py_script(
+        &path,
+        "import numpy as np\n\
+         slab = np.vstack([np.arange(1, 13).reshape(3, 4), np.full((1, 4), 4660)])\n\
+         grid = np.full((4, 4), 4660)\n\
+         grid[:3, :3] = np.arange(1, 10).reshape(3, 3)\n\
+         np.testing.assert_array_equal(f['raw_slab'][:], slab)\n\
+         np.testing.assert_array_equal(f['deflated_slab'][:], slab)\n\
+         np.testing.assert_array_equal(f['raw_grid'][:], grid)\n\
+         np.testing.assert_array_equal(f['deflated_grid'][:], grid)\n\
+         slab[3] = 0\n\
+         np.testing.assert_array_equal(f['never_fill'][:], slab)\n\
+         assert f['explicit'][:].tolist() == [4660, 4660, 7, 9]",
+        "partial chunks with a nonzero fill value",
+    );
+}
+
+#[test]
 fn test_write_extensible_array_partial_edge_chunk_h5py_read() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("written_ea_partial_edge_chunk.h5");
@@ -907,7 +1099,9 @@ fn test_hyperslab_read_across_partial_edge_chunk_matches_full_read() {
     let shape: [u64; 3] = [7, 10, 13];
     let chunk: [u64; 3] = [4, 4, 8];
     let n = (shape[0] * shape[1] * shape[2]) as usize;
-    let data: Vec<u16> = (0..n).map(|i| (i as u16).wrapping_mul(7).wrapping_add(1)).collect();
+    let data: Vec<u16> = (0..n)
+        .map(|i| (i as u16).wrapping_mul(7).wrapping_add(1))
+        .collect();
     let data_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
 
     for (name, compression) in [("raw", None), ("deflate", Some(4))] {

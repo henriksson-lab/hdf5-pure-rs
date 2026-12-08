@@ -3,7 +3,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 use crate::engine::allocator::FileAllocator;
 use crate::error::{Error, Result};
-use crate::format::checksum::checksum_metadata;
+use crate::format::checksum::{checksum_metadata, MetadataChecksumSuffix};
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::object_header::*;
 use crate::format::superblock::Superblock;
@@ -11,12 +11,19 @@ use crate::io::reader::UNDEF_ADDR;
 
 const MAX_DATASPACE_RANK: usize = 32;
 const OBJECT_HEADER_CHUNK_DATA_LIMIT: usize = 128 * 1024;
+const DATASET_REFCOUNT_MESSAGE_LEN: usize = 9;
 const FIXED_ARRAY_CHUNK_PAGE_BITS: u8 = 12;
 const BTREE_V2_CHUNK_NODE_SIZE: usize = 512;
 const BTREE_V2_CHUNK_SPLIT_PERCENT: u8 = 100;
 const BTREE_V2_CHUNK_MERGE_PERCENT: u8 = 40;
 const EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT: usize = u8::MAX as usize;
 const EXTENSIBLE_ARRAY_MAX_WRITER_ELEMENTS: usize = 1_000_000;
+const SHARED_MESSAGE_MAX_LIST_SIZE: u32 = 5000;
+const SHARED_MESSAGE_TYPE_FLAGS: u32 = (1 << MSG_DATASPACE)
+    | (1 << MSG_DATATYPE)
+    | (1 << MSG_FILL_VALUE)
+    | (1 << MSG_FILTER_PIPELINE)
+    | (1 << MSG_ATTRIBUTE);
 const WRITER_MANAGED_HEAP_MIN_SIZE_BITS: u16 = 32;
 const WRITER_MANAGED_HEAP_TABLE_WIDTH: u16 = 4;
 const WRITER_MANAGED_HEAP_INDIRECT_THRESHOLD: usize = 4096;
@@ -36,12 +43,13 @@ pub struct HdfFileWriter<W: Write + Seek> {
     file_space_page_size: u64,
     shared_mesg_indexes: Vec<SharedMessageIndexConfig>,
     shared_mesg_phase_change: (u32, u32),
-    /// Map of group path -> object header address.
-    groups: HashMap<String, u64>,
+    /// Map of group paths to their original object-header allocations.
+    groups: HashMap<String, GroupHeaderSlot>,
     /// Pending links: (parent_path, child_name, child_addr).
     links: Vec<(String, String, u64)>,
-    /// Pending hard-link aliases: (parent_path, link_name, target_path).
-    hard_links: Vec<(String, String, String)>,
+    /// Pending hard-link aliases: (parent_path, link_name, target_addr).
+    hard_links: Vec<(String, String, u64)>,
+    dataset_refcount_slots: HashMap<u64, DatasetRefcountSlot>,
     /// Pending pre-encoded attribute messages for the root group.
     pending_root_attrs: Vec<(u16, Vec<u8>)>,
     /// Pending root attributes added through the typed writer API.
@@ -50,6 +58,17 @@ pub struct HdfFileWriter<W: Write + Seek> {
     pending_group_attr_specs: HashMap<String, Vec<OwnedAttrSpec>>,
     /// Pre-encoded link messages (for soft/external links): (parent_path, child_name, encoded_link_msg).
     special_links: Vec<(String, String, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy)]
+struct GroupHeaderSlot {
+    addr: u64,
+    chunk0_len: usize,
+}
+
+struct DatasetRefcountSlot {
+    addr: u64,
+    checksum: MetadataChecksumSuffix<DATASET_REFCOUNT_MESSAGE_LEN>,
 }
 
 /// Describes an attribute to attach.
@@ -127,6 +146,10 @@ enum ChunkIndexEntries<'a> {
     LinearSlots {
         slots: &'a [Option<ChunkBTreeEntry>],
     },
+    Reordered {
+        entries: &'a ChunkIndexEntries<'a>,
+        order: &'a [usize],
+    },
     Sequential {
         first_addr: u64,
         chunk_size: u32,
@@ -148,6 +171,7 @@ impl<'a> ChunkIndexEntries<'a> {
         match self {
             Self::Materialized(entries) => entries.len(),
             Self::LinearSlots { slots } => slots.len(),
+            Self::Reordered { order, .. } => order.len(),
             Self::Sequential { count, .. } => *count,
         }
     }
@@ -171,6 +195,12 @@ impl<'a> ChunkIndexEntries<'a> {
                     "linear chunk index slot out of bounds".into(),
                 )),
             },
+            Self::Reordered { entries, order } => {
+                let source = order.get(index).ok_or_else(|| {
+                    Error::InvalidFormat("reordered chunk index slot out of bounds".into())
+                })?;
+                entries.entry_at(*source)
+            }
             Self::Sequential {
                 first_addr,
                 chunk_size,
@@ -274,6 +304,15 @@ pub enum DtypeSpec {
 }
 
 impl DtypeSpec {
+    fn contains_vlen(&self) -> bool {
+        match self {
+            Self::VarLenUtf8String => true,
+            Self::Compound { fields, .. } => fields.iter().any(|field| field.dtype.contains_vlen()),
+            Self::Array { base, .. } | Self::Enum { base, .. } => base.contains_vlen(),
+            _ => false,
+        }
+    }
+
     /// Encoded byte size of one element of this datatype (mirrors `H5O__dtype_size`).
     pub fn size(&self) -> u32 {
         match self {
@@ -322,7 +361,7 @@ impl DtypeSpec {
                 DtypeSpec::FixedUtf8String { len, padding } => {
                     Self::encode_fixed_string_into(out, *len, *padding, true)?
                 }
-                DtypeSpec::VarLenUtf8String => Self::encode_vlen_utf8_string_into(out),
+                DtypeSpec::VarLenUtf8String => Self::encode_vlen_utf8_string_into(out, self.size()),
                 DtypeSpec::Compound { size, fields } => {
                     Self::encode_compound_into(out, *size, fields)?
                 }
@@ -436,10 +475,10 @@ impl DtypeSpec {
     }
 
     /// Append a variable-length UTF-8 string datatype message.
-    fn encode_vlen_utf8_string_into(buf: &mut Vec<u8>) {
+    fn encode_vlen_utf8_string_into(buf: &mut Vec<u8>, descriptor_size: u32) {
         buf.push(0x19);
         buf.extend_from_slice(&[0x01, 0x01, 0x00]);
-        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&descriptor_size.to_le_bytes());
         buf.extend_from_slice(&[
             0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
             0x00, 0x00,
@@ -789,18 +828,22 @@ fn extensible_array_max_elements_bits(elements: usize) -> Result<u8> {
 }
 
 /// Append a dataspace message.
-fn encode_dataspace_into(out: &mut Vec<u8>, shape: &[u64]) -> Result<()> {
+fn encode_dataspace_into(out: &mut Vec<u8>, shape: &[u64], sizeof_size: u8) -> Result<()> {
     if shape.len() > MAX_DATASPACE_RANK {
         return Err(Error::InvalidFormat(format!(
             "dataspace rank {} exceeds supported maximum {MAX_DATASPACE_RANK}",
             shape.len()
         )));
     }
-    encode_dataspace_impl_into(out, shape, None)
+    encode_dataspace_impl_into(out, shape, None, sizeof_size)
 }
 
 /// Append the dataspace for a dataset spec, including max-shape.
-fn encode_dataspace_for_spec_into(out: &mut Vec<u8>, spec: &DatasetSpec<'_>) -> Result<()> {
+fn encode_dataspace_for_spec_into(
+    out: &mut Vec<u8>,
+    spec: &DatasetSpec<'_>,
+    sizeof_size: u8,
+) -> Result<()> {
     if spec.shape.len() > MAX_DATASPACE_RANK {
         return Err(Error::InvalidFormat(format!(
             "dataspace rank {} exceeds supported maximum {MAX_DATASPACE_RANK}",
@@ -823,7 +866,7 @@ fn encode_dataspace_for_spec_into(out: &mut Vec<u8>, spec: &DatasetSpec<'_>) -> 
             }
         }
     }
-    encode_dataspace_impl_into(out, spec.shape, spec.max_shape)
+    encode_dataspace_impl_into(out, spec.shape, spec.max_shape, sizeof_size)
 }
 
 /// Append a dataspace from a shape and optional max-shape.
@@ -831,6 +874,7 @@ fn encode_dataspace_impl_into(
     buf: &mut Vec<u8>,
     shape: &[u64],
     max_shape: Option<&[u64]>,
+    sizeof_size: u8,
 ) -> Result<()> {
     if shape.is_empty() {
         // Scalar
@@ -846,11 +890,11 @@ fn encode_dataspace_impl_into(
         buf.push(if max_shape.is_some() { 0x01 } else { 0 }); // flags
         buf.push(1); // type = simple
         for &d in shape {
-            buf.extend_from_slice(&d.to_le_bytes());
+            append_encoded_size(buf, d, sizeof_size)?;
         }
         if let Some(max_shape) = max_shape {
             for &d in max_shape {
-                buf.extend_from_slice(&d.to_le_bytes());
+                append_encoded_size(buf, d, sizeof_size)?;
             }
         }
     }
@@ -1344,12 +1388,13 @@ fn encode_attribute_message_into(
     dtype: &DtypeSpec,
     shape: &[u64],
     data: &[u8],
+    sizeof_size: u8,
 ) -> Result<()> {
     validate_attr_payload(name, dtype, shape, data)?;
     let mut dtype_bytes = Vec::new();
     dtype.encode_into(&mut dtype_bytes)?;
     let mut ds_bytes = Vec::new();
-    encode_dataspace_into(&mut ds_bytes, shape)?;
+    encode_dataspace_into(&mut ds_bytes, shape, sizeof_size)?;
     let name_bytes = name.as_bytes();
     let name_with_null = name_bytes.len() + 1; // include null terminator
     let name_with_null = u16::try_from(name_with_null).map_err(|_| {
@@ -1419,7 +1464,7 @@ fn encode_attr_info_message_into(
     Ok(())
 }
 
-fn attrs_need_dense_storage(attrs: &[AttrSpec<'_>]) -> Result<bool> {
+fn attrs_need_dense_storage(attrs: &[AttrSpec<'_>], sizeof_size: u8) -> Result<bool> {
     if attrs.len() > 8 {
         return Ok(true);
     }
@@ -1432,6 +1477,7 @@ fn attrs_need_dense_storage(attrs: &[AttrSpec<'_>]) -> Result<bool> {
             &attr.dtype,
             attr.shape,
             attr.data,
+            sizeof_size,
         )?;
         if u16::try_from(attr_bytes.len()).is_err() {
             return Ok(true);
@@ -1489,7 +1535,7 @@ fn encode_fill_value_message_into(
 /// Encode a global heap collection (mirrors `H5HG__cache_heap_serialize`).
 const MAX_GLOBAL_HEAP_OBJECTS_PER_COLLECTION: usize = u16::MAX as usize;
 
-fn encode_global_heap_collection<T: AsRef<[u8]>>(
+pub(crate) fn encode_global_heap_collection<T: AsRef<[u8]>>(
     objects: &[T],
     sizeof_size: u8,
 ) -> Result<Vec<u8>> {
@@ -1505,16 +1551,14 @@ fn encode_global_heap_collection<T: AsRef<[u8]>>(
     }
 
     let size_len = usize::from(sizeof_size);
-    let heap_header_len = 8usize
-        .checked_add(size_len)
-        .ok_or_else(|| Error::InvalidFormat("global heap header size overflow".into()))?;
-    let object_header_len = heap_header_len;
+    let heap_header_len = crate::format::global_heap::aligned_global_heap_header_len(sizeof_size)?;
 
     let mut buf = Vec::new();
     buf.extend_from_slice(b"GCOL");
     buf.push(1);
     buf.extend_from_slice(&[0; 3]);
     append_encoded_size(&mut buf, 0, sizeof_size)?;
+    buf.resize(heap_header_len, 0);
 
     for (idx, object) in objects.iter().enumerate() {
         let object = object.as_ref();
@@ -1531,10 +1575,12 @@ fn encode_global_heap_collection<T: AsRef<[u8]>>(
 
         let object_index = u16::try_from(idx + 1)
             .map_err(|_| Error::InvalidFormat("global heap object index exceeds u16".into()))?;
+        let object_begin = buf.len();
         buf.extend_from_slice(&object_index.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&[0; 4]);
         append_encoded_size(&mut buf, object_size, sizeof_size)?;
+        buf.resize(object_begin + heap_header_len, 0);
         buf.extend_from_slice(object);
         let padded_end = buf
             .len()
@@ -1543,26 +1589,17 @@ fn encode_global_heap_collection<T: AsRef<[u8]>>(
         buf.resize(padded_end, 0);
     }
 
-    let min_collection_size = 4096usize;
-    let target_size = buf
-        .len()
-        .max(min_collection_size)
-        .checked_add(4095)
-        .map(|size| size & !4095)
-        .ok_or_else(|| Error::InvalidFormat("global heap collection size overflow".into()))?;
+    let target_size =
+        crate::format::global_heap::global_heap_collection_size(buf.len(), sizeof_size)?;
     let free_size = target_size
         .checked_sub(buf.len())
         .ok_or_else(|| Error::InvalidFormat("global heap free object size overflow".into()))?;
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&[0; 4]);
-    let free_size = u64::try_from(free_size)
-        .map_err(|_| Error::InvalidFormat("global heap free object size exceeds u64".into()))?;
-    append_encoded_size(&mut buf, free_size, sizeof_size)?;
-    debug_assert_eq!(
-        buf.len(),
-        object_header_len + (target_size - free_size as usize)
-    );
+    if free_size >= heap_header_len {
+        buf.extend_from_slice(&[0; 8]);
+        let free_size = u64::try_from(free_size)
+            .map_err(|_| Error::InvalidFormat("global heap free object size exceeds u64".into()))?;
+        append_encoded_size(&mut buf, free_size, sizeof_size)?;
+    }
     buf.resize(target_size, 0);
 
     let collection_size = u64::try_from(buf.len()).map_err(|_| {
@@ -1677,17 +1714,6 @@ fn read_encoded_size_le_at(data: &[u8], pos: usize, sizeof_size: u8, context: &s
     let mut encoded = [0; 8];
     encoded[..bytes.len()].copy_from_slice(bytes);
     Ok(u64::from_le_bytes(encoded))
-}
-
-/// Hash a dense-link record using its name field.
-fn dense_record_hash(record: &[u8]) -> Result<u32> {
-    let bytes = record
-        .get(..4)
-        .ok_or_else(|| Error::InvalidFormat("dense B-tree record hash is truncated".into()))?;
-    let bytes: [u8; 4] = bytes
-        .try_into()
-        .map_err(|_| Error::InvalidFormat("dense B-tree record hash is truncated".into()))?;
-    Ok(u32::from_le_bytes(bytes))
 }
 
 fn dense_btree_leaf_capacity(node_size: usize, record_size: usize) -> Result<usize> {
@@ -1924,7 +1950,11 @@ fn managed_heap_max_size_bits_for_block(block_size: usize) -> Result<u16> {
 }
 
 /// Verify a chunked dataset spec for consistency before writing.
-fn validate_chunked_dataset_spec(spec: &DatasetSpec<'_>, chunk_dims: &[u64]) -> Result<usize> {
+fn validate_chunked_dataset_spec(
+    spec: &DatasetSpec<'_>,
+    chunk_dims: &[u64],
+    element_size: usize,
+) -> Result<usize> {
     let ndims = spec.shape.len();
     if ndims == 0 {
         return Err(Error::InvalidFormat(
@@ -1972,8 +2002,6 @@ fn validate_chunked_dataset_spec(spec: &DatasetSpec<'_>, chunk_dims: &[u64]) -> 
     let chunk_elements_u64 = shape_element_count(chunk_dims)?;
     let chunk_elements = usize::try_from(chunk_elements_u64)
         .map_err(|_| Error::InvalidFormat("chunk element count exceeds usize".into()))?;
-    let element_size = usize::try_from(spec.dtype.size())
-        .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
     if u32::try_from(element_size).is_err() {
         return Err(Error::InvalidFormat(
             "dataset element size exceeds 32-bit chunk-layout field".into(),
@@ -1995,6 +2023,18 @@ fn chunk_grid_is_sequential_row_major(shape: &[u64], chunk_dims: &[u64]) -> bool
         .zip(chunk_dims)
         .skip(1)
         .all(|(&dim, &chunk_dim)| dim == chunk_dim)
+}
+
+fn fill_chunk_padding(bytes: &mut [u8], fill_value: Option<&[u8]>) {
+    match fill_value {
+        None => bytes.fill(0),
+        Some(&[byte]) => bytes.fill(byte),
+        Some(value) => {
+            for element in bytes.chunks_exact_mut(value.len()) {
+                element.copy_from_slice(value);
+            }
+        }
+    }
 }
 
 fn full_chunk_row_major_payload_slice<'a>(
@@ -2456,6 +2496,13 @@ fn validate_dataset_data_len(spec: &DatasetSpec<'_>) -> Result<()> {
     validate_dtype_spec(&spec.dtype)?;
     let dtype_size = usize::try_from(spec.dtype.size())
         .map_err(|_| Error::InvalidFormat("dataset datatype size exceeds usize".into()))?;
+    validate_dataset_data_len_with_element_size(spec, dtype_size)
+}
+
+fn validate_dataset_data_len_with_element_size(
+    spec: &DatasetSpec<'_>,
+    dtype_size: usize,
+) -> Result<()> {
     if dtype_size == 0 {
         return Err(Error::InvalidFormat(
             "dataset datatype size must be nonzero".into(),
@@ -2473,6 +2520,10 @@ fn validate_dataset_data_len(spec: &DatasetSpec<'_>) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+struct TypedVlenStrings<'a> {
+    fill: Option<&'a str>,
 }
 
 /// Reject empty or NUL-containing child names.
@@ -2648,6 +2699,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             groups: HashMap::new(),
             links: Vec::new(),
             hard_links: Vec::new(),
+            dataset_refcount_slots: HashMap::new(),
             pending_root_attrs: Vec::new(),
             pending_root_attr_specs: Vec::new(),
             pending_group_attr_specs: HashMap::new(),
@@ -2691,20 +2743,34 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 indexes.len()
             )));
         }
-        if phase_change.0 > u32::from(u16::MAX) || phase_change.1 > u32::from(u16::MAX) {
+        let (max_list, min_btree) = phase_change;
+        if max_list > SHARED_MESSAGE_MAX_LIST_SIZE || min_btree > SHARED_MESSAGE_MAX_LIST_SIZE {
             return Err(Error::InvalidFormat(
-                "shared-message phase-change thresholds exceed on-disk u16 width".into(),
+                "shared-message phase-change thresholds exceed libhdf5's list size limit".into(),
             ));
         }
+        if min_btree > max_list + 1 {
+            return Err(Error::InvalidFormat(
+                "shared-message B-tree cutoff exceeds the list cutoff plus one".into(),
+            ));
+        }
+        let mut assigned_flags = 0;
         for (index, config) in indexes.iter().enumerate() {
-            if config.message_type_flags > u32::from(u16::MAX) {
+            let flags = config.message_type_flags;
+            if flags & !SHARED_MESSAGE_TYPE_FLAGS != 0 {
                 return Err(Error::InvalidFormat(format!(
-                    "shared-message index {index} type flags exceed on-disk u16 width"
+                    "shared-message index {index} has unrecognized type flags"
                 )));
             }
+            if flags & assigned_flags != 0 {
+                return Err(Error::InvalidFormat(format!(
+                    "shared-message index {index} repeats types assigned to another index"
+                )));
+            }
+            assigned_flags |= flags;
         }
         self.shared_mesg_indexes = indexes.to_vec();
-        self.shared_mesg_phase_change = phase_change;
+        self.shared_mesg_phase_change = (max_list, if max_list == 0 { 0 } else { min_btree });
         Ok(())
     }
 
@@ -2777,12 +2843,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 ))
             })?;
             out.push(0); // Index header version.
-            out.push(0); // Empty indexes are stored as unsorted lists.
+            out.push(u8::from(max_list == 0)); // Initial index kind, before any allocations.
             out.extend_from_slice(&flags.to_le_bytes());
             out.extend_from_slice(&config.minimum_message_size.to_le_bytes());
             out.extend_from_slice(&max_list.to_le_bytes());
             out.extend_from_slice(&min_btree.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // Number of messages.
+            out.extend_from_slice(&0u16.to_le_bytes()); // Number of messages.
             append_encoded_addr(&mut out, UNDEF_ADDR, self.sizeof_addr)?;
             append_encoded_addr(&mut out, UNDEF_ADDR, self.sizeof_addr)?;
         }
@@ -2854,7 +2920,21 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
     /// Encode, allocate, and write a v2 object header plus any continuation chunks.
     fn write_v2_object_header(&mut self, messages: &[(u16, &[u8])], flags: u8) -> Result<u64> {
-        let message_refs: Vec<ObjectHeaderMessageRef<'_>> = messages
+        self.write_v2_object_header_with_slot(messages, flags, None, false)
+    }
+
+    fn write_dataset_object_header(&mut self, messages: &[(u16, &[u8])]) -> Result<u64> {
+        self.write_v2_object_header_with_slot(messages, 0, None, true)
+    }
+
+    fn write_v2_object_header_with_slot(
+        &mut self,
+        messages: &[(u16, &[u8])],
+        flags: u8,
+        slot: Option<GroupHeaderSlot>,
+        reserve_dataset_refcount: bool,
+    ) -> Result<u64> {
+        let mut message_refs: Vec<ObjectHeaderMessageRef<'_>> = messages
             .iter()
             .map(|(msg_type, data)| ObjectHeaderMessageRef {
                 msg_type: *msg_type,
@@ -2864,21 +2944,55 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             })
             .collect();
 
+        if reserve_dataset_refcount {
+            // Until an alias is finalized, the reserved bytes are a valid NIL
+            // message. Making it the last message also keeps the checksum
+            // patch bounded when the object header has continuation chunks.
+            message_refs.push(ObjectHeaderMessageRef {
+                msg_type: MSG_NIL,
+                flags: 0,
+                creation_index: None,
+                data: &[0; DATASET_REFCOUNT_MESSAGE_LEN - 4],
+            });
+        }
+
+        let sizeof_addr = self.sizeof_addr;
+        let sizeof_size = self.sizeof_size;
+        let encode = |addresses: &[u64]| {
+            if let Some(slot) = slot {
+                let continuation_limit = if sizeof_size == 2 {
+                    usize::from(u16::MAX) - 8
+                } else {
+                    OBJECT_HEADER_CHUNK_DATA_LIMIT
+                };
+                encode_v2_with_fixed_chunk0(
+                    &message_refs,
+                    V2ObjectHeaderProperties::default(),
+                    addresses,
+                    slot.chunk0_len,
+                    continuation_limit,
+                    sizeof_addr,
+                    sizeof_size,
+                )
+            } else {
+                encode_v2_with_continuations(
+                    &message_refs,
+                    flags,
+                    addresses,
+                    OBJECT_HEADER_CHUNK_DATA_LIMIT,
+                    OBJECT_HEADER_CHUNK_DATA_LIMIT,
+                    sizeof_addr,
+                    sizeof_size,
+                )
+            }
+        };
         let mut continuation_addrs = Vec::new();
         let encoded = loop {
-            match encode_v2_with_continuations(
-                &message_refs,
-                flags,
-                &continuation_addrs,
-                OBJECT_HEADER_CHUNK_DATA_LIMIT,
-                OBJECT_HEADER_CHUNK_DATA_LIMIT,
-                self.sizeof_addr,
-                self.sizeof_size,
-            ) {
+            match encode(&continuation_addrs) {
                 Ok(encoded) => break encoded,
                 Err(err)
                     if err.to_string().contains("continuation addresses")
-                        && continuation_addrs.len() < messages.len() =>
+                        && continuation_addrs.len() < message_refs.len() =>
                 {
                     continuation_addrs.push(0);
                 }
@@ -2886,10 +3000,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             }
         };
 
-        let oh_addr = self.allocator.allocate(
-            u64_from_usize_writer(encoded.prefix.len(), "object header size")?,
-            8,
-        );
+        let oh_addr = match slot {
+            Some(slot) => slot.addr,
+            None => self.allocator.allocate(
+                u64_from_usize_writer(encoded.prefix.len(), "object header size")?,
+                8,
+            ),
+        };
         let real_continuation_addrs = encoded
             .continuation_chunks
             .iter()
@@ -2901,15 +3018,30 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let encoded = encode_v2_with_continuations(
-            &message_refs,
-            flags,
-            &real_continuation_addrs,
-            OBJECT_HEADER_CHUNK_DATA_LIMIT,
-            OBJECT_HEADER_CHUNK_DATA_LIMIT,
-            self.sizeof_addr,
-            self.sizeof_size,
-        )?;
+        let encoded = encode(&real_continuation_addrs)?;
+        if reserve_dataset_refcount {
+            let (last_addr, last_image) = encoded
+                .continuation_chunks
+                .last()
+                .map_or((oh_addr, encoded.prefix.as_slice()), |(addr, image)| {
+                    (*addr, image.as_slice())
+                });
+            let suffix_offset = last_image
+                .len()
+                .checked_sub(DATASET_REFCOUNT_MESSAGE_LEN + 4)
+                .ok_or_else(|| Error::InvalidFormat("dataset refcount slot is missing".into()))?;
+            let metadata = &last_image[..suffix_offset + DATASET_REFCOUNT_MESSAGE_LEN];
+            let addr = last_addr
+                .checked_add(u64_from_usize_writer(
+                    suffix_offset,
+                    "dataset refcount offset",
+                )?)
+                .ok_or_else(|| Error::InvalidFormat("dataset refcount address overflow".into()))?;
+            let checksum = MetadataChecksumSuffix::new(metadata)
+                .ok_or_else(|| Error::InvalidFormat("dataset refcount slot is missing".into()))?;
+            self.dataset_refcount_slots
+                .insert(oh_addr, DatasetRefcountSlot { addr, checksum });
+        }
         self.write_at(oh_addr, &encoded.prefix)?;
         for (addr, image) in encoded.continuation_chunks {
             self.write_at(addr, &image)?;
@@ -2918,32 +3050,41 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         Ok(oh_addr)
     }
 
-    /// Write an empty group object header (will be rewritten with links in finalize).
-    fn write_group_object_header(&mut self, extra_messages: &[(u16, &[u8])]) -> Result<u64> {
-        let messages: Vec<(u16, &[u8])> = extra_messages.to_vec();
-        self.write_v2_object_header(&messages, 0)
+    /// Write a group header that remains valid if the group stays empty.
+    fn write_group_object_header(&mut self) -> Result<GroupHeaderSlot> {
+        let group_info = [0, 0];
+        let mut link_info = Vec::new();
+        encode_link_info_message_into(&mut link_info, UNDEF_ADDR, UNDEF_ADDR, self.sizeof_addr)?;
+        let messages = [
+            (MSG_GROUP_INFO, group_info.as_slice()),
+            (MSG_LINK_INFO, link_info.as_slice()),
+        ];
+        let addr = self.write_v2_object_header(&messages, 0)?;
+        // Both messages have four-byte v2 headers and no creation indices.
+        let chunk0_len = 8 + group_info.len() + link_info.len();
+        Ok(GroupHeaderSlot { addr, chunk0_len })
     }
 
     /// Create the root group.
     pub fn create_root_group(&mut self) -> Result<u64> {
-        let addr = self.write_group_object_header(&[])?;
-        self.groups.insert("/".to_string(), addr);
-        Ok(addr)
+        let slot = self.write_group_object_header()?;
+        self.groups.insert("/".to_string(), slot);
+        Ok(slot.addr)
     }
 
     /// Create a sub-group.
     pub fn create_group(&mut self, parent: &str, name: &str) -> Result<u64> {
         self.ensure_child_name_available(parent, name)?;
-        let addr = self.write_group_object_header(&[])?;
+        let slot = self.write_group_object_header()?;
         let full_path = if parent == "/" {
             format!("/{name}")
         } else {
             format!("{parent}/{name}")
         };
-        self.groups.insert(full_path.clone(), addr);
+        self.groups.insert(full_path, slot);
         self.links
-            .push((parent.to_string(), name.to_string(), addr));
-        Ok(addr)
+            .push((parent.to_string(), name.to_string(), slot.addr));
+        Ok(slot.addr)
     }
 
     /// Create a soft link in a group.
@@ -2973,14 +3114,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     /// Create a hard-link alias in a group.
     pub fn create_hard_link(&mut self, parent: &str, name: &str, target_path: &str) -> Result<()> {
         self.ensure_child_name_available(parent, name)?;
-        self.object_addr_for_path(target_path).ok_or_else(|| {
+        let target_addr = self.object_addr_for_path(target_path).ok_or_else(|| {
             Error::InvalidFormat(format!("hard link target '{target_path}' not found"))
         })?;
-        self.hard_links.push((
-            parent.to_string(),
-            name.to_string(),
-            normalize_object_path(target_path),
-        ));
+        self.hard_links
+            .push((parent.to_string(), name.to_string(), target_addr));
         Ok(())
     }
 
@@ -3014,7 +3152,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
         let compact_data_len = u16::try_from(spec.data.len()).map_err(|_| {
             Error::InvalidFormat(format!(
                 "compact dataset payload is {} bytes, maximum is {}",
@@ -3038,7 +3176,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             (MSG_LAYOUT, layout_bytes),
         ];
 
-        if attrs_need_dense_storage(attrs)? {
+        if attrs_need_dense_storage(attrs, self.sizeof_size)? {
             let (heap_addr, btree_addr) = self.write_dense_attribute_storage(attrs)?;
             messages.push((MSG_ATTR_INFO, {
                 let mut attr_info = Vec::new();
@@ -3060,6 +3198,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         &attr.dtype,
                         attr.shape,
                         attr.data,
+                        self.sizeof_size,
                     )?;
                     attr_msg
                 }));
@@ -3068,7 +3207,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let msg_refs: Vec<(u16, &[u8])> =
             messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-        let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        let oh_addr = self.write_dataset_object_header(&msg_refs)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -3088,7 +3227,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
         let compact_data_len = u16::try_from(spec.data.len()).map_err(|_| {
             Error::InvalidFormat(format!(
                 "compact dataset payload is {} bytes, maximum is {}",
@@ -3114,7 +3253,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             (MSG_LAYOUT, &layout_bytes),
         ];
 
-        let oh_addr = self.write_v2_object_header(&messages, 0)?;
+        let oh_addr = self.write_dataset_object_header(&messages)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -3139,7 +3278,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
 
         // Allocate space for the data
         let data_size = u64_from_usize_writer(spec.data.len(), "dataset data size")?;
@@ -3170,7 +3309,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             (MSG_LAYOUT, &layout_bytes),
         ];
 
-        let oh_addr = self.write_v2_object_header(&messages, 0)?;
+        let oh_addr = self.write_dataset_object_header(&messages)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -3237,7 +3376,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )));
         }
 
-        let data = self.prepare_vlen_utf8_string_data(strings)?;
+        let data = self.prepare_vlen_utf8_string_data(strings.iter().copied())?;
         let vlen_payload_size = data.len();
         let data_addr = if vlen_payload_size == 0 {
             UNDEF_ADDR
@@ -3253,7 +3392,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         };
 
         let mut dtype_bytes = Vec::new();
-        DtypeSpec::VarLenUtf8String.encode_into(&mut dtype_bytes)?;
+        DtypeSpec::encode_vlen_utf8_string_into(
+            &mut dtype_bytes,
+            self.vlen_utf8_string_descriptor_size(),
+        );
         let spec = DatasetSpec {
             name,
             shape,
@@ -3262,7 +3404,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             data: &data,
         };
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, &spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, &spec, self.sizeof_size)?;
         let mut layout_bytes = Vec::new();
         encode_contiguous_layout_into(
             &mut layout_bytes,
@@ -3273,24 +3415,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             self.sizeof_addr,
             self.sizeof_size,
         )?;
-        let vlen_fill_data;
-        let effective_fill = if let Some(value) = vlen_fill {
-            if fill.as_ref().and_then(|fill| fill.value).is_some() {
-                return Err(Error::InvalidFormat(
-                    "vlen UTF-8 fill value conflicts with raw fill-value bytes".into(),
-                ));
-            }
-            let alloc_time = fill.map(|fill| fill.alloc_time).unwrap_or(1);
-            let fill_time = fill.map(|fill| fill.fill_time).unwrap_or(2);
-            vlen_fill_data = self.prepare_vlen_utf8_string_data(&[value])?;
-            Some(FillValueSpec::with_value(
-                alloc_time,
-                fill_time,
-                &vlen_fill_data,
-            ))
-        } else {
-            fill
-        };
+        let mut vlen_fill_data = Vec::new();
+        let effective_fill = self.prepare_vlen_utf8_fill(fill, vlen_fill, &mut vlen_fill_data)?;
         let mut fill_value_bytes = Vec::new();
         encode_fill_value_message_into(&mut fill_value_bytes, effective_fill)?;
 
@@ -3301,7 +3427,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             (MSG_LAYOUT, layout_bytes),
         ];
 
-        if attrs_need_dense_storage(attrs)? {
+        if attrs_need_dense_storage(attrs, self.sizeof_size)? {
             let (heap_addr, btree_addr) = self.write_dense_attribute_storage(attrs)?;
             messages.push((MSG_ATTR_INFO, {
                 let mut attr_info = Vec::new();
@@ -3322,6 +3448,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     &attr.dtype,
                     attr.shape,
                     attr.data,
+                    self.sizeof_size,
                 )?;
                 messages.push((MSG_ATTRIBUTE, attr_bytes));
             }
@@ -3329,7 +3456,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let msg_refs: Vec<(u16, &[u8])> =
             messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-        let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        let oh_addr = self.write_dataset_object_header(&msg_refs)?;
 
         self.links
             .push((parent.to_string(), name.to_string(), oh_addr));
@@ -3396,25 +3523,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )));
         }
 
-        let data = self.prepare_vlen_utf8_string_data(strings)?;
-        let vlen_fill_data;
-        let effective_fill = if let Some(value) = vlen_fill {
-            if fill.as_ref().and_then(|fill| fill.value).is_some() {
-                return Err(Error::InvalidFormat(
-                    "vlen UTF-8 fill value conflicts with raw fill-value bytes".into(),
-                ));
-            }
-            let alloc_time = fill.map(|fill| fill.alloc_time).unwrap_or(1);
-            let fill_time = fill.map(|fill| fill.fill_time).unwrap_or(2);
-            vlen_fill_data = self.prepare_vlen_utf8_string_data(&[value])?;
-            Some(FillValueSpec::with_value(
-                alloc_time,
-                fill_time,
-                &vlen_fill_data,
-            ))
-        } else {
-            fill
-        };
+        let data = self.prepare_vlen_utf8_string_data(strings.iter().copied())?;
+        let mut vlen_fill_data = Vec::new();
+        let effective_fill = self.prepare_vlen_utf8_fill(fill, vlen_fill, &mut vlen_fill_data)?;
         let spec = DatasetSpec {
             name,
             shape,
@@ -3422,7 +3533,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             dtype: DtypeSpec::VarLenUtf8String,
             data: &data,
         };
-        self.create_chunked_dataset_with_attrs_and_fill(
+        self.create_chunked_dataset_with_padding(
             parent,
             &spec,
             chunk_dims,
@@ -3431,10 +3542,49 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             fletcher32,
             effective_fill,
             attrs,
+            Some(TypedVlenStrings { fill: vlen_fill }),
         )
     }
 
-    fn prepare_vlen_utf8_string_data(&mut self, strings: &[&str]) -> Result<Vec<u8>> {
+    pub(crate) fn vlen_utf8_string_descriptor_size(&self) -> u32 {
+        u32::from(self.sizeof_addr) + 8
+    }
+
+    fn prepare_vlen_utf8_fill<'a>(
+        &mut self,
+        fill: Option<FillValueSpec<'a>>,
+        typed_value: Option<&str>,
+        storage: &'a mut Vec<u8>,
+    ) -> Result<Option<FillValueSpec<'a>>> {
+        if let Some(value) = fill.and_then(|fill| fill.value) {
+            if typed_value.is_some() {
+                return Err(Error::InvalidFormat(
+                    "vlen UTF-8 fill value conflicts with raw fill-value bytes".into(),
+                ));
+            }
+            let size = self.vlen_utf8_string_descriptor_size();
+            if value.len() != size as usize {
+                return Err(Error::InvalidFormat(format!(
+                    "vlen UTF-8 fill descriptor has {} bytes, expected {size}",
+                    value.len(),
+                )));
+            }
+        }
+        let Some(value) = typed_value else {
+            return Ok(fill);
+        };
+        let alloc_time = fill.map(|fill| fill.alloc_time).unwrap_or(1);
+        let fill_time = fill.map(|fill| fill.fill_time).unwrap_or(2);
+        *storage = self.prepare_vlen_utf8_string_data(std::iter::once(value))?;
+        Ok(Some(FillValueSpec::with_value(
+            alloc_time, fill_time, storage,
+        )))
+    }
+
+    fn prepare_vlen_utf8_string_data<'s>(
+        &mut self,
+        strings: impl ExactSizeIterator<Item = &'s str> + Clone,
+    ) -> Result<Vec<u8>> {
         let mut heap_collections: Vec<Vec<&[u8]>> = Vec::new();
         let mut heap_refs = Vec::new();
         heap_refs.try_reserve_exact(strings.len()).map_err(|err| {
@@ -3442,7 +3592,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 "vlen string heap-reference allocation failed: {err}"
             ))
         })?;
-        for value in strings {
+        for value in strings.clone() {
             if heap_collections
                 .last()
                 .map(|objects| objects.len() == MAX_GLOBAL_HEAP_OBJECTS_PER_COLLECTION)
@@ -3473,10 +3623,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             heap_bytes.push(encode_global_heap_collection(objects, self.sizeof_size)?);
         }
 
-        let vlen_descriptor_size =
-            usize::try_from(DtypeSpec::VarLenUtf8String.size()).map_err(|_| {
-                Error::InvalidFormat("vlen string descriptor size exceeds usize".into())
-            })?;
+        let vlen_descriptor_size = self.vlen_utf8_string_descriptor_size() as usize;
         let vlen_payload_size =
             strings
                 .len()
@@ -3506,14 +3653,14 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         data.try_reserve_exact(vlen_payload_size).map_err(|err| {
             Error::InvalidFormat(format!("vlen string descriptor allocation failed: {err}"))
         })?;
-        for (value, (collection_index, object_index)) in strings.iter().zip(heap_refs) {
+        for (value, (collection_index, object_index)) in strings.zip(heap_refs) {
             let len = u32::try_from(value.len())
                 .map_err(|_| Error::InvalidFormat("vlen string length exceeds u32".into()))?;
             let heap_addr = heap_addrs.get(collection_index).copied().ok_or_else(|| {
                 Error::InvalidFormat("missing global heap address for vlen string".into())
             })?;
             data.extend_from_slice(&len.to_le_bytes());
-            data.extend_from_slice(&heap_addr.to_le_bytes());
+            append_encoded_addr(&mut data, heap_addr, self.sizeof_addr)?;
             data.extend_from_slice(&object_index.to_le_bytes());
         }
 
@@ -3547,7 +3694,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
 
         let data_size = u64_from_usize_writer(spec.data.len(), "dataset data size")?;
         let data_addr = if data_size > 0 {
@@ -3576,7 +3723,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             (MSG_LAYOUT, layout_bytes),
         ];
 
-        if attrs_need_dense_storage(attrs)? {
+        if attrs_need_dense_storage(attrs, self.sizeof_size)? {
             let (heap_addr, btree_addr) = self.write_dense_attribute_storage(attrs)?;
             messages.push((MSG_ATTR_INFO, {
                 let mut attr_info = Vec::new();
@@ -3597,6 +3744,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     &attr.dtype,
                     attr.shape,
                     attr.data,
+                    self.sizeof_size,
                 )?;
                 messages.push((MSG_ATTRIBUTE, attr_bytes));
             }
@@ -3604,7 +3752,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let msg_refs: Vec<(u16, &[u8])> =
             messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-        let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        let oh_addr = self.write_dataset_object_header(&msg_refs)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -3759,18 +3907,67 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         fill: Option<FillValueSpec<'_>>,
         attrs: &[AttrSpec],
     ) -> Result<u64> {
+        self.create_chunked_dataset_with_padding(
+            parent,
+            spec,
+            chunk_dims,
+            compression_level,
+            shuffle,
+            fletcher32,
+            fill,
+            attrs,
+            None,
+        )
+    }
+
+    fn create_chunked_dataset_with_padding(
+        &mut self,
+        parent: &str,
+        spec: &DatasetSpec,
+        chunk_dims: &[u64],
+        compression_level: Option<u32>,
+        shuffle: bool,
+        fletcher32: bool,
+        fill: Option<FillValueSpec<'_>>,
+        attrs: &[AttrSpec],
+        typed_vlen: Option<TypedVlenStrings<'_>>,
+    ) -> Result<u64> {
         self.ensure_child_name_available(parent, spec.name)?;
         validate_unique_attr_names(attrs)?;
-        validate_dataset_data_len(spec)?;
         let mut dtype_bytes = Vec::new();
-        spec.dtype.encode_into(&mut dtype_bytes)?;
+        let element_size = if typed_vlen.is_some() {
+            let size = self.vlen_utf8_string_descriptor_size();
+            validate_dataset_data_len_with_element_size(spec, size as usize)?;
+            DtypeSpec::encode_vlen_utf8_string_into(&mut dtype_bytes, size);
+            size as usize
+        } else {
+            validate_dataset_data_len(spec)?;
+            spec.dtype.encode_into(&mut dtype_bytes)?;
+            usize::try_from(spec.dtype.size())
+                .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?
+        };
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
-        let element_size = usize::try_from(spec.dtype.size())
-            .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
         let ndims = spec.shape.len();
         validate_deflate_level(compression_level)?;
-        let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims)?;
+        let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
+        // Fill at allocation (0) or when a value is set (2). Heap-backed
+        // values need distinct heap objects for the stored elements.
+        let padding_fill = fill
+            .filter(|fill| matches!(fill.fill_time, 0 | 2))
+            .and_then(|fill| fill.value);
+        let chunk_fill = padding_fill.filter(|_| !spec.dtype.contains_vlen());
+        let vlen_chunk_fill = typed_vlen
+            .and_then(|typed| typed.fill)
+            .filter(|_| padding_fill.is_some());
+        if let Some(value) = chunk_fill {
+            if value.len() != element_size {
+                return Err(Error::InvalidFormat(format!(
+                    "fill value size {} does not match element size {element_size}",
+                    value.len(),
+                )));
+            }
+        }
 
         // Split data into chunks, apply filters, write each chunk
 
@@ -3815,7 +4012,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     Error::InvalidFormat("chunk payload is smaller than dataset data".into())
                 })?;
             if padding > 0 {
-                let zeroes = vec![0u8; padding.min(8192)];
+                let block_size = if chunk_fill.is_some() || vlen_chunk_fill.is_some() {
+                    (8192 / element_size_usize).max(1) * element_size_usize
+                } else {
+                    8192
+                };
+                let mut padded = vec![0u8; padding.min(block_size)];
+                fill_chunk_padding(&mut padded, chunk_fill);
                 let mut written = 0usize;
                 let start = addr
                     .checked_add(u64::try_from(spec.data.len()).map_err(|_| {
@@ -3823,7 +4026,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     })?)
                     .ok_or_else(|| Error::InvalidFormat("chunk payload offset overflow".into()))?;
                 while written < padding {
-                    let step = (padding - written).min(zeroes.len());
+                    let step = (padding - written).min(padded.len());
                     let offset = start
                         .checked_add(u64::try_from(written).map_err(|_| {
                             Error::InvalidFormat("chunk padding offset exceeds u64".into())
@@ -3831,7 +4034,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         .ok_or_else(|| {
                             Error::InvalidFormat("chunk padding offset overflow".into())
                         })?;
-                    self.write_at(offset, &zeroes[..step])?;
+                    if let Some(value) = vlen_chunk_fill {
+                        let strings = std::iter::repeat_n(value, step / element_size_usize);
+                        let descriptors = self.prepare_vlen_utf8_string_data(strings)?;
+                        self.write_at(offset, &descriptors)?;
+                    } else {
+                        self.write_at(offset, &padded[..step])?;
+                    }
                     written += step;
                 }
             }
@@ -3905,6 +4114,14 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                             Error::InvalidFormat("chunk destination range exceeds output".into())
                         })?;
                         dst.copy_from_slice(src);
+                        let padding = &mut chunk_buf[copy_bytes..];
+                        if let Some(value) = vlen_chunk_fill {
+                            let strings =
+                                std::iter::repeat_n(value, padding.len() / element_size_usize);
+                            padding.copy_from_slice(&self.prepare_vlen_utf8_string_data(strings)?);
+                        } else {
+                            fill_chunk_padding(padding, chunk_fill);
+                        }
                         let addr = self.allocator.allocate(
                             u64::try_from(chunk_buf.len()).map_err(|_| {
                                 Error::InvalidFormat("chunk size exceeds u64".into())
@@ -3936,7 +4153,14 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     } else {
                         let chunk_buf =
                             chunk_extract_buf.get_or_insert_with(|| vec![0u8; chunk_raw_bytes]);
-                        chunk_buf.fill(0);
+                        let is_partial = coords.iter().zip(chunk_dims).zip(spec.shape).any(
+                            |((&start, &chunk_dim), &extent)| {
+                                chunk_dim > extent.saturating_sub(start)
+                            },
+                        );
+                        if is_partial {
+                            fill_chunk_padding(chunk_buf, chunk_fill);
+                        }
                         if !copy_row_major_slab_payload_into(
                             spec.data,
                             spec.shape,
@@ -3965,6 +4189,26 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                                 extraction_scratch,
                                 chunk_buf,
                             )?;
+                        }
+                        if let Some(value) = vlen_chunk_fill.filter(|_| is_partial) {
+                            // The typed UTF-8 writer assigns every explicit string a
+                            // heap object, including empty strings. Only unwritten slots
+                            // still contain the zero descriptor at this point.
+                            let is_padding = |element: &[u8]| element.iter().all(|&byte| byte == 0);
+                            let pad_count = chunk_buf
+                                .chunks_exact(element_size_usize)
+                                .filter(|element| is_padding(element))
+                                .count();
+                            let strings = std::iter::repeat_n(value, pad_count);
+                            let descriptors = self.prepare_vlen_utf8_string_data(strings)?;
+                            let slots = chunk_buf
+                                .chunks_exact_mut(element_size_usize)
+                                .filter(|element| is_padding(element));
+                            for (slot, descriptor) in
+                                slots.zip(descriptors.chunks_exact(element_size_usize))
+                            {
+                                slot.copy_from_slice(descriptor);
+                            }
                         }
                         encode_chunk_payload(
                             chunk_buf,
@@ -4054,6 +4298,30 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 self.sizeof_addr,
             )?;
         } else if chunk_index_type == WriterChunkIndexType::ExtensibleArray {
+            let max_shape = spec.max_shape.unwrap_or(spec.shape);
+            let order;
+            let reordered_entries;
+            let chunk_index_entries = if max_shape[0] != u64::MAX && sequential_chunk_run.is_none()
+            {
+                // Payloads were written in dataset order. The extensible-array
+                // index orders chunks with the unlimited dimension first.
+                // A sequential run has only one chunk along every trailing axis.
+                let grid = crate::format::chunk_grid::ChunkGrid::new(max_shape, chunk_dims)?;
+                let mut coords = Vec::with_capacity(chunk_dims.len());
+                order = (0..total_chunks)
+                    .map(|slot| {
+                        grid.coords_into(slot, &mut coords)?;
+                        chunk_linear_index_from_coords(&n_chunks_per_dim, chunk_dims, &coords)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                reordered_entries = ChunkIndexEntries::Reordered {
+                    entries: chunk_index_entries,
+                    order: &order,
+                };
+                &reordered_entries
+            } else {
+                chunk_index_entries
+            };
             let index_block_elements =
                 u8::try_from(total_chunks.min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT))
                     .map_err(|_| {
@@ -4121,7 +4389,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             messages.push((MSG_FILTER_PIPELINE, pipeline_bytes));
         }
 
-        if attrs_need_dense_storage(attrs)? {
+        if attrs_need_dense_storage(attrs, self.sizeof_size)? {
             let (heap_addr, btree_addr) = self.write_dense_attribute_storage(attrs)?;
             messages.push((MSG_ATTR_INFO, {
                 let mut attr_info = Vec::new();
@@ -4143,6 +4411,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         &attr.dtype,
                         attr.shape,
                         attr.data,
+                        self.sizeof_size,
                     )?;
                     attr_msg
                 }));
@@ -4151,7 +4420,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let msg_refs: Vec<(u16, &[u8])> =
             messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-        let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        let oh_addr = self.write_dataset_object_header(&msg_refs)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -4193,11 +4462,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
         let element_size = usize::try_from(spec.dtype.size())
             .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
         validate_deflate_level(compression_level)?;
-        let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims)?;
+        let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
         let (n_chunks_per_dim, total_chunks) = chunk_grid_counts(spec.shape, chunk_dims)?;
 
         let mut seen = HashSet::with_capacity(chunks.len());
@@ -4253,10 +4522,21 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             h5d_chunk_idx_type_for_writer(spec.shape, spec.max_shape, total_chunks)?;
 
         if chunk_index_type != WriterChunkIndexType::BTreeV2 {
+            let extensible_grid = if chunk_index_type == WriterChunkIndexType::ExtensibleArray {
+                let max_shape = spec.max_shape.unwrap_or(spec.shape);
+                Some(crate::format::chunk_grid::ChunkGrid::new(
+                    max_shape, chunk_dims,
+                )?)
+            } else {
+                None
+            };
             let mut linear_slots = vec![None; total_chunks];
             for entry in &chunk_entries {
-                let linear_index =
-                    chunk_linear_index_from_coords(&n_chunks_per_dim, chunk_dims, &entry.coords)?;
+                let linear_index = if let Some(grid) = &extensible_grid {
+                    grid.index(&entry.coords)?
+                } else {
+                    chunk_linear_index_from_coords(&n_chunks_per_dim, chunk_dims, &entry.coords)?
+                };
                 let slot = linear_slots.get_mut(linear_index).ok_or_else(|| {
                     Error::InvalidFormat("chunk linear index exceeds chunk grid".into())
                 })?;
@@ -4370,7 +4650,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             messages.push((MSG_FILTER_PIPELINE, pipeline_bytes));
         }
 
-        if attrs_need_dense_storage(attrs)? {
+        if attrs_need_dense_storage(attrs, self.sizeof_size)? {
             let (heap_addr, btree_addr) = self.write_dense_attribute_storage(attrs)?;
             messages.push((MSG_ATTR_INFO, {
                 let mut attr_info = Vec::new();
@@ -4392,6 +4672,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         &attr.dtype,
                         attr.shape,
                         attr.data,
+                        self.sizeof_size,
                     )?;
                     attr_msg
                 }));
@@ -4400,7 +4681,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let msg_refs: Vec<(u16, &[u8])> =
             messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-        let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        let oh_addr = self.write_dataset_object_header(&msg_refs)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -4429,11 +4710,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
         let element_size = usize::try_from(spec.dtype.size())
             .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
         validate_deflate_level(compression_level)?;
-        validate_chunked_dataset_spec(spec, chunk_dims)?;
+        validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
         let (_n_chunks_per_dim, total_chunks) = chunk_grid_counts(spec.shape, chunk_dims)?;
 
         let element_size_u32 = u32::try_from(element_size)
@@ -4521,7 +4802,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             messages.push((MSG_FILTER_PIPELINE, pipeline_bytes));
         }
 
-        if attrs_need_dense_storage(attrs)? {
+        if attrs_need_dense_storage(attrs, self.sizeof_size)? {
             let (heap_addr, btree_addr) = self.write_dense_attribute_storage(attrs)?;
             messages.push((MSG_ATTR_INFO, {
                 let mut attr_info = Vec::new();
@@ -4543,6 +4824,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         &attr.dtype,
                         attr.shape,
                         attr.data,
+                        self.sizeof_size,
                     )?;
                     attr_msg
                 }));
@@ -4551,7 +4833,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let msg_refs: Vec<(u16, &[u8])> =
             messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
-        let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        let oh_addr = self.write_dataset_object_header(&msg_refs)?;
 
         self.links
             .push((parent.to_string(), spec.name.to_string(), oh_addr));
@@ -5200,11 +5482,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             let record_len =
                 checked_usize_sum_writer(&[4, heap_id.len()], "dense link record size")?;
             let mut record = Vec::with_capacity(record_len);
-            record.extend_from_slice(&dense_name_hash(name).to_le_bytes());
+            let hash = dense_name_hash(name);
+            record.extend_from_slice(&hash.to_le_bytes());
             record.extend_from_slice(&heap_id);
-            records.push(record);
+            records.push((hash, name.as_str(), record));
         }
-        records.sort_by_key(|record| dense_record_hash(record).unwrap_or(u32::MAX));
+        records.sort_unstable_by_key(|(hash, name, _)| (*hash, *name));
+        let records: Vec<_> = records.into_iter().map(|(_, _, record)| record).collect();
 
         let btree_addr = self.write_dense_name_btree(5, &records)?;
         Ok((heap_addr, btree_addr))
@@ -5222,6 +5506,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 &attr.dtype,
                 attr.shape,
                 attr.data,
+                self.sizeof_size,
             )?;
             payloads.push(attr_bytes);
         }
@@ -5241,16 +5526,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     })?
                     .to_le_bytes(),
             );
-            record.extend_from_slice(&dense_name_hash(attr.name).to_le_bytes());
-            records.push(record);
+            let hash = dense_name_hash(attr.name);
+            record.extend_from_slice(&hash.to_le_bytes());
+            records.push((hash, attr.name, record));
         }
-        records.sort_by_key(|record| {
-            record
-                .len()
-                .checked_sub(4)
-                .and_then(|hash_pos| dense_record_hash(&record[hash_pos..]).ok())
-                .unwrap_or(u32::MAX)
-        });
+        records.sort_unstable_by_key(|(hash, name, _)| (*hash, *name));
+        let records: Vec<_> = records.into_iter().map(|(_, _, record)| record).collect();
 
         let btree_addr = self.write_dense_name_btree(8, &records)?;
         Ok((heap_addr, btree_addr))
@@ -6053,31 +6334,28 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
     /// Finalize the file: update root group with links and write superblock.
     pub fn finalize(&mut self) -> Result<()> {
-        // Sort groups by depth (deepest first) so child groups are written
-        // before their parents, and parent links point to correct addresses.
+        // All group addresses were allocated at creation, so aliases can be
+        // emitted in any order even when their targets have yet to be finalized.
+        let mut alias_counts = HashMap::new();
+        for (parent, _, target_addr) in &self.hard_links {
+            if self.groups.contains_key(parent) {
+                let count = alias_counts.entry(*target_addr).or_insert(1u32);
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::InvalidFormat("object refcount overflow".into()))?;
+            }
+        }
         let mut group_paths: Vec<String> = self.groups.keys().cloned().collect();
-        group_paths.sort_by(|a, b| {
-            let depth_a = a.split('/').filter(|s| !s.is_empty()).count();
-            let depth_b = b.split('/').filter(|s| !s.is_empty()).count();
-            depth_b.cmp(&depth_a) // deepest first
-        });
+        group_paths.sort_unstable();
 
         for path in group_paths {
-            // Collect links for this group, using CURRENT addresses
+            let slot = self.groups[&path];
+            let refcount = alias_counts.get(&slot.addr).copied();
             let group_links: Vec<(String, u64)> = self
                 .links
                 .iter()
                 .filter(|(parent, _, _)| *parent == path)
-                .map(|(_, name, addr)| {
-                    // If the target is a group, use its updated address
-                    let target_path = if path == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{path}/{name}")
-                    };
-                    let current_addr = self.groups.get(&target_path).copied().unwrap_or(*addr);
-                    (name.clone(), current_addr)
-                })
+                .map(|(_, name, addr)| (name.clone(), *addr))
                 .collect();
 
             let has_group_attrs = self
@@ -6104,26 +6382,21 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 }
             }
 
-            // Resolve explicit hard-link aliases after child groups have been
-            // finalized, because group object headers may have moved.
-            for (parent, name, target_path) in &self.hard_links {
+            for (parent, name, target_addr) in &self.hard_links {
                 if *parent == path {
-                    let target_addr = self.object_addr_for_path(target_path).ok_or_else(|| {
-                        Error::InvalidFormat(format!("hard link target '{target_path}' not found"))
-                    })?;
                     link_records.push(EncodedLinkRecord {
                         name: name.clone(),
-                        compact_message: encode_link_message(name, target_addr, self.sizeof_addr)?,
+                        compact_message: encode_link_message(name, *target_addr, self.sizeof_addr)?,
                         dense_message: encode_dense_link_message(
                             name,
-                            target_addr,
+                            *target_addr,
                             self.sizeof_addr,
                         )?,
                     });
                 }
             }
 
-            if link_records.is_empty() && !has_group_attrs && path != "/" {
+            if link_records.is_empty() && !has_group_attrs && refcount.is_none() && path != "/" {
                 continue;
             }
 
@@ -6175,7 +6448,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     .iter()
                     .map(OwnedAttrSpec::as_attr_spec)
                     .collect();
-                if attrs_need_dense_storage(&root_attr_specs)? {
+                if attrs_need_dense_storage(&root_attr_specs, self.sizeof_size)? {
                     let root_attrs = std::mem::take(&mut self.pending_root_attr_specs);
                     let result: Result<()> = (|| {
                         let attr_specs: Vec<AttrSpec<'_>> =
@@ -6205,6 +6478,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                             &attr.dtype,
                             &attr.shape,
                             &attr.data,
+                            self.sizeof_size,
                         )?;
                         messages.push((MSG_ATTRIBUTE, attr_bytes));
                     }
@@ -6217,7 +6491,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         .iter()
                         .map(OwnedAttrSpec::as_attr_spec)
                         .collect();
-                    if attrs_need_dense_storage(&attr_specs)? {
+                    if attrs_need_dense_storage(&attr_specs, self.sizeof_size)? {
                         let (heap_addr, btree_addr) =
                             self.write_dense_attribute_storage(&attr_specs)?;
                         messages.push((MSG_ATTR_INFO, {
@@ -6239,6 +6513,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                                 &attr.dtype,
                                 &attr.shape,
                                 &attr.data,
+                                self.sizeof_size,
                             )?;
                             messages.push((MSG_ATTRIBUTE, attr_bytes));
                         }
@@ -6250,13 +6525,30 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 result?;
             }
 
+            if let Some(refcount) = refcount {
+                messages.retain(|(msg_type, _)| *msg_type != MSG_OBJ_REF_COUNT);
+                let mut data = vec![0];
+                data.extend_from_slice(&refcount.to_le_bytes());
+                messages.push((MSG_OBJ_REF_COUNT, data));
+            }
             let msg_refs: Vec<(u16, &[u8])> =
                 messages.iter().map(|(t, d)| (*t, d.as_slice())).collect();
+            self.write_v2_object_header_with_slot(&msg_refs, 0, Some(slot), false)?;
+        }
 
-            let oh_addr = self.write_v2_object_header(&msg_refs, 0)?;
+        for (target_addr, refcount) in alias_counts {
+            if let Some(slot) = self.dataset_refcount_slots.get(&target_addr) {
+                let mut message = [0; DATASET_REFCOUNT_MESSAGE_LEN];
+                message[0] = MSG_OBJ_REF_COUNT as u8;
+                message[1..3].copy_from_slice(&5u16.to_le_bytes());
+                message[5..].copy_from_slice(&refcount.to_le_bytes());
 
-            // Update the group address
-            self.groups.insert(path.clone(), oh_addr);
+                let checksum = slot.checksum.checksum_with_suffix(&message);
+                let mut patch = [0; DATASET_REFCOUNT_MESSAGE_LEN + 4];
+                patch[..DATASET_REFCOUNT_MESSAGE_LEN].copy_from_slice(&message);
+                patch[DATASET_REFCOUNT_MESSAGE_LEN..].copy_from_slice(&checksum.to_le_bytes());
+                self.write_at(slot.addr, &patch)?;
+            }
         }
 
         let shared_table_addr = if self.should_write_shared_message_info() {
@@ -6296,10 +6588,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         };
 
         // Write superblock
-        let root_addr = *self
+        let root_addr = self
             .groups
             .get("/")
-            .ok_or_else(|| Error::Other("no root group".into()))?;
+            .ok_or_else(|| Error::Other("no root group".into()))?
+            .addr;
         let eof = self.allocator.eof();
 
         let sb = Superblock {
@@ -6340,11 +6633,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     /// Look up the object header address for a normalized group path.
     fn object_addr_for_path(&self, path: &str) -> Option<u64> {
         let path = normalize_object_path(path);
-        if let Some(addr) = self.groups.get(&path) {
-            return Some(*addr);
+        if let Some(slot) = self.groups.get(&path) {
+            return Some(slot.addr);
         }
         self.links
             .iter()
+            .chain(&self.hard_links)
             .find(|(parent, name, _)| child_path(parent, name) == path)
             .map(|(_, _, addr)| *addr)
     }
@@ -6376,7 +6670,7 @@ fn child_path(parent: &str, name: &str) -> String {
 mod tests {
     use super::{
         ceil_div_nonzero_u64, checked_next_power_of_two, checked_usize_sum_writer,
-        chunk_grid_is_sequential_row_major, copy_row_major_slab_payload_into, dense_record_hash,
+        chunk_grid_is_sequential_row_major, copy_row_major_slab_payload_into,
         encode_global_heap_collection, full_chunk_row_major_payload_slice,
         managed_heap_max_size_bits_for_block, managed_heap_offset_bytes,
         managed_heap_root_direct_block_size, read_encoded_size_le_at, read_u64_le_at,
@@ -6386,6 +6680,70 @@ mod tests {
     use crate::io::reader::HdfReader;
     use crate::io::reader::UNDEF_ADDR;
     use std::io::Cursor;
+
+    #[test]
+    fn narrow_files_read_legacy_sixteen_byte_vlen_string_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_vlen.h5");
+        let values = ["alpha", "", "猫"];
+        {
+            let mut writer = HdfFileWriter::new(std::fs::File::create(&path).unwrap());
+            writer.set_file_size_widths(4, 8).unwrap();
+            writer.begin().unwrap();
+            writer.create_root_group().unwrap();
+            let native = writer
+                .prepare_vlen_utf8_string_data(values.into_iter())
+                .unwrap();
+            let mut legacy = Vec::new();
+            for descriptor in native.chunks_exact(12) {
+                legacy.extend_from_slice(&descriptor[..8]);
+                legacy.extend_from_slice(&[0; 4]);
+                legacy.extend_from_slice(&descriptor[8..]);
+            }
+            writer
+                .create_dataset_with_attrs(
+                    "/",
+                    &super::DatasetSpec {
+                        name: "strings",
+                        shape: &[3],
+                        max_shape: None,
+                        dtype: DtypeSpec::VarLenUtf8String,
+                        data: &legacy,
+                    },
+                    &[super::AttrSpec {
+                        name: "labels",
+                        shape: &[3],
+                        dtype: DtypeSpec::VarLenUtf8String,
+                        data: &legacy,
+                    }],
+                )
+                .unwrap();
+            writer
+                .create_vlen_utf8_string_dataset_with_attrs(
+                    "/",
+                    "raw_fill",
+                    &[3],
+                    &values,
+                    None,
+                    Some(FillValueSpec::with_value(1, 2, &[0; 12])),
+                    &[],
+                )
+                .unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let file = crate::File::open(&path).unwrap();
+        let dataset = file.dataset("strings").unwrap();
+        assert_eq!(dataset.info().unwrap().datatype.size, 16);
+        assert_eq!(dataset.read_strings().unwrap(), values);
+        assert_eq!(
+            dataset.attr("labels").unwrap().read_strings().unwrap(),
+            values
+        );
+        let raw_fill = file.dataset("raw_fill").unwrap();
+        assert_eq!(raw_fill.read_strings().unwrap(), values);
+        assert_eq!(raw_fill.fill_value().unwrap().unwrap(), [0; 12]);
+    }
 
     #[test]
     fn ceil_div_nonzero_u64_rejects_zero_divisor() {
@@ -6544,14 +6902,14 @@ mod tests {
         assert!(managed_heap_offset_bytes(0).is_err());
         assert!(managed_heap_offset_bytes(65).is_err());
         assert_eq!(managed_heap_max_size_bits_for_block(512).unwrap(), 32);
-        assert_eq!(
-            managed_heap_max_size_bits_for_block((u32::MAX as usize) + 1).unwrap(),
-            32
-        );
-        assert_eq!(
-            managed_heap_max_size_bits_for_block((u32::MAX as usize) + 2).unwrap(),
-            33
-        );
+        for (block_size, bits) in [(1_u64 << 32, 32), ((1_u64 << 32) + 1, 33)] {
+            if let Ok(block_size) = usize::try_from(block_size) {
+                assert_eq!(
+                    managed_heap_max_size_bits_for_block(block_size).unwrap(),
+                    bits
+                );
+            }
+        }
     }
 
     #[test]
@@ -6572,16 +6930,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("managed fractal heap needs indirect blocks"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn dense_record_hash_rejects_truncated_record() {
-        let err = dense_record_hash(&[1, 2, 3]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("dense B-tree record hash is truncated"),
             "unexpected error: {err}"
         );
     }
@@ -6632,15 +6980,15 @@ mod tests {
             read_encoded_size_le_at(&heap, 8, 2, "test global heap collection size")
                 .expect("collection size field should decode");
         let first_object_size =
-            read_encoded_size_le_at(&heap, 18, 2, "test global heap first object size")
+            read_encoded_size_le_at(&heap, 24, 2, "test global heap first object size")
                 .expect("object size field should decode");
-        let free_size = read_encoded_size_le_at(&heap, 64, 2, "test global heap free size")
+        let free_size = read_encoded_size_le_at(&heap, 88, 2, "test global heap free size")
             .expect("free size field should decode");
 
         assert_eq!(collection_size, 4096);
         assert_eq!(first_object_size, 5);
-        assert_eq!(free_size, 4096 - 56);
-        assert_eq!(&heap[20..25], b"alpha");
+        assert_eq!(free_size, 4096 - 80);
+        assert_eq!(&heap[32..37], b"alpha");
     }
 
     #[test]

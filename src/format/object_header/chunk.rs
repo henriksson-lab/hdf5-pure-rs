@@ -11,8 +11,9 @@ use crate::format::checksum::checksum_metadata;
 use crate::io::reader::HdfReader;
 
 use super::msg::{read_v1_messages, read_v2_messages};
-use super::{RawMessage, OCHK_MAGIC};
+use super::{MessageLocationCollector, RawMessage, OCHK_MAGIC};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_v1_continuation<R: Read + Seek>(
     reader: &mut HdfReader<R>,
     addr: u64,
@@ -21,6 +22,7 @@ pub(super) fn read_v1_continuation<R: Read + Seek>(
     chunk_ranges: &mut Vec<(u64, u64)>,
     chunk_index: u16,
     continuations: &mut Vec<(u64, u64)>,
+    collector: &mut MessageLocationCollector,
 ) -> Result<()> {
     reader.seek(addr)?;
 
@@ -37,6 +39,7 @@ pub(super) fn read_v1_continuation<R: Read + Seek>(
         continuations,
         chunk_ranges,
         chunk_index,
+        collector,
     )?;
 
     let nested_continuations = std::mem::take(continuations);
@@ -49,6 +52,7 @@ pub(super) fn read_v1_continuation<R: Read + Seek>(
             chunk_ranges,
             next_chunk_index(chunk_index)?,
             continuations,
+            collector,
         )?;
     }
     *continuations = nested_continuations;
@@ -67,6 +71,7 @@ pub(super) fn read_v2_continuation<R: Read + Seek>(
     chunk_index: u16,
     continuations: &mut Vec<(u64, u64)>,
     checksum_scratch: &mut Vec<u8>,
+    collector: &mut MessageLocationCollector,
 ) -> Result<()> {
     reader.seek(addr)?;
 
@@ -85,6 +90,9 @@ pub(super) fn read_v2_continuation<R: Read + Seek>(
         .checked_add(length)
         .and_then(|end| end.checked_sub(4))
         .ok_or_else(|| Error::InvalidFormat("object header continuation range overflow".into()))?; // minus checksum
+    let check_len = usize::try_from(data_end - addr).map_err(|_| {
+        Error::InvalidFormat("continuation chunk checksum span exceeds usize".into())
+    })?;
 
     continuations.clear();
     read_v2_messages(
@@ -95,14 +103,13 @@ pub(super) fn read_v2_continuation<R: Read + Seek>(
         continuations,
         chunk_ranges,
         chunk_index,
+        (addr, check_len),
+        collector,
     )?;
 
     // Verify checksum
     reader.seek(data_end)?;
     let stored_checksum = reader.read_u32()?;
-    let check_len = usize::try_from(data_end - addr).map_err(|_| {
-        Error::InvalidFormat("continuation chunk checksum span exceeds usize".into())
-    })?;
     reader.seek(addr)?;
     checksum_scratch.resize(check_len, 0);
     reader.read_bytes_into(checksum_scratch)?;
@@ -127,6 +134,7 @@ pub(super) fn read_v2_continuation<R: Read + Seek>(
             next_chunk_index(chunk_index)?,
             continuations,
             checksum_scratch,
+            collector,
         )?;
     }
     *continuations = nested_continuations;

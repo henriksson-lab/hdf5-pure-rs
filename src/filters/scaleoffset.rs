@@ -1,6 +1,7 @@
 use crate::error::{Error, Result};
 
 const PARM_SCALETYPE: usize = 0;
+const PARM_SCALEFACTOR: usize = 1;
 const PARM_NELMTS: usize = 2;
 const PARM_CLASS: usize = 3;
 const PARM_SIZE: usize = 4;
@@ -15,6 +16,12 @@ const SIGN_UNSIGNED: u32 = 0;
 const SIGN_TWOS: u32 = 1;
 const ORDER_LE: u32 = 0;
 const ORDER_BE: u32 = 1;
+const NATIVE_ORDER: u32 = if cfg!(target_endian = "little") {
+    ORDER_LE
+} else {
+    ORDER_BE
+};
+const C_MINVAL_SIZE: usize = size_of::<u64>();
 const HEADER_LEN: usize = 21;
 const SCALE_FLOAT_DSCALE: u32 = 0;
 const SCALE_INT: u32 = 2;
@@ -60,6 +67,24 @@ pub fn decompress_into(data: &[u8], client_data: &[u32], out: &mut Vec<u8>) -> R
         )));
     }
     validate_scaleoffset_datatype(class, sign, size, scale_type)?;
+    let out_len = nelmts
+        .checked_mul(size)
+        .ok_or_else(|| Error::InvalidFormat("scaleoffset output size overflow".into()))?;
+    let dtype_bits = (size * 8) as u32;
+    if class == CLS_INTEGER && client_data[PARM_SCALEFACTOR] == dtype_bits {
+        // Explicit full precision disables the filter in libhdf5. Older
+        // versions of this crate still added the full-precision chunk header.
+        let historical_header = out_len.checked_add(HEADER_LEN) == Some(data.len())
+            && data.starts_with(&dtype_bits.to_le_bytes())
+            && usize::from(data[4]) == size
+            && data[5 + size..HEADER_LEN].iter().all(|&b| b == 0);
+        let data = if historical_header {
+            &data[HEADER_LEN..]
+        } else {
+            data
+        };
+        return append_scaleoffset_output(data, out);
+    }
     if data.len() < HEADER_LEN {
         return Err(Error::InvalidFormat("scaleoffset data too short".into()));
     }
@@ -82,9 +107,6 @@ pub fn decompress_into(data: &[u8], client_data: &[u32], out: &mut Vec<u8>) -> R
         "scaleoffset minimum value header",
     )?);
 
-    let out_len = nelmts
-        .checked_mul(size)
-        .ok_or_else(|| Error::InvalidFormat("scaleoffset output size overflow".into()))?;
     let mut decoded = Vec::new();
     decoded.try_reserve_exact(out_len).map_err(|err| {
         Error::InvalidFormat(format!("scaleoffset output allocation failed: {err}"))
@@ -100,6 +122,14 @@ pub fn decompress_into(data: &[u8], client_data: &[u32], out: &mut Vec<u8>) -> R
             Error::InvalidFormat("scaleoffset full-precision data too short".into())
         })?;
         decoded.copy_from_slice(raw);
+        // libhdf5 writes full-width elements in native byte order. For
+        // elements narrower than its minimum-value word, that word also
+        // distinguishes native chunks from older Rust chunks in file order.
+        if size < C_MINVAL_SIZE && minval_size == C_MINVAL_SIZE && order != NATIVE_ORDER {
+            for element in decoded.chunks_exact_mut(size) {
+                element.reverse();
+            }
+        }
     } else if minbits != 0 {
         let parms = Parms {
             size,
@@ -141,10 +171,14 @@ pub fn decompress_into(data: &[u8], client_data: &[u32], out: &mut Vec<u8>) -> R
         }
     }
 
-    out.try_reserve_exact(decoded.len()).map_err(|err| {
+    append_scaleoffset_output(&decoded, out)
+}
+
+fn append_scaleoffset_output(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    out.try_reserve_exact(data.len()).map_err(|err| {
         Error::InvalidFormat(format!("scaleoffset output allocation failed: {err}"))
     })?;
-    out.extend_from_slice(&decoded);
+    out.extend_from_slice(data);
     Ok(())
 }
 
@@ -239,6 +273,10 @@ pub fn scaleoffset_compress_into(
     let size = scaleoffset_usize(client_data[PARM_SIZE], "scaleoffset datatype size")?;
     let sign = client_data[PARM_SIGN];
     let order = client_data[PARM_ORDER];
+    let scale_factor = client_data[PARM_SCALEFACTOR] as i32;
+    if class == CLS_INTEGER && scale_factor == (size * 8) as i32 {
+        return append_scaleoffset_output(data, out);
+    }
     let expected = nelmts
         .checked_mul(size)
         .ok_or_else(|| Error::InvalidFormat("scaleoffset input size overflow".into()))?;
@@ -260,7 +298,7 @@ pub fn scaleoffset_compress_into(
             size,
             sign,
             order,
-            Some(client_data[1]),
+            u32::try_from(scale_factor).ok(),
             if client_data.get(PARM_FILAVAIL).copied().unwrap_or(0) != 0 {
                 Some(read_fill_value(client_data, size, order))
             } else {
@@ -297,15 +335,22 @@ pub fn scaleoffset_compress_into(
         Error::InvalidFormat("scaleoffset minimum bit count does not fit in u32".into())
     })?;
     header[..4].copy_from_slice(&minbits_u32.to_le_bytes());
-    header[4] = size as u8;
+    let c_full_width = minbits == size * 8 && size < C_MINVAL_SIZE;
+    let minval_size = if c_full_width { C_MINVAL_SIZE } else { size };
+    header[4] = minval_size as u8;
     write_uint(
-        checked_window_mut(header, 5, size, "scaleoffset minimum value header")?,
+        checked_window_mut(header, 5, minval_size, "scaleoffset minimum value header")?,
         ORDER_LE,
         minval,
     );
 
     if minbits == size * 8 {
         encoded.extend_from_slice(&data[..expected]);
+        if c_full_width && order != NATIVE_ORDER {
+            for element in encoded[HEADER_LEN..].chunks_exact_mut(size) {
+                element.reverse();
+            }
+        }
     } else if minbits != 0 {
         let mut writer = BitWriter::new(&mut encoded);
         let parms = Parms {
@@ -321,11 +366,7 @@ pub fn scaleoffset_compress_into(
         }
         writer.finish();
     }
-    out.try_reserve_exact(encoded.len()).map_err(|err| {
-        Error::InvalidFormat(format!("scaleoffset output allocation failed: {err}"))
-    })?;
-    out.extend_from_slice(&encoded);
-    Ok(())
+    append_scaleoffset_output(&encoded, out)
 }
 
 pub fn scaleoffset_precompress_i_into(
@@ -459,36 +500,69 @@ pub fn scaleoffset_precompress_fd_into(
         .to_ne_bytes();
     let scale = i32::from_ne_bytes(scale);
     let multiplier = 10f64.powi(scale);
+    let (float_multiplier, float_fill_epsilon) = if size == 4 {
+        let exponent = scale as f32;
+        (10f32.powf(exponent), 10f32.powf(-exponent))
+    } else {
+        (0.0, 0.0)
+    };
     let fill = if client_data.get(PARM_FILAVAIL).copied().unwrap_or(0) != 0 {
         Some(read_fill_float(client_data, size, order))
     } else {
         None
     };
-    let fill_epsilon = 10f64.powi(-scale);
-    let is_fill = |value: f64| {
+    let fill_epsilon = if size == 4 {
+        10f64.powf(-f64::from(scale))
+    } else {
+        10f64.powi(-scale)
+    };
+    let is_fill = |value: f64, for_range: bool| {
         fill.is_some_and(|fill| {
             if value.is_nan() || fill.is_nan() {
                 value.to_bits() == fill.to_bits()
+            } else if size == 4 {
+                // HDF5 promotes the f32 difference for the range scan, then
+                // uses powf for the final fill marker decision.
+                let difference = ((value as f32) - (fill as f32)).abs();
+                if for_range {
+                    f64::from(difference) < fill_epsilon
+                } else {
+                    difference < float_fill_epsilon
+                }
             } else {
                 (value - fill).abs() < fill_epsilon
             }
         })
     };
+    let delta = |value: f64, min: f64| {
+        if size == 4 {
+            let scaled = (value as f32) * float_multiplier;
+            let scaled_min = (min as f32) * float_multiplier;
+            (scaled - scaled_min).round().max(0.0) as u128
+        } else {
+            // Subtract before scaling to retain small differences between
+            // large f64 values. The native decoder uses the same stored delta.
+            ((value - min) * multiplier).round().max(0.0) as u128
+        }
+    };
     let mut values = data
         .chunks_exact(size)
         .map(|chunk| read_float(chunk, size, order))
-        .filter(|value| !is_fill(*value));
+        .filter(|value| !is_fill(*value, true));
     let first = values.next().unwrap_or(0.0);
     let (min, max) = values.fold((first, first), |(min, max), value| {
         (min.min(value), max.max(value))
     });
-    let max_delta = data
-        .chunks_exact(size)
-        .map(|chunk| read_float(chunk, size, order))
-        .filter(|value| !is_fill(*value))
-        .map(|value| ((value - min) * multiplier).round().max(0.0) as u128)
-        .max()
-        .unwrap_or_else(|| ((max - min) * multiplier).round().max(0.0) as u128);
+    let max_delta = if size == 4 {
+        delta(max, min)
+    } else {
+        data.chunks_exact(size)
+            .map(|chunk| read_float(chunk, size, order))
+            .filter(|value| !is_fill(*value, true))
+            .map(|value| delta(value, min))
+            .max()
+            .unwrap_or_else(|| delta(max, min))
+    };
     let minbits = if fill.is_some() {
         scaleoffset_integer_minbits(max_delta, true, size)?
     } else if max_delta == 0 {
@@ -510,10 +584,10 @@ pub fn scaleoffset_precompress_fd_into(
     );
     for (idx, chunk) in data.chunks_exact(size).enumerate() {
         let value = read_float(chunk, size, order);
-        let delta = if is_fill(value) {
+        let delta = if is_fill(value, false) {
             fill_marker.unwrap_or_else(|| read_uint(chunk, order))
         } else {
-            ((value - min) * multiplier).round().max(0.0) as u128
+            delta(value, min)
         };
         let offset =
             start
@@ -801,7 +875,6 @@ fn postprocess_float(
         .ok_or_else(|| Error::InvalidFormat("scaleoffset missing scale factor".into()))?
         .to_ne_bytes();
     let scale = i32::from_ne_bytes(scale);
-    let divisor = 10f64.powi(scale);
     let marker = if minbits > 0 && minbits < 128 {
         Some((1u128 << minbits) - 1)
     } else {
@@ -815,23 +888,20 @@ fn postprocess_float(
 
     match size {
         4 => {
-            let min = f64::from(f32::from_le_bytes(low_u32(minval).to_le_bytes()));
-            let fill = fill.map(|v| f32::from_le_bytes(low_u32(v).to_le_bytes()));
+            let divisor = 10f32.powf(scale as f32);
+            let min = f32::from_bits(low_u32(minval));
+            let fill = marker.zip(fill.map(|v| f32::from_bits(low_u32(v))));
             for chunk in out.chunks_exact_mut(size) {
                 let packed = read_uint(chunk, order);
-                let value = if let (Some(marker), Some(fill)) = (marker, fill) {
-                    if packed == marker {
-                        fill
-                    } else {
-                        (signed_low_i64(packed) as f64 / divisor + min) as f32
-                    }
-                } else {
-                    (signed_low_i64(packed) as f64 / divisor + min) as f32
+                let value = match fill {
+                    Some((marker, value)) if packed == marker => value,
+                    _ => (low_u32(packed) as i32) as f32 / divisor + min,
                 };
                 write_float32(chunk, order, value);
             }
         }
         8 => {
+            let divisor = 10f64.powi(scale);
             let min = f64::from_le_bytes(low_u64(minval).to_le_bytes());
             let fill = fill.map(|v| f64::from_le_bytes(low_u64(v).to_le_bytes()));
             for chunk in out.chunks_exact_mut(size) {
@@ -1541,6 +1611,50 @@ mod tests {
         let mut roundtripped = Vec::new();
         decompress_into(&compressed, &params, &mut roundtripped).unwrap();
         assert_eq!(roundtripped, [100, 255]);
+    }
+
+    #[test]
+    fn scaleoffset_explicit_integer_width_bypasses_filter_and_accepts_legacy_header() {
+        let params = [SCALE_INT, 16, 2, CLS_INTEGER, 2, SIGN_UNSIGNED, ORDER_BE];
+        let input = [0x01, 0x02, 0xc3, 0xd4];
+        let mut extra = input.to_vec();
+        extra.extend_from_slice(b"next");
+        for data in [&input[..], &extra] {
+            let mut encoded = vec![1, 2];
+            scaleoffset_compress_into(data, &params, &mut encoded).unwrap();
+            assert_eq!(&encoded[..2], &[1, 2]);
+            assert_eq!(&encoded[2..], data);
+            let mut decoded = Vec::new();
+            decompress_into(&encoded[2..], &params, &mut decoded).unwrap();
+            assert_eq!(decoded, data);
+        }
+
+        let mut historical = header(16, 2);
+        historical[5..7].copy_from_slice(&0x0102u16.to_le_bytes());
+        historical.extend_from_slice(&input);
+        let mut decoded = Vec::new();
+        decompress_into(&historical, &params, &mut decoded).unwrap();
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn scaleoffset_negative_integer_factor_encodes_as_automatic() {
+        let mut params = [SCALE_INT, 0, 4, CLS_INTEGER, 2, SIGN_TWOS, ORDER_LE];
+        let input = [-21i16, -19, -22, -20]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut automatic = Vec::new();
+        scaleoffset_compress_into(&input, &params, &mut automatic).unwrap();
+        assert_eq!(&automatic[..4], &2u32.to_le_bytes());
+
+        params[PARM_SCALEFACTOR] = u32::MAX;
+        let mut encoded = Vec::new();
+        scaleoffset_compress_into(&input, &params, &mut encoded).unwrap();
+        assert_eq!(encoded, automatic);
+        let mut decoded = Vec::new();
+        decompress_into(&encoded, &params, &mut decoded).unwrap();
+        assert_eq!(decoded, input);
     }
 
     #[test]

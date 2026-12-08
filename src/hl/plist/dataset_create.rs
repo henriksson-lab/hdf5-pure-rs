@@ -1,3 +1,4 @@
+use crate::format::chunk_grid::DONT_FILTER_PARTIAL_BOUND_CHUNKS;
 use crate::format::messages::data_layout::LayoutClass;
 use crate::format::messages::filter_pipeline::FilterDesc;
 
@@ -251,7 +252,15 @@ impl DatasetCreate {
 
         out.layout = info.layout.layout_class;
         out.chunk_dims = info.layout.chunk_dims;
-        out.chunk_opts = info.layout.chunk_flags;
+        out.chunk_opts = info.layout.chunk_flags.map(|flags| {
+            // H5Pget_chunk_opts translates the stored layout bit to the
+            // public H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS option (0x02).
+            if flags & DONT_FILTER_PARTIAL_BOUND_CHUNKS != 0 {
+                0x02
+            } else {
+                0
+            }
+        });
         out.virtual_spatial_tree = false;
         out.fill_alloc_time = info.fill_value.as_ref().map(|fill| fill.alloc_time);
         out.fill_time = info.fill_value.as_ref().map(|fill| fill.fill_time);

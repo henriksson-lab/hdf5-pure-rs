@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -19,25 +20,62 @@ impl Dataset {
         if source_path.is_absolute() && source_path.exists() {
             return Ok(source_path.to_path_buf());
         }
+        // An unavailable absolute source is searched by basename. A relative
+        // source keeps its directory components in every search location.
+        let relative = if source_path.is_absolute() {
+            let name = source_path.file_name().ok_or_else(|| {
+                Error::InvalidFormat("virtual dataset source has no file name".into())
+            })?;
+            Path::new(name)
+        } else {
+            source_path
+        };
 
-        if let Some(prefixed) =
-            Self::resolve_virtual_source_with_access_prefix(vds_path, source_path, access)?
-        {
-            return Ok(prefixed);
+        let prefixed = match std::env::var_os("HDF5_VDS_PREFIX").filter(|value| !value.is_empty()) {
+            Some(prefixes) => {
+                Self::resolve_virtual_source_with_env_prefix(vds_path, relative, &prefixes)?
+            }
+            None => Self::resolve_virtual_source_with_access_prefix(vds_path, relative, access)?,
+        };
+        if let Some(path) = &prefixed {
+            if path.exists() {
+                return Ok(path.to_path_buf());
+            }
         }
-
-        if let Some(prefixed) = Self::resolve_virtual_source_with_env_prefix(vds_path, source_path)?
-        {
-            return Ok(prefixed);
+        if let Some(base) = vds_path.and_then(Path::parent) {
+            let candidate = base.join(relative);
+            if candidate.exists() {
+                return Ok(candidate);
+            }
+            if relative.exists() {
+                return Ok(relative.to_path_buf());
+            }
+            // After trying the caller's path, libhdf5 also searches beside the
+            // resolved virtual file if it was opened through a symlink.
+            if let Some(resolved) = vds_path.and_then(|path| path.canonicalize().ok()) {
+                if let Some(parent) = resolved.parent() {
+                    let candidate = parent.join(relative);
+                    if candidate.exists() {
+                        return Ok(candidate);
+                    }
+                }
+            }
+            let fallback = if source_path.is_absolute() {
+                source_path.to_path_buf()
+            } else {
+                candidate
+            };
+            return Ok(prefixed.unwrap_or(fallback));
         }
-
+        if let Some(path) = prefixed {
+            return Ok(path);
+        }
         if source_path.is_absolute() {
             return Ok(source_path.to_path_buf());
         }
-        let base = vds_path.and_then(Path::parent).ok_or_else(|| {
-            Error::Unsupported("relative virtual dataset source has no base file path".into())
-        })?;
-        Ok(base.join(source_path))
+        Err(Error::Unsupported(
+            "relative virtual dataset source has no base file path".into(),
+        ))
     }
 
     fn resolve_virtual_source_with_access_prefix(
@@ -52,31 +90,21 @@ impl Dataset {
             return Ok(None);
         }
 
-        let file_name = source_path.file_name().ok_or_else(|| {
-            Error::InvalidFormat("virtual dataset source has no file name".into())
-        })?;
         let prefix = Self::expand_virtual_prefix_origin_path(vds_path, raw_prefix)?;
-        Ok(Some(prefix.join(file_name)))
+        Ok(Some(prefix.join(source_path)))
     }
 
     fn resolve_virtual_source_with_env_prefix(
         vds_path: Option<&Path>,
         source_path: &Path,
+        prefixes: &OsStr,
     ) -> Result<Option<PathBuf>> {
-        let Ok(prefixes) = std::env::var("HDF5_VDS_PREFIX") else {
-            return Ok(None);
-        };
-
-        let file_name = source_path.file_name().ok_or_else(|| {
-            Error::InvalidFormat("virtual dataset source has no file name".into())
-        })?;
-
-        for raw_prefix in prefixes.split(':') {
-            if raw_prefix.is_empty() || raw_prefix == "." {
+        for raw_prefix in std::env::split_paths(prefixes) {
+            if raw_prefix.as_os_str().is_empty() {
                 continue;
             }
-            let prefix = Self::expand_virtual_prefix_origin_str(vds_path, raw_prefix)?;
-            let candidate = prefix.join(file_name);
+            let prefix = Self::expand_virtual_prefix_origin_path(vds_path, &raw_prefix)?;
+            let candidate = prefix.join(source_path);
             if candidate.exists() {
                 return Ok(Some(candidate));
             }

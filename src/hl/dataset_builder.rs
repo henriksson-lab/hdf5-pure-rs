@@ -622,7 +622,7 @@ impl<'a> DatasetBuilder<'a> {
         }
         let fill = Self::fill_spec(
             self.fill_value.as_deref(),
-            DtypeSpec::VarLenUtf8String.size() as usize,
+            self.writer.vlen_utf8_string_descriptor_size() as usize,
             self.alloc_time,
             self.fill_time,
         )?;

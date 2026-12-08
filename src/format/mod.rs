@@ -1,6 +1,7 @@
 pub mod btree_v1;
 pub mod btree_v2;
 pub mod checksum;
+pub(crate) mod chunk_grid;
 pub mod extensible_array;
 pub mod fixed_array;
 pub mod fractal_heap;

@@ -21,8 +21,14 @@ mod chunk_btree_v1;
 mod chunk_btree_v2;
 #[path = "mutable_file/chunk_extensible_array.rs"]
 mod chunk_extensible_array;
+#[path = "mutable_file/chunk_fill.rs"]
+mod chunk_fill;
 #[path = "mutable_file/chunk_fixed_array.rs"]
 mod chunk_fixed_array;
+#[path = "mutable_file/chunk_implicit.rs"]
+mod chunk_implicit;
+#[path = "mutable_file/chunk_single.rs"]
+mod chunk_single;
 #[path = "mutable_file/group_mutation.rs"]
 mod group_mutation;
 #[path = "mutable_file/resize.rs"]
@@ -58,6 +64,7 @@ impl MutableFile {
             reader,
             superblock: superblock.clone(),
             path: Some(path.clone()),
+            origins: crate::hl::file::FileOrigins::for_open_path(&path),
             intent: FileIntent::ReadWrite,
             access_plist: crate::hl::plist::file_access::FileAccess::default(),
             dset_no_attrs_hint: false,

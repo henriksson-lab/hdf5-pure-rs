@@ -1,7 +1,10 @@
 use crate::error::{Error, Result};
 use crate::format::messages::data_layout::LayoutClass;
+use crate::format::messages::dataspace::DataspaceType;
+use crate::hl::selection::{HyperslabDim, Selection};
 
-use super::{u64_from_usize, usize_from_u64, Dataset, DatasetInfo};
+use super::storage::visit_contiguous_selection_runs;
+use super::{u64_from_usize, usize_from_u64, Dataset, DatasetAccess, DatasetInfo};
 
 impl Dataset {
     /// Read a subset of the dataset using a selection.
@@ -25,21 +28,39 @@ impl Dataset {
         if matches!(selection, crate::hl::selection::Selection::None) {
             return Ok(Vec::new());
         }
+        let info = self.info()?;
+        if info.dataspace.space_type == DataspaceType::Null {
+            Self::validate_null_selection(shape, selection)?;
+            return Ok(Vec::new());
+        }
+        if info.layout.layout_class == LayoutClass::Virtual && !matches!(selection, Selection::All)
+        {
+            let count = Self::selection_output_len(shape, selection)?;
+            return self.read_virtual_selected_values(&info, shape, selection, count);
+        }
+        if info.layout.layout_class == LayoutClass::Contiguous {
+            let count = Self::selection_output_len(shape, selection)?;
+            return self.read_contiguous_selected_values(&info, shape, selection, count);
+        }
+        if Self::is_chunk_gather_selection(&info, shape, selection) {
+            let count = Self::selection_output_len(shape, selection)?;
+            return self.read_chunk_gather_values(&info, selection, count);
+        }
+        let chunk_slice = Self::staged_chunk_slice_as_hyperslab::<T>(&info, shape, selection);
+        let selection = chunk_slice.as_ref().unwrap_or(selection);
         if let crate::hl::selection::Selection::Points(points) = &selection {
             Self::validate_selection_points(shape, points)?;
-            let all_data = self.read_dataset_values::<T>()?;
+            let all_data = self.read_dataset_values::<T>(&info)?;
             return Self::extract_point_selection(&all_data, shape, points);
         }
         if let crate::hl::selection::Selection::Hyperslab(dims) = &selection {
-            Self::validate_hyperslab_selection(shape, dims)?;
+            if Self::validate_hyperslab_selection(shape, dims)? {
+                return Ok(Vec::new());
+            }
             let mut out_shape = Vec::new();
             selection.output_shape_into(shape, &mut out_shape);
             let total_out = Self::selection_output_elements(&out_shape)?;
-            if total_out == 0 {
-                return Ok(Vec::new());
-            }
             let total_out_usize = usize_from_u64(total_out, "hyperslab selection element count")?;
-            let info = self.info()?;
             let conversion =
                 crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
             let source_elem_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
@@ -59,7 +80,7 @@ impl Dataset {
             )? {
                 return conversion.bytes_to_vec(raw);
             }
-            let all_data = self.read_dataset_values::<T>()?;
+            let all_data = self.read_dataset_values::<T>(&info)?;
             return Self::extract_hyperslab_selection(
                 &all_data,
                 shape,
@@ -80,11 +101,11 @@ impl Dataset {
             return Ok(Vec::new());
         }
 
-        if let Some(values) = self.try_read_slice_direct_1d::<T>(&shape, &slices)? {
+        if let Some(values) = self.try_read_slice_direct_1d::<T>(&info, shape, &slices)? {
             return Ok(values);
         }
 
-        let all_data = self.read_dataset_values::<T>()?;
+        let all_data = self.read_dataset_values::<T>(&info)?;
         if shape.is_empty() {
             return Ok(all_data);
         }
@@ -125,29 +146,65 @@ impl Dataset {
     ///
     /// This is the allocation-aware form for callers that already have the
     /// dataset shape and selection object, such as repeated reads over reused
-    /// selection metadata.
+    /// selection metadata. Supply the dataset's current shape.
     pub fn read_selection_into<T: crate::hl::types::H5Type>(
         &self,
         shape: &[u64],
         selection: &crate::hl::selection::Selection,
         out: &mut [T],
     ) -> Result<()> {
-        let expected_len = Self::selection_output_len(shape, selection)?;
-        if out.len() != expected_len {
-            return Err(Error::InvalidFormat(format!(
-                "slice output buffer has {} elements, expected {expected_len}",
-                out.len()
-            )));
+        if matches!(selection, Selection::None) {
+            return Self::validate_slice_output_len(out.len(), 0);
         }
+        let info = self.info()?;
+        if info.dataspace.space_type == DataspaceType::Null {
+            Self::validate_null_selection(shape, selection)?;
+            return Self::validate_slice_output_len(out.len(), 0);
+        }
+        if info.layout.layout_class != LayoutClass::Virtual && info.dataspace.dims != shape {
+            return Err(Error::InvalidFormat(
+                "selection shape does not match the dataset".into(),
+            ));
+        }
+
+        let expected_len = Self::selection_output_len(shape, selection)?;
+        Self::validate_slice_output_len(out.len(), expected_len)?;
         if expected_len == 0 {
             return Ok(());
         }
+        if info.layout.layout_class == LayoutClass::Virtual && !matches!(selection, Selection::All)
+        {
+            let values =
+                self.read_virtual_selected_values(&info, shape, selection, expected_len)?;
+            out.copy_from_slice(&values);
+            return Ok(());
+        }
 
+        if info.layout.layout_class == LayoutClass::Contiguous {
+            let values =
+                self.read_contiguous_selected_values(&info, shape, selection, expected_len)?;
+            out.copy_from_slice(&values);
+            return Ok(());
+        }
+        if Self::is_chunk_gather_selection(&info, shape, selection) {
+            let values = self.read_chunk_gather_values(&info, selection, expected_len)?;
+            out.copy_from_slice(&values);
+            return Ok(());
+        }
+
+        let chunk_slice = Self::staged_chunk_slice_as_hyperslab::<T>(&info, shape, selection);
+        let selection = chunk_slice.as_ref().unwrap_or(selection);
         if let crate::hl::selection::Selection::Hyperslab(dims) = selection {
-            let info = self.info()?;
             let conversion =
                 crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
-            if conversion.is_same_size_bytes() && !T::requires_validation() {
+            let filtered = info
+                .filter_pipeline
+                .as_ref()
+                .is_some_and(|pipeline| !pipeline.filters.is_empty());
+            if !filtered
+                && conversion.is_same_size_bytes()
+                && crate::hl::types::supports_mut_byte_view::<T>()
+            {
                 let elem_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
                 if elem_size == 0 {
                     return Err(Error::Other("zero-size type".into()));
@@ -190,12 +247,12 @@ impl Dataset {
             if elem_size == 0 {
                 return Err(Error::Other("zero-size type".into()));
             }
-            if self.try_read_slice_direct_1d_into(shape, &slices, out)? {
+            if self.try_read_slice_direct_1d_into(&info, shape, &slices, out)? {
                 return Ok(());
             }
         }
 
-        self.read_slice_into_impl(shape, selection, out)
+        self.read_slice_into_impl(&info, shape, selection, out)
     }
 
     /// Read a single dataset cell at row-major coordinates.
@@ -223,6 +280,7 @@ impl Dataset {
 
     fn read_slice_into_impl<T: crate::hl::types::H5Type>(
         &self,
+        info: &DatasetInfo,
         shape: &[u64],
         selection: &crate::hl::selection::Selection,
         out: &mut [T],
@@ -231,7 +289,7 @@ impl Dataset {
             return Ok(());
         }
 
-        let all_data = self.read_dataset_values::<T>()?;
+        let all_data = self.read_dataset_values::<T>(info)?;
         if let crate::hl::selection::Selection::Points(points) = selection {
             Self::extract_point_selection_into(&all_data, shape, points, out)?;
             return Ok(());
@@ -262,16 +320,18 @@ impl Dataset {
         Self::extract_nd_selection_into(&all_data, shape, &slices, &out_shape, total_out, out)
     }
 
-    fn read_dataset_values<T: crate::hl::types::H5Type>(&self) -> Result<Vec<T>> {
-        let info = self.info()?;
+    fn read_dataset_values<T: crate::hl::types::H5Type>(
+        &self,
+        info: &DatasetInfo,
+    ) -> Result<Vec<T>> {
         let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
         if element_size == 0 {
             return Err(Error::InvalidFormat("zero-sized datatype".into()));
         }
-        let access = crate::hl::dataset::DatasetAccess::new();
+        let access = DatasetAccess::new();
         let total_elements = if info.layout.layout_class == LayoutClass::Virtual {
-            let shape = self.virtual_shape_with_info(&info, &access)?;
+            let shape = self.virtual_shape_with_info(info, &access)?;
             Self::dataspace_element_count(info.dataspace.space_type, &shape)?
         } else {
             Self::dataspace_element_count(info.dataspace.space_type, &info.dataspace.dims)?
@@ -282,10 +342,10 @@ impl Dataset {
             .ok_or_else(|| Error::InvalidFormat("total data size overflow".into()))?;
         if conversion.is_same_size_bytes() {
             let mut values = Vec::<T>::with_capacity(total_elements_usize);
-            let raw_out = unsafe {
-                std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, total_bytes)
-            };
-            self.read_raw_into_with_info(&info, &access, raw_out)?;
+            let raw_out = crate::hl::types::initialized_spare_bytes(
+                &mut values.spare_capacity_mut()[..total_elements_usize],
+            );
+            self.read_raw_into_with_info(info, &access, raw_out)?;
             conversion.convert_bytes_in_place(raw_out);
             T::validate_byte_slice(raw_out)?;
             unsafe {
@@ -294,8 +354,147 @@ impl Dataset {
             return Ok(values);
         }
         let mut raw = vec![0u8; total_bytes];
-        self.read_raw_into_with_info(&info, &access, &mut raw)?;
+        self.read_raw_into_with_info(info, &access, &mut raw)?;
         conversion.bytes_to_vec(raw)
+    }
+
+    fn read_virtual_selected_values<T: crate::hl::types::H5Type>(
+        &self,
+        info: &DatasetInfo,
+        shape: &[u64],
+        selection: &Selection,
+        count: usize,
+    ) -> Result<Vec<T>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
+        let raw = self.read_virtual_dataset_selection(
+            info,
+            shape,
+            selection,
+            count,
+            &DatasetAccess::new(),
+        )?;
+        conversion.bytes_to_vec(raw)
+    }
+
+    fn read_contiguous_selected_values<T: crate::hl::types::H5Type>(
+        &self,
+        info: &DatasetInfo,
+        shape: &[u64],
+        selection: &Selection,
+        count: usize,
+    ) -> Result<Vec<T>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
+        let elem_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
+        if elem_size == 0 {
+            return Err(Error::InvalidFormat("zero-sized datatype".into()));
+        }
+        let raw_len = count
+            .checked_mul(elem_size)
+            .ok_or_else(|| Error::InvalidFormat("selection byte length overflow".into()))?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(raw_len)
+            .map_err(|err| Error::InvalidFormat(format!("selection allocation failed: {err}")))?;
+        raw.resize(raw_len, 0);
+
+        let addr = info
+            .layout
+            .contiguous_addr
+            .ok_or_else(|| Error::InvalidFormat("contiguous dataset missing address".into()))?;
+        if !crate::io::reader::is_undef_addr(addr) {
+            self.read_contiguous_selection_into(info, addr, shape, selection, elem_size, &mut raw)?;
+        } else if info.external_file_list.is_some() {
+            let access = DatasetAccess::new();
+            let mut guard = self.inner.lock();
+            let origin = guard.origins.open_dir.clone();
+            let mut read_range = |offset, output: &mut [u8]| {
+                Self::read_external_raw_range_into(
+                    &mut guard.reader,
+                    origin.as_deref(),
+                    &access,
+                    info,
+                    offset,
+                    output,
+                )
+            };
+            read_contiguous_selection_runs(selection, shape, elem_size, &mut raw, &mut read_range)?;
+        } else {
+            Self::filled_data_into(count, elem_size, info, &mut raw)?;
+        }
+        conversion.bytes_to_vec(raw)
+    }
+
+    fn read_contiguous_selection_into(
+        &self,
+        info: &DatasetInfo,
+        addr: u64,
+        shape: &[u64],
+        selection: &Selection,
+        elem_size: usize,
+        raw: &mut [u8],
+    ) -> Result<()> {
+        let total_bytes = Self::dataspace_element_count(info.dataspace.space_type, shape)?
+            .checked_mul(u64::from(info.datatype.size))
+            .ok_or_else(|| Error::InvalidFormat("contiguous dataset size overflow".into()))?;
+        let size = info.layout.contiguous_size.unwrap_or(total_bytes);
+        if size < total_bytes {
+            return Err(Error::InvalidFormat(format!(
+                "contiguous dataset data size {size} is smaller than expected {total_bytes}"
+            )));
+        }
+
+        let mut guard = self.inner.lock();
+        let end = addr
+            .checked_add(total_bytes)
+            .ok_or_else(|| Error::InvalidFormat("contiguous dataset address overflow".into()))?;
+        if end > guard.reader.len()? {
+            return Err(Error::InvalidFormat(
+                "contiguous dataset extends past the end of the file".into(),
+            ));
+        }
+        read_contiguous_selection_runs(selection, shape, elem_size, raw, &mut |offset, output| {
+            let len = u64_from_usize(output.len(), "selection byte length")?;
+            if offset.checked_add(len).is_none_or(|end| end > total_bytes) {
+                return Err(Error::InvalidFormat(
+                    "selection range exceeds contiguous dataset storage".into(),
+                ));
+            }
+            let start = addr
+                .checked_add(offset)
+                .ok_or_else(|| Error::InvalidFormat("selection read address overflow".into()))?;
+            guard.reader.seek(start)?;
+            guard.reader.read_exact(output)
+        })
+    }
+
+    fn validate_slice_output_len(actual: usize, expected: usize) -> Result<()> {
+        if actual != expected {
+            return Err(Error::InvalidFormat(format!(
+                "slice output buffer has {actual} elements, expected {expected}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_null_selection(shape: &[u64], selection: &Selection) -> Result<()> {
+        if !shape.is_empty() {
+            return Err(Error::InvalidFormat(
+                "selection shape does not match the null dataspace rank".into(),
+            ));
+        }
+        match selection {
+            Selection::All | Selection::None => Ok(()),
+            Selection::Slice(slices) if slices.is_empty() => Ok(()),
+            Selection::Points(points) if points.is_empty() => Ok(()),
+            _ => Err(Error::InvalidFormat(
+                "null dataspace cannot select individual elements".into(),
+            )),
+        }
     }
 
     fn selection_output_len(
@@ -309,7 +508,9 @@ impl Dataset {
                 Ok(points.len())
             }
             crate::hl::selection::Selection::Hyperslab(dims) => {
-                Self::validate_hyperslab_selection(shape, dims)?;
+                if Self::validate_hyperslab_selection(shape, dims)? {
+                    return Ok(0);
+                }
                 let mut out_shape = Vec::new();
                 selection.output_shape_into(shape, &mut out_shape);
                 let total_out = Self::selection_output_elements(&out_shape)?;
@@ -347,6 +548,76 @@ impl Dataset {
                 .all(|(&extent, slice)| slice.start == 0 && slice.end == extent && slice.step == 1)
     }
 
+    fn is_chunk_gather_selection(info: &DatasetInfo, shape: &[u64], selection: &Selection) -> bool {
+        info.layout.layout_class == LayoutClass::Chunked
+            && shape == info.dataspace.dims
+            && match selection {
+                Selection::Points(_) => true,
+                Selection::Slice(slices) => slices.iter().any(|slice| slice.step != 1),
+                Selection::Hyperslab(dims) => dims
+                    .iter()
+                    .any(|dim| dim.stride != 1 || (dim.block != 1 && dim.count != 1)),
+                _ => false,
+            }
+    }
+
+    fn read_chunk_gather_values<T: crate::hl::types::H5Type>(
+        &self,
+        info: &DatasetInfo,
+        selection: &Selection,
+        count: usize,
+    ) -> Result<Vec<T>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
+        if element_size == 0 {
+            return Err(Error::InvalidFormat("zero-sized datatype".into()));
+        }
+        let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
+        let raw = self.read_chunked_gather(info, selection, count, element_size)?;
+        conversion.bytes_to_vec(raw)
+    }
+
+    fn staged_chunk_slice_as_hyperslab<T: crate::hl::types::H5Type>(
+        info: &DatasetInfo,
+        shape: &[u64],
+        selection: &Selection,
+    ) -> Option<Selection> {
+        let Selection::Slice(slices) = selection else {
+            return None;
+        };
+        let filtered = info
+            .filter_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| !pipeline.filters.is_empty());
+        // Validate the selected payload. The fallback's typed whole-dataset
+        // read can reject otherwise valid selections on an unrelated value.
+        if info.layout.layout_class != LayoutClass::Chunked
+            || !(filtered || T::requires_validation())
+            || shape != info.dataspace.dims
+            || shape.len() != slices.len()
+            || slices.iter().zip(shape).any(|(slice, &extent)| {
+                slice.step != 1 || slice.start > extent || slice.end > extent
+            })
+            || Self::selection_slices_cover_shape(shape, slices)
+        {
+            return None;
+        }
+
+        Some(Selection::Hyperslab(
+            slices
+                .iter()
+                .map(|slice| HyperslabDim {
+                    start: slice.start,
+                    stride: 1,
+                    count: slice.count(),
+                    block: 1,
+                })
+                .collect(),
+        ))
+    }
+
     fn validate_selection_slices(
         shape: &[u64],
         slices: &[crate::hl::selection::SliceInfo],
@@ -377,44 +648,8 @@ impl Dataset {
     fn validate_hyperslab_selection(
         shape: &[u64],
         dims: &[crate::hl::selection::HyperslabDim],
-    ) -> Result<()> {
-        if dims.len() != shape.len() {
-            return Err(Error::InvalidFormat(format!(
-                "hyperslab rank {} does not match dataset rank {}",
-                dims.len(),
-                shape.len()
-            )));
-        }
-        for (dim, (selection, &extent)) in dims.iter().zip(shape).enumerate() {
-            if selection.stride == 0 {
-                return Err(Error::InvalidFormat(format!(
-                    "hyperslab dimension {dim} has zero stride"
-                )));
-            }
-            if selection.block == 0 && selection.count != 0 {
-                return Err(Error::InvalidFormat(format!(
-                    "hyperslab dimension {dim} has zero block"
-                )));
-            }
-            if selection.count == 0 || selection.block == 0 {
-                continue;
-            }
-            let span_start = selection
-                .count
-                .checked_sub(1)
-                .and_then(|count_minus_one| count_minus_one.checked_mul(selection.stride))
-                .and_then(|offset| selection.start.checked_add(offset))
-                .ok_or_else(|| Error::InvalidFormat("hyperslab extent overflow".into()))?;
-            let span_end = span_start
-                .checked_add(selection.block)
-                .ok_or_else(|| Error::InvalidFormat("hyperslab extent overflow".into()))?;
-            if span_end > extent {
-                return Err(Error::InvalidFormat(format!(
-                    "hyperslab dimension {dim} exceeds extent {extent}"
-                )));
-            }
-        }
-        Ok(())
+    ) -> Result<bool> {
+        crate::hl::selection::validate_hyperslab_dims(shape, dims)
     }
 
     fn validate_selection_points(shape: &[u64], points: &[Vec<u64>]) -> Result<()> {
@@ -598,14 +833,16 @@ impl Dataset {
 
     fn try_read_slice_direct_1d<T: crate::hl::types::H5Type>(
         &self,
+        info: &DatasetInfo,
         shape: &[u64],
         slices: &[crate::hl::selection::SliceInfo],
     ) -> Result<Option<Vec<T>>> {
-        if !(shape.len() == 1 && slices.len() == 1 && slices[0].step == 1) {
+        if info.layout.layout_class != LayoutClass::Chunked
+            || !(shape.len() == 1 && slices.len() == 1 && slices[0].step == 1)
+        {
             return Ok(None);
         }
 
-        let info = self.info()?;
         let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
         if !conversion.is_same_size_bytes() || T::requires_validation() {
             return Ok(None);
@@ -614,49 +851,19 @@ impl Dataset {
         if elem_size == 0 {
             return Err(Error::Other("zero-size type".into()));
         }
-        let nbytes = usize_from_u64(slices[0].count(), "selection count")?
+        let count = usize_from_u64(slices[0].count(), "selection count")?;
+        let nbytes = count
             .checked_mul(elem_size)
             .ok_or_else(|| Error::InvalidFormat("selection byte count overflow".into()))?;
-        let count = usize_from_u64(slices[0].count(), "selection count")?;
         let mut values = Vec::<T>::with_capacity(count);
         if nbytes > 0 {
-            let raw_out =
-                unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, nbytes) };
-            match info.layout.layout_class {
-                LayoutClass::Contiguous => {
-                    let Some(addr) = info.layout.contiguous_addr else {
-                        return Ok(None);
-                    };
-                    if crate::io::reader::is_undef_addr(addr) {
-                        return Ok(None);
-                    }
-
-                    let start_byte = usize_from_u64(slices[0].start, "selection start")?
-                        .checked_mul(elem_size)
-                        .ok_or_else(|| {
-                            Error::InvalidFormat("selection byte offset overflow".into())
-                        })?;
-                    let read_addr = addr
-                        .checked_add(u64_from_usize(start_byte, "selection byte offset")?)
-                        .ok_or_else(|| {
-                            Error::InvalidFormat("selection read address overflow".into())
-                        })?;
-
-                    let mut guard = self.inner.lock();
-                    guard.reader.seek(read_addr)?;
-                    guard.reader.read_exact(raw_out)?;
-                    conversion.convert_bytes_in_place(raw_out);
-                }
-                LayoutClass::Chunked => {
-                    if !self
-                        .try_read_chunked_slice_1d_into(&info, &slices[0], elem_size, raw_out)?
-                    {
-                        return Ok(None);
-                    }
-                    conversion.convert_bytes_in_place(raw_out);
-                }
-                _ => return Ok(None),
+            let raw_out = crate::hl::types::initialized_spare_bytes(
+                &mut values.spare_capacity_mut()[..count],
+            );
+            if !self.try_read_chunked_slice_1d_into(info, &slices[0], elem_size, raw_out)? {
+                return Ok(None);
             }
+            conversion.convert_bytes_in_place(raw_out);
         }
         unsafe {
             values.set_len(count);
@@ -666,17 +873,19 @@ impl Dataset {
 
     fn try_read_slice_direct_1d_into<T: crate::hl::types::H5Type>(
         &self,
+        info: &DatasetInfo,
         shape: &[u64],
         slices: &[crate::hl::selection::SliceInfo],
         out: &mut [T],
     ) -> Result<bool> {
-        if !(shape.len() == 1 && slices.len() == 1 && slices[0].step == 1) {
+        if info.layout.layout_class != LayoutClass::Chunked
+            || !(shape.len() == 1 && slices.len() == 1 && slices[0].step == 1)
+        {
             return Ok(false);
         }
 
-        let info = self.info()?;
         let conversion = crate::hl::conversion::ReadConversion::for_dataset::<T>(&info.datatype)?;
-        if !conversion.is_same_size_bytes() || T::requires_validation() {
+        if !conversion.is_same_size_bytes() || !crate::hl::types::supports_mut_byte_view::<T>() {
             return Ok(false);
         }
         let elem_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
@@ -684,39 +893,11 @@ impl Dataset {
             return Err(Error::Other("zero-size type".into()));
         }
         let raw_out = crate::hl::types::slice_as_bytes_mut(out);
-        match info.layout.layout_class {
-            LayoutClass::Contiguous => {
-                let Some(addr) = info.layout.contiguous_addr else {
-                    return Ok(false);
-                };
-                if crate::io::reader::is_undef_addr(addr) {
-                    return Ok(false);
-                }
-
-                let start_byte = usize_from_u64(slices[0].start, "selection start")?
-                    .checked_mul(elem_size)
-                    .ok_or_else(|| Error::InvalidFormat("selection byte offset overflow".into()))?;
-                let read_addr = addr
-                    .checked_add(u64_from_usize(start_byte, "selection byte offset")?)
-                    .ok_or_else(|| {
-                        Error::InvalidFormat("selection read address overflow".into())
-                    })?;
-
-                let mut guard = self.inner.lock();
-                guard.reader.seek(read_addr)?;
-                guard.reader.read_exact(raw_out)?;
-                conversion.convert_bytes_in_place(raw_out);
-                Ok(true)
-            }
-            LayoutClass::Chunked => {
-                if self.try_read_chunked_slice_1d_into(&info, &slices[0], elem_size, raw_out)? {
-                    conversion.convert_bytes_in_place(raw_out);
-                    return Ok(true);
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
+        if self.try_read_chunked_slice_1d_into(info, &slices[0], elem_size, raw_out)? {
+            conversion.convert_bytes_in_place(raw_out);
+            return Ok(true);
         }
+        Ok(false)
     }
 
     fn try_read_chunked_slice_1d_into(
@@ -1015,6 +1196,52 @@ impl Dataset {
     }
 }
 
+fn read_contiguous_selection_runs(
+    selection: &Selection,
+    shape: &[u64],
+    elem_size: usize,
+    output: &mut [u8],
+    read_range: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let elem_bytes = u64_from_usize(elem_size, "selection datatype size")?;
+    match selection {
+        Selection::All => return read_range(0, output),
+        Selection::Slice(slices) if Dataset::selection_slices_cover_shape(shape, slices) => {
+            return read_range(0, output);
+        }
+        Selection::Slice(slices) if slices.len() == 1 && slices[0].step == 1 => {
+            let offset = slices[0]
+                .start
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| Error::InvalidFormat("selection byte offset overflow".into()))?;
+            return read_range(offset, output);
+        }
+        _ => {}
+    }
+
+    let mut written = 0usize;
+    visit_contiguous_selection_runs(
+        shape,
+        elem_size,
+        |visit| selection.visit_points(shape, visit),
+        |addr, len| {
+            let end = written
+                .checked_add(len)
+                .filter(|&end| end <= output.len())
+                .ok_or_else(|| Error::InvalidFormat("selection output overflow".into()))?;
+            read_range(addr, &mut output[written..end])?;
+            written = end;
+            Ok(())
+        },
+    )?;
+    if written != output.len() {
+        return Err(Error::InvalidFormat(
+            "selection element count does not match output".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn copy_h5_values<T: crate::hl::types::H5Type>(values: &[T], context: &str) -> Result<Vec<T>> {
     let mut out = Vec::new();
     out.try_reserve_exact(values.len())
@@ -1039,13 +1266,15 @@ mod tests {
 
     #[test]
     fn nd_slice_extraction_rejects_coordinate_overflow() {
+        // The first input index fits in usize on both 32- and 64-bit targets.
+        // Forcing a second output point then overflows the u64 coordinate.
         let slices = [SliceInfo {
-            start: u64::MAX - 1,
-            end: u64::MAX,
-            step: 2,
+            start: 1,
+            end: 2,
+            step: u64::MAX,
         }];
-        let err = Dataset::extract_nd_selection::<u8>(&[0], &[u64::MAX], &slices, &[2], 2, 2)
-            .unwrap_err();
+        let err =
+            Dataset::extract_nd_selection::<u8>(&[0, 0], &[2], &slices, &[2], 2, 2).unwrap_err();
         assert!(
             err.to_string().contains("selection coordinate overflow"),
             "unexpected error: {err}"

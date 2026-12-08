@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::str;
 
+use super::MutableFile;
 use crate::engine::writer::{DatasetSpec, FillValueSpec};
 use crate::error::{Error, Result};
 use crate::format::btree_v2::BTreeV2Header;
@@ -10,35 +11,28 @@ use crate::format::fractal_heap::FractalHeapHeader;
 use crate::format::messages::link::{LinkMessage, LinkType};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::object_header::{
-    self, ObjectHeader, ObjectHeaderMessageRef, HDR_ATTR_CRT_ORDER_TRACKED,
-    HDR_ATTR_STORE_PHASE_CHANGE, HDR_CHUNK0_SIZE_MASK, HDR_STORE_TIMES, HDR_V2_KNOWN_FLAGS,
+    self, ObjectHeader, ObjectHeaderMessageLocation, ObjectHeaderMessageRef,
+    ObjectRefcountLocation, V2ObjectHeaderProperties, HDR_ATTR_CRT_ORDER_TRACKED,
+    HDR_ATTR_STORE_PHASE_CHANGE, HDR_CHUNK0_SIZE_MASK, HDR_STORE_TIMES,
 };
 use crate::format::superblock::Superblock;
-use crate::io::reader::HdfReader;
-
-use super::MutableFile;
 
 const OBJECT_HEADER_CHUNK_DATA_LIMIT: usize = 128 * 1024;
 const MAX_DATASPACE_RANK: usize = 32;
 
 #[derive(Debug)]
 struct CompactLinkMessageLocation {
-    msg_type_offset: u64,
-    msg_data_offset: u64,
-    oh_start: u64,
-    oh_check_len: usize,
-    name_offset: usize,
+    message: ObjectHeaderMessageLocation,
+    raw_data: Vec<u8>,
     name_size: usize,
     link_type: LinkType,
     hard_link_addr: Option<u64>,
 }
 
-#[derive(Debug)]
-struct ObjectRefcountLocation {
-    value_offset: u64,
-    oh_start: Option<u64>,
-    oh_check_len: Option<usize>,
-    refcount: u32,
+pub(super) struct ObjectRefcountDecrement {
+    value_pos: u64,
+    new_refcount: u32,
+    checksum: Option<(u64, usize)>,
 }
 
 #[derive(Debug)]
@@ -48,6 +42,7 @@ struct DenseLinkLocation {
     btree: BTreeV2Header,
     creation_order_indexed: bool,
     leaf_records: Vec<u8>,
+    record_names: Vec<String>,
     record_index: usize,
     direct_block_addr: u64,
     direct_block_size: u64,
@@ -70,11 +65,7 @@ struct ParentChainLink {
 }
 
 impl MutableFile {
-    /// Create a child group by rewriting compact v2/v3 metadata.
-    ///
-    /// Root children rewrite the root header and superblock. Nested compact
-    /// children rewrite each compact hard-link ancestor up to the root so
-    /// moved object-header addresses remain reachable.
+    /// Create a child group by updating compact v2/v3 metadata.
     pub fn create_root_group_link(&mut self, name: &str) -> Result<()> {
         self.create_compact_group_link("/", name)
     }
@@ -87,9 +78,32 @@ impl MutableFile {
             ));
         }
 
-        let child_addr = self.append_v2_object_header(&[], 0)?;
+        let mut link_info = vec![0, 0];
+        link_info.resize(2 + 2 * usize::from(self.superblock.sizeof_addr), 0xff);
+        let child_messages = [
+            OwnedObjectHeaderMessage {
+                msg_type: object_header::MSG_LINK_INFO,
+                flags: 0,
+                creation_index: None,
+                data: link_info,
+            },
+            OwnedObjectHeaderMessage {
+                msg_type: object_header::MSG_GROUP_INFO,
+                flags: 0,
+                creation_index: None,
+                data: vec![0, 0],
+            },
+        ];
+        let mut eof = self.write_handle.metadata()?.len();
+        let mut writes = Vec::new();
+        let child_addr = self.plan_v2_appended_object_header(
+            &child_messages,
+            V2ObjectHeaderProperties::default(),
+            &mut eof,
+            &mut writes,
+        )?;
         let link = encode_hard_link_message(name, child_addr, self.superblock.sizeof_addr)?;
-        self.append_compact_parent_link(parent_path, name, "group creation", link)
+        self.append_or_rebuild_parent_link(parent_path, name, "group creation", link, eof, writes)
     }
 
     /// Create a soft link in the root group of an existing compact v2/v3 file.
@@ -153,16 +167,7 @@ impl MutableFile {
         name: &str,
         target_addr: u64,
     ) -> Result<()> {
-        validate_direct_child_link_name(name)?;
-        if self.superblock.version < 2 {
-            return Err(Error::Unsupported(
-                "hard-link creation in existing files requires a v2/v3 superblock".into(),
-            ));
-        }
-
-        self.increment_object_refcount_if_present(target_addr)?;
-        let link = encode_hard_link_message(name, target_addr, self.superblock.sizeof_addr)?;
-        self.append_compact_parent_link(parent_path, name, "hard-link creation", link)
+        self.create_hard_link_staged(parent_path, name, target_addr, None)
     }
 
     pub fn create_compact_hard_link_to_target_path(
@@ -172,85 +177,8 @@ impl MutableFile {
         target_path: &str,
         target_addr: u64,
     ) -> Result<()> {
-        validate_direct_child_link_name(name)?;
-        if self.superblock.version < 2 {
-            return Err(Error::Unsupported(
-                "hard-link creation in existing files requires a v2/v3 superblock".into(),
-            ));
-        }
-
-        let operation = "hard-link creation";
-        let (target_parent_path, target_name) =
-            split_normalized_absolute_child_path(target_path, operation)?;
-
-        let mut path_addrs = BTreeMap::new();
-        path_addrs.insert(Vec::<String>::new(), self.superblock.root_addr);
-        self.record_compact_path_addrs(parent_path, operation, &mut path_addrs)?;
-        self.record_compact_path_addrs(target_parent_path, operation, &mut path_addrs)?;
-
-        let dest_components = owned_compact_absolute_path_components(parent_path, operation)?;
-        let target_parent_components =
-            owned_compact_absolute_path_components(target_parent_path, operation)?;
-        let target_components = owned_compact_absolute_path_components(target_path, operation)?;
-        let target_is_destination_ancestor = target_components.len() <= dest_components.len()
-            && target_components == dest_components[..target_components.len()];
-        let dest_addr = *path_addrs.get(&dest_components).ok_or_else(|| {
-            Error::InvalidFormat(format!("destination group '{parent_path}' not found"))
-        })?;
-        let target_parent_addr = *path_addrs.get(&target_parent_components).ok_or_else(|| {
-            Error::InvalidFormat(format!(
-                "target parent group '{target_parent_path}' not found"
-            ))
-        })?;
-
-        let (dest_flags, mut dest_messages) =
-            self.messages_for_append(dest_addr, name, operation)?;
-        if target_is_destination_ancestor
-            && self.find_object_refcount_location(target_addr)?.is_none()
-        {
-            return Err(Error::Unsupported(
-                "hard-link creation cannot yet materialize a refcount for an ancestor of the destination group"
-                    .into(),
-            ));
-        }
-        let new_target_addr = self.ensure_explicit_object_refcount(target_addr, 2)?;
-        dest_messages.push(OwnedObjectHeaderMessage {
-            msg_type: object_header::MSG_LINK,
-            flags: 0,
-            creation_index: None,
-            data: encode_hard_link_message(name, new_target_addr, self.superblock.sizeof_addr)?,
-        });
-
-        if new_target_addr == target_addr {
-            return self.append_compact_parent_link(
-                parent_path,
-                name,
-                operation,
-                encode_hard_link_message(name, new_target_addr, self.superblock.sizeof_addr)?,
-            );
-        }
-
-        let mut modified = BTreeMap::new();
-        if target_parent_components == dest_components {
-            let (flags, messages) = self.compact_messages_replacing_and_appending_hard_link(
-                target_parent_addr,
-                target_name,
-                new_target_addr,
-                name,
-                operation,
-            )?;
-            modified.insert(target_parent_components, (flags, messages));
-        } else {
-            let (target_flags, target_messages) = self.compact_messages_replacing_hard_link(
-                target_parent_addr,
-                target_name,
-                new_target_addr,
-                operation,
-            )?;
-            modified.insert(target_parent_components, (target_flags, target_messages));
-            modified.insert(dest_components, (dest_flags, dest_messages));
-        }
-        self.append_rebuilt_compact_paths(modified, path_addrs, operation)
+        split_normalized_absolute_child_path(target_path, "hard-link creation")?;
+        self.create_compact_hard_link_from_path(parent_path, name, target_path, target_addr)
     }
 
     pub fn create_compact_same_group_hard_link(
@@ -260,17 +188,183 @@ impl MutableFile {
         target_name: &str,
         target_addr: u64,
     ) -> Result<()> {
-        validate_direct_child_link_name(name)?;
         validate_direct_child_link_name(target_name)?;
+        let target_path = format!("{}/{}", parent_path.trim_end_matches('/'), target_name);
+        self.create_compact_hard_link_from_path(parent_path, name, &target_path, target_addr)
+    }
+
+    pub(crate) fn create_compact_hard_link_from_path(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        target_path: &str,
+        target_addr: u64,
+    ) -> Result<()> {
+        let file = crate::hl::file::File::from_inner(self.inner.clone());
+        let (resolved_path, resolved) = file.resolve_hard_link_target(target_path)?;
+        if resolved != target_addr {
+            return Err(Error::InvalidFormat(format!(
+                "hard-link target path '{target_path}' does not match object address {target_addr}"
+            )));
+        }
+        self.create_hard_link_staged(parent_path, name, resolved, Some(&resolved_path))
+    }
+
+    fn create_hard_link_staged(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        source_addr: u64,
+        source_path: Option<&str>,
+    ) -> Result<()> {
+        validate_direct_child_link_name(name)?;
         if self.superblock.version < 2 {
             return Err(Error::Unsupported(
-                "same-group hard-link creation in existing files requires a v2/v3 superblock"
-                    .into(),
+                "hard-link creation in existing files requires a v2/v3 superblock".into(),
             ));
         }
 
-        let target_addr = self.ensure_explicit_object_refcount(target_addr, 2)?;
-        self.append_compact_same_group_hard_link(parent_path, name, target_name, target_addr)
+        let operation = "hard-link creation";
+        let dest_addr = self.compact_link_parent_addr(parent_path, operation)?;
+        let (dest_properties, mut dest_messages) =
+            self.messages_for_append(dest_addr, name, operation)?;
+        let (source, dest) = {
+            let mut guard = self.inner.lock();
+            let source = ObjectHeader::read_at(&mut guard.reader, source_addr)?;
+            let dest = ObjectHeader::read_at(&mut guard.reader, dest_addr)?;
+            (source, dest)
+        };
+        let count = source
+            .refcount
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidFormat("object refcount overflow".into()))?;
+        let mut eof = self.write_handle.metadata()?.len();
+        let mut writes = Vec::new();
+        let mut replacements = BTreeMap::<u64, Vec<(String, u64)>>::new();
+        let mut target_addr = source_addr;
+        if source_addr == dest_addr {
+            set_v2_refcount(&mut dest_messages, &source, count);
+        } else if source.version == 1 {
+            let value_addr = source_addr.checked_add(4).ok_or_else(|| {
+                Error::InvalidFormat("object-header refcount offset overflow".into())
+            })?;
+            writes.push((
+                self.physical_addr(value_addr, "object refcount")?,
+                count.to_le_bytes().to_vec(),
+            ));
+        } else {
+            let mut messages: Vec<_> = source
+                .messages
+                .iter()
+                .map(OwnedObjectHeaderMessage::from_raw)
+                .collect();
+            set_v2_refcount(&mut messages, &source, count);
+            match self.plan_v2_object_header_replacement(
+                source_addr,
+                &messages,
+                &mut eof,
+                &mut writes,
+            ) {
+                Err(Error::Unsupported(message))
+                    if message == object_header::REPLACEMENT_CAPACITY_ERROR =>
+                {
+                    let Some(source_path) = source_path else {
+                        return Err(Error::Unsupported(message));
+                    };
+                    // Older Rust writers can leave too little room for a
+                    // continuation pointer. Relocate only a known single link.
+                    if source.refcount != 1 {
+                        return Err(Error::Unsupported(
+                            "hard-link creation cannot relocate a shared target".into(),
+                        ));
+                    }
+                    let (owner, link) =
+                        self.compact_link_for_relocation(source_path, source_addr)?;
+                    target_addr = self.plan_v2_appended_object_header(
+                        &messages,
+                        (&source).into(),
+                        &mut eof,
+                        &mut writes,
+                    )?;
+                    replacements
+                        .entry(owner)
+                        .or_default()
+                        .push((link, target_addr));
+                }
+                result => result?,
+            }
+        }
+
+        if let Some(changes) = replacements.remove(&dest_addr) {
+            let (_, messages) = replace_hard_links_in_messages(
+                dest_messages,
+                dest_properties,
+                &changes,
+                self.superblock.sizeof_addr,
+                operation,
+            )?;
+            dest_messages = messages;
+        }
+        dest_messages.push(OwnedObjectHeaderMessage {
+            msg_type: object_header::MSG_LINK,
+            flags: 0,
+            creation_index: None,
+            data: encode_hard_link_message(name, target_addr, self.superblock.sizeof_addr)?,
+        });
+        match self.plan_v2_object_header_replacement(
+            dest_addr,
+            &dest_messages,
+            &mut eof,
+            &mut writes,
+        ) {
+            Err(Error::Unsupported(message))
+                if message == object_header::REPLACEMENT_CAPACITY_ERROR =>
+            {
+                if source_path.is_none() || source_addr == dest_addr {
+                    return Err(Error::Unsupported(message));
+                }
+                if dest.refcount != 1 {
+                    return Err(Error::Unsupported(
+                        "hard-link creation cannot relocate a shared destination group".into(),
+                    ));
+                }
+                let (owner, link) = self.compact_link_for_relocation(parent_path, dest_addr)?;
+                let replacement = self.plan_v2_appended_object_header(
+                    &dest_messages,
+                    dest_properties,
+                    &mut eof,
+                    &mut writes,
+                )?;
+                replacements
+                    .entry(owner)
+                    .or_default()
+                    .push((link, replacement));
+            }
+            result => result?,
+        }
+        for (addr, changes) in replacements {
+            if addr == source_addr {
+                return Err(Error::Unsupported(
+                    "hard-link creation cannot relocate a child of its target".into(),
+                ));
+            }
+            let (_, messages) =
+                self.compact_messages_replacing_hard_links(addr, &changes, operation)?;
+            self.plan_v2_object_header_replacement(addr, &messages, &mut eof, &mut writes)?;
+        }
+        self.apply_object_header_replacements(writes, eof)
+    }
+
+    fn compact_link_for_relocation(&self, path: &str, addr: u64) -> Result<(u64, String)> {
+        let operation = "hard-link creation";
+        let (parent, name) = split_normalized_absolute_child_path(path, operation)?;
+        let parent = self.compact_link_parent_addr(parent, operation)?;
+        if self.compact_hard_link_addr(parent, name, operation)? != addr {
+            return Err(Error::InvalidFormat(format!(
+                "hard-link path '{path}' no longer matches object address {addr}"
+            )));
+        }
+        Ok((parent, name.to_string()))
     }
 
     /// Create a contiguous simple dataset in the root group of an existing compact v2/v3 file.
@@ -304,10 +398,11 @@ impl MutableFile {
         let data_addr = if spec.data.is_empty() {
             crate::io::reader::UNDEF_ADDR
         } else {
-            let addr = self.append_aligned_zeros(spec.data.len(), 8)?;
-            self.write_handle.seek(SeekFrom::Start(addr))?;
+            let physical = self.append_aligned_zeros(spec.data.len(), 8)?;
+            let logical = self.logical_addr_from_physical(physical, "contiguous dataset data")?;
+            self.write_handle.seek(SeekFrom::Start(physical))?;
             self.write_handle.write_all(spec.data)?;
-            addr
+            logical
         };
         let data_size = Self::usize_to_u64(spec.data.len(), "dataset data size")?;
 
@@ -352,13 +447,65 @@ impl MutableFile {
                 data: &layout_bytes,
             },
         ];
-        let dataset_addr = self.append_v2_object_header(&messages, 0)?;
+        let dataset_addr =
+            self.append_v2_object_header(&messages, V2ObjectHeaderProperties::default())?;
         let link = encode_hard_link_message(spec.name, dataset_addr, self.superblock.sizeof_addr)?;
         self.append_compact_parent_link(parent_path, spec.name, "dataset creation", link)?;
         Ok(dataset_addr)
     }
 
     fn append_compact_parent_link(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        operation: &str,
+        link: Vec<u8>,
+    ) -> Result<()> {
+        let eof = self.write_handle.metadata()?.len();
+        self.append_or_rebuild_parent_link(parent_path, name, operation, link, eof, Vec::new())
+    }
+
+    fn append_or_rebuild_parent_link(
+        &mut self,
+        parent_path: &str,
+        name: &str,
+        operation: &str,
+        link: Vec<u8>,
+        mut eof: u64,
+        mut writes: Vec<(u64, Vec<u8>)>,
+    ) -> Result<()> {
+        let parent_addr = self.compact_link_parent_addr(parent_path, operation)?;
+        let (_, mut messages) = self.messages_for_append(parent_addr, name, operation)?;
+        messages.push(OwnedObjectHeaderMessage {
+            msg_type: object_header::MSG_LINK,
+            flags: 0,
+            creation_index: None,
+            data: link,
+        });
+        match self.plan_v2_object_header_replacement(parent_addr, &messages, &mut eof, &mut writes)
+        {
+            Ok(()) => self.apply_object_header_replacements(writes, eof),
+            Err(Error::Unsupported(message))
+                if message == object_header::REPLACEMENT_CAPACITY_ERROR =>
+            {
+                let chain = self.compact_or_dense_hard_link_parent_chain(parent_path, operation)?;
+                self.check_group_rebuild_refcounts(
+                    chain
+                        .iter()
+                        .map(|link| link.ancestor_addr)
+                        .chain(std::iter::once(parent_addr)),
+                )?;
+                let link = messages.pop().expect("link was appended above").data;
+                if !writes.is_empty() {
+                    self.apply_object_header_replacements(writes, eof)?;
+                }
+                self.rebuild_compact_parent_with_link(parent_path, name, operation, link)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn rebuild_compact_parent_with_link(
         &mut self,
         parent_path: &str,
         name: &str,
@@ -436,95 +583,10 @@ impl MutableFile {
         self.append_rebuilt_root_link_message(root_messages, root_flags, Vec::new())
     }
 
-    fn append_compact_same_group_hard_link(
-        &mut self,
-        parent_path: &str,
-        name: &str,
-        target_name: &str,
-        target_addr: u64,
-    ) -> Result<()> {
-        let operation = "same-group hard-link creation";
-        let root_addr = self.superblock.root_addr;
-        if parent_path == "/" {
-            let (root_flags, root_messages) = self
-                .compact_messages_replacing_and_appending_hard_link(
-                    root_addr,
-                    target_name,
-                    target_addr,
-                    name,
-                    operation,
-                )?;
-            return self.append_rebuilt_root_link_message(root_messages, root_flags, Vec::new());
-        }
-
-        let parent_chain = self.compact_or_dense_hard_link_parent_chain(parent_path, operation)?;
-        let old_parent_addr = parent_chain
-            .last()
-            .map(|link| link.child_addr)
-            .ok_or_else(|| {
-                Error::InvalidFormat(format!("parent group '{parent_path}' not found"))
-            })?;
-        let (parent_flags, parent_messages) = self
-            .compact_messages_replacing_and_appending_hard_link(
-                old_parent_addr,
-                target_name,
-                target_addr,
-                name,
-                operation,
-            )?;
-
-        let mut new_child_addr =
-            self.append_owned_v2_object_header(&parent_messages, parent_flags)?;
-        let mut root_update = None;
-        let mut dense_update = false;
-        for link in parent_chain.iter().rev() {
-            match link.storage {
-                ParentChainLinkStorage::Compact => {
-                    let (ancestor_flags, ancestor_messages) = self
-                        .compact_messages_replacing_hard_link(
-                            link.ancestor_addr,
-                            &link.link_name,
-                            new_child_addr,
-                            operation,
-                        )?;
-                    if link.ancestor_addr == root_addr {
-                        root_update = Some((ancestor_flags, ancestor_messages));
-                        break;
-                    }
-                    new_child_addr =
-                        self.append_owned_v2_object_header(&ancestor_messages, ancestor_flags)?;
-                }
-                ParentChainLinkStorage::Dense => {
-                    self.rewrite_dense_hard_link_addr(
-                        link.ancestor_addr,
-                        &link.link_name,
-                        new_child_addr,
-                        operation,
-                    )?;
-                    dense_update = true;
-                    break;
-                }
-            }
-        }
-        if dense_update {
-            let eof_addr = self.write_handle.seek(SeekFrom::End(0))?;
-            self.rewrite_v2_v3_superblock(self.superblock.root_addr, eof_addr)?;
-            self.write_handle.flush()?;
-            self.reopen_reader()?;
-            return Ok(());
-        }
-        let (root_flags, root_messages) = root_update.ok_or_else(|| {
-            Error::InvalidFormat(format!(
-                "parent group '{parent_path}' is not linked from the root group"
-            ))
-        })?;
-        self.append_rebuilt_root_link_message(root_messages, root_flags, Vec::new())
-    }
-
     fn append_rebuilt_root_link_message(
         &mut self,
         mut root_messages: Vec<OwnedObjectHeaderMessage>,
-        root_flags: u8,
+        root_flags: V2ObjectHeaderProperties,
         link: Vec<u8>,
     ) -> Result<()> {
         if !link.is_empty() {
@@ -559,6 +621,8 @@ impl MutableFile {
             }
             Err(err) => return Err(err),
         };
+        let null_len =
+            Self::encoded_object_header_nil_size(&location.message, location.raw_data.len())?;
         if location.link_type == LinkType::Hard {
             let target_addr = location.hard_link_addr.ok_or_else(|| {
                 Error::InvalidFormat("hard link message is missing target address".into())
@@ -574,11 +638,7 @@ impl MutableFile {
                 }
             }
         }
-        self.write_handle
-            .seek(SeekFrom::Start(location.msg_type_offset))?;
-        self.write_handle
-            .write_all(&[object_header::MSG_NIL as u8])?;
-        self.rewrite_oh_checksum(location.oh_start, location.oh_check_len)?;
+        self.remove_object_header_message(&location.message, null_len)?;
         self.write_handle.flush()?;
         self.reopen_reader()?;
         Ok(())
@@ -626,7 +686,8 @@ impl MutableFile {
             .checked_add(location.object_offset)
             .ok_or_else(|| Error::InvalidFormat("dense link object address overflow".into()))?;
         let tombstone = vec![0u8; location.raw_data.len()];
-        self.write_handle.seek(SeekFrom::Start(object_addr))?;
+        let object_pos = self.physical_addr(object_addr, "dense link object")?;
+        self.write_handle.seek(SeekFrom::Start(object_pos))?;
         self.write_handle.write_all(&tombstone)?;
 
         let record_start = location
@@ -679,10 +740,7 @@ impl MutableFile {
         Ok(count)
     }
 
-    /// Rename a compact link in a group without changing the encoded name size.
-    ///
-    /// Moving between groups or changing the encoded message length needs
-    /// object-header growth and is rejected explicitly for now.
+    /// Rename a link in a compact or supported dense group.
     pub fn rename_group_link(
         &mut self,
         group_path: &str,
@@ -706,21 +764,32 @@ impl MutableFile {
             }
             Err(err) => return Err(err),
         };
-        if new_name.len() != location.name_size {
-            if group_path == "/" {
-                return self.rename_root_compact_link_by_rebuild(old_name, new_name);
+        let encoded =
+            encode_renamed_compact_link(&location.raw_data, new_name, self.superblock.sizeof_addr)?;
+        if new_name.len() != location.name_size || encoded.len() != location.raw_data.len() {
+            validate_direct_child_link_name(new_name)?;
+            if self.superblock.version < 2 {
+                return Err(Error::Unsupported(
+                    "compact relink with changed message size requires a v2/v3 superblock".into(),
+                ));
             }
-            return self.rename_nested_link_by_rebuild(group_path, old_name, new_name);
+            let operation = "compact relink";
+            let group_addr = self.compact_link_parent_addr(group_path, operation)?;
+            let messages = self.compact_messages_renaming_link(
+                group_addr, old_name, new_name, &encoded, operation,
+            )?;
+            let mut eof = self.write_handle.metadata()?.len();
+            let mut writes = Vec::new();
+            self.plan_v2_object_header_replacement(group_addr, &messages, &mut eof, &mut writes)?;
+            return self.apply_object_header_replacements(writes, eof);
         }
 
-        let name_offset_u64 = Self::usize_to_u64(location.name_offset, "link name offset")?;
-        let file_name_offset = location
-            .msg_data_offset
-            .checked_add(name_offset_u64)
-            .ok_or_else(|| Error::InvalidFormat("link name offset overflow".into()))?;
-        self.write_handle.seek(SeekFrom::Start(file_name_offset))?;
-        self.write_handle.write_all(new_name.as_bytes())?;
-        self.rewrite_oh_checksum(location.oh_start, location.oh_check_len)?;
+        let pos = self.physical_addr(location.message.data_offset, "link message")?;
+        self.write_handle.seek(SeekFrom::Start(pos))?;
+        self.write_handle.write_all(&encoded)?;
+        if let Some((chunk_start, check_len)) = location.message.checksum {
+            self.rewrite_oh_checksum(chunk_start, check_len)?;
+        }
         self.write_handle.flush()?;
         self.reopen_reader()?;
         Ok(())
@@ -735,8 +804,11 @@ impl MutableFile {
     ) -> Result<()> {
         validate_direct_child_link_name(old_name)?;
         validate_direct_child_link_name(new_name)?;
-        if source_group_path == dest_group_path {
-            return self.rename_group_link(source_group_path, old_name, new_name);
+        let file = crate::hl::file::File::from_inner(self.inner.clone());
+        let (source_group_path, source_addr) = file.resolve_relink_parent(source_group_path)?;
+        let (dest_group_path, dest_addr) = file.resolve_relink_parent(dest_group_path)?;
+        if source_addr == dest_addr {
+            return self.rename_group_link(&source_group_path, old_name, new_name);
         }
         if self.superblock.version < 2 {
             return Err(Error::Unsupported(
@@ -747,18 +819,22 @@ impl MutableFile {
         let operation = "cross-group compact relink";
         let mut path_addrs = BTreeMap::new();
         path_addrs.insert(Vec::<String>::new(), self.superblock.root_addr);
-        self.record_compact_path_addrs(source_group_path, operation, &mut path_addrs)?;
-        self.record_compact_path_addrs(dest_group_path, operation, &mut path_addrs)?;
+        self.record_compact_path_addrs(&source_group_path, operation, &mut path_addrs)?;
+        self.record_compact_path_addrs(&dest_group_path, operation, &mut path_addrs)?;
 
         let source_components =
-            owned_compact_absolute_path_components(source_group_path, operation)?;
-        let dest_components = owned_compact_absolute_path_components(dest_group_path, operation)?;
-        let source_addr = *path_addrs.get(&source_components).ok_or_else(|| {
-            Error::InvalidFormat(format!("source group '{source_group_path}' not found"))
-        })?;
-        let dest_addr = *path_addrs.get(&dest_components).ok_or_else(|| {
-            Error::InvalidFormat(format!("destination group '{dest_group_path}' not found"))
-        })?;
+            owned_compact_absolute_path_components(&source_group_path, operation)?;
+        let dest_components = owned_compact_absolute_path_components(&dest_group_path, operation)?;
+        for (components, addr) in [
+            (&source_components, source_addr),
+            (&dest_components, dest_addr),
+        ] {
+            if path_addrs.get(components) != Some(&addr) {
+                return Err(Error::InvalidFormat(
+                    "relink parent path does not match its resolved group address".into(),
+                ));
+            }
+        }
 
         let (source_flags, source_messages, moved_link) =
             self.messages_removing_link(source_addr, old_name, new_name, operation)?;
@@ -771,162 +847,30 @@ impl MutableFile {
             data: moved_link,
         });
 
+        let mut eof = self.write_handle.metadata()?.len();
+        let mut writes = Vec::new();
+        let replacement = self
+            .plan_v2_object_header_replacement(source_addr, &source_messages, &mut eof, &mut writes)
+            .and_then(|()| {
+                self.plan_v2_object_header_replacement(
+                    dest_addr,
+                    &dest_messages,
+                    &mut eof,
+                    &mut writes,
+                )
+            });
+        match replacement {
+            Ok(()) => return self.apply_object_header_replacements(writes, eof),
+            Err(Error::Unsupported(message))
+                if message == object_header::REPLACEMENT_CAPACITY_ERROR => {}
+            Err(err) => return Err(err),
+        }
+
         let mut modified = BTreeMap::new();
+        self.check_group_rebuild_refcounts(path_addrs.values().copied())?;
         modified.insert(source_components, (source_flags, source_messages));
         modified.insert(dest_components, (dest_flags, dest_messages));
         self.append_rebuilt_compact_paths(modified, path_addrs, operation)
-    }
-
-    fn rename_root_compact_link_by_rebuild(
-        &mut self,
-        old_name: &str,
-        new_name: &str,
-    ) -> Result<()> {
-        validate_direct_child_link_name(old_name)?;
-        validate_direct_child_link_name(new_name)?;
-        if self.superblock.version < 2 {
-            return Err(Error::Unsupported(
-                "root compact relink with changed name length requires a v2/v3 superblock".into(),
-            ));
-        }
-
-        let root_addr = self.superblock.root_addr;
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let oh = ObjectHeader::read_at(&mut guard.reader, root_addr)?;
-        if oh.version != 2 {
-            return Err(Error::Unsupported(
-                "root compact relink with changed name length currently supports only v2 object headers"
-                    .into(),
-            ));
-        }
-        if oh.flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-            return Err(Error::Unsupported(
-                "root compact relink with creation-order tracking is not implemented".into(),
-            ));
-        }
-
-        let mut messages = Vec::new();
-        let mut renamed_link = None;
-        for msg in &oh.messages {
-            match msg.msg_type {
-                object_header::MSG_LINK => {
-                    let link = LinkMessage::decode(&msg.data, sizeof_addr)?;
-                    if link.name == new_name {
-                        return Err(Error::InvalidFormat(format!(
-                            "link '{new_name}' already exists"
-                        )));
-                    }
-                    if link.name == old_name {
-                        if renamed_link.is_some() {
-                            return Err(Error::InvalidFormat(format!(
-                                "link '{old_name}' appears more than once"
-                            )));
-                        }
-                        renamed_link =
-                            Some(encode_renamed_link_message(&link, new_name, sizeof_addr)?);
-                    } else {
-                        messages.push(OwnedObjectHeaderMessage::from_raw(msg));
-                    }
-                }
-                object_header::MSG_LINK_INFO => {
-                    let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
-                    if link_info.has_dense_storage() || link_info.corder_btree_addr.is_some() {
-                        return Err(Error::Unsupported(
-                            "root compact relink for dense or creation-order indexed links is not implemented"
-                                .into(),
-                        ));
-                    }
-                    messages.push(OwnedObjectHeaderMessage::from_raw(msg));
-                }
-                object_header::MSG_SYMBOL_TABLE => {
-                    return Err(Error::Unsupported(
-                        "root compact relink for v1 symbol-table groups is not implemented".into(),
-                    ));
-                }
-                object_header::MSG_HEADER_CONTINUATION | object_header::MSG_NIL => {}
-                _ => messages.push(OwnedObjectHeaderMessage::from_raw(msg)),
-            }
-        }
-        drop(guard);
-
-        let renamed_link = renamed_link
-            .ok_or_else(|| Error::InvalidFormat(format!("link '{old_name}' not found")))?;
-        self.append_rebuilt_root_link_message(messages, oh.flags, renamed_link)
-    }
-
-    fn rename_nested_link_by_rebuild(
-        &mut self,
-        group_path: &str,
-        old_name: &str,
-        new_name: &str,
-    ) -> Result<()> {
-        validate_direct_child_link_name(old_name)?;
-        validate_direct_child_link_name(new_name)?;
-        if self.superblock.version < 2 {
-            return Err(Error::Unsupported(
-                "nested compact relink with changed name length requires a v2/v3 superblock".into(),
-            ));
-        }
-
-        let operation = "nested compact relink";
-        let root_addr = self.superblock.root_addr;
-        let parent_chain = self.compact_or_dense_hard_link_parent_chain(group_path, operation)?;
-        let old_group_addr = parent_chain
-            .last()
-            .map(|link| link.child_addr)
-            .ok_or_else(|| {
-                Error::InvalidFormat(format!("group '{group_path}' is not linked from the root"))
-            })?;
-        let (group_flags, group_messages) =
-            self.messages_renaming_link(old_group_addr, old_name, new_name, operation)?;
-
-        let mut new_child_addr =
-            self.append_owned_v2_object_header(&group_messages, group_flags)?;
-        let mut root_update = None;
-        let mut dense_update = false;
-        for link in parent_chain.iter().rev() {
-            match link.storage {
-                ParentChainLinkStorage::Compact => {
-                    let (ancestor_flags, ancestor_messages) = self
-                        .compact_messages_replacing_hard_link(
-                            link.ancestor_addr,
-                            &link.link_name,
-                            new_child_addr,
-                            operation,
-                        )?;
-                    if link.ancestor_addr == root_addr {
-                        root_update = Some((ancestor_flags, ancestor_messages));
-                        break;
-                    }
-                    new_child_addr =
-                        self.append_owned_v2_object_header(&ancestor_messages, ancestor_flags)?;
-                }
-                ParentChainLinkStorage::Dense => {
-                    self.rewrite_dense_hard_link_addr(
-                        link.ancestor_addr,
-                        &link.link_name,
-                        new_child_addr,
-                        operation,
-                    )?;
-                    dense_update = true;
-                    break;
-                }
-            }
-        }
-        if dense_update {
-            let eof_addr = self.write_handle.seek(SeekFrom::End(0))?;
-            self.rewrite_v2_v3_superblock(self.superblock.root_addr, eof_addr)?;
-            self.write_handle.flush()?;
-            self.reopen_reader()?;
-            return Ok(());
-        }
-        let (root_flags, root_messages) = root_update.ok_or_else(|| {
-            Error::InvalidFormat(format!(
-                "group '{group_path}' is not linked from the root group"
-            ))
-        })?;
-        self.append_rebuilt_root_link_message(root_messages, root_flags, Vec::new())
     }
 
     fn compact_messages_renaming_link(
@@ -934,8 +878,9 @@ impl MutableFile {
         group_addr: u64,
         old_name: &str,
         new_name: &str,
+        encoded: &[u8],
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<Vec<OwnedObjectHeaderMessage>> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -944,7 +889,7 @@ impl MutableFile {
                 "{operation} currently supports only v2 object headers"
             )));
         }
-        if oh.flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
+        if oh.flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 && old_name.len() != new_name.len() {
             return Err(Error::Unsupported(format!(
                 "{operation} with object-header creation-order tracking is not implemented"
             )));
@@ -971,7 +916,7 @@ impl MutableFile {
                             msg_type: object_header::MSG_LINK,
                             flags: msg.flags,
                             creation_index: msg.creation_index,
-                            data: encode_renamed_link_message(&link, new_name, sizeof_addr)?,
+                            data: encoded.to_vec(),
                         });
                         renamed = true;
                     } else {
@@ -999,26 +944,7 @@ impl MutableFile {
         if !renamed {
             return Err(Error::InvalidFormat(format!("link '{old_name}' not found")));
         }
-        Ok((oh.flags, messages))
-    }
-
-    fn messages_renaming_link(
-        &self,
-        group_addr: u64,
-        old_name: &str,
-        new_name: &str,
-        operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
-        match self.compact_messages_renaming_link(group_addr, old_name, new_name, operation) {
-            Err(Error::Unsupported(msg))
-                if msg.contains("dense or creation-order indexed links") =>
-            {
-                self.compact_messages_from_dense_links_renaming_link(
-                    group_addr, old_name, new_name, operation,
-                )
-            }
-            other => other,
-        }
+        Ok(messages)
     }
 
     fn compact_messages_from_dense_links_renaming_link(
@@ -1026,8 +952,9 @@ impl MutableFile {
         group_addr: u64,
         old_name: &str,
         new_name: &str,
+        encoded: &[u8],
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<Vec<OwnedObjectHeaderMessage>> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -1063,7 +990,7 @@ impl MutableFile {
                             msg_type: object_header::MSG_LINK,
                             flags: msg.flags,
                             creation_index: msg.creation_index,
-                            data: encode_renamed_link_message(&link, new_name, sizeof_addr)?,
+                            data: encoded.to_vec(),
                         });
                         renamed = true;
                     } else {
@@ -1081,6 +1008,8 @@ impl MutableFile {
                         messages.push(OwnedObjectHeaderMessage::from_raw(msg));
                         continue;
                     }
+
+                    messages.push(link_info_for_compact_storage(msg, &link_info, sizeof_addr));
 
                     let heap =
                         FractalHeapHeader::read_at(&mut guard.reader, link_info.fractal_heap_addr)?;
@@ -1123,7 +1052,7 @@ impl MutableFile {
                                 msg_type: object_header::MSG_LINK,
                                 flags: 0,
                                 creation_index: None,
-                                data: encode_renamed_link_message(&link, new_name, sizeof_addr)?,
+                                data: encoded.to_vec(),
                             });
                             renamed = true;
                         } else {
@@ -1148,7 +1077,7 @@ impl MutableFile {
         if !renamed {
             return Err(Error::InvalidFormat(format!("link '{old_name}' not found")));
         }
-        Ok((oh.flags, messages))
+        Ok(messages)
     }
 
     fn compact_messages_removing_link(
@@ -1157,7 +1086,11 @@ impl MutableFile {
         old_name: &str,
         new_name: &str,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>, Vec<u8>)> {
+    ) -> Result<(
+        V2ObjectHeaderProperties,
+        Vec<OwnedObjectHeaderMessage>,
+        Vec<u8>,
+    )> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -1211,7 +1144,7 @@ impl MutableFile {
 
         let removed_link = removed_link
             .ok_or_else(|| Error::InvalidFormat(format!("link '{old_name}' not found")))?;
-        Ok((oh.flags, messages, removed_link))
+        Ok(((&oh).into(), messages, removed_link))
     }
 
     fn messages_removing_link(
@@ -1220,7 +1153,11 @@ impl MutableFile {
         old_name: &str,
         new_name: &str,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>, Vec<u8>)> {
+    ) -> Result<(
+        V2ObjectHeaderProperties,
+        Vec<OwnedObjectHeaderMessage>,
+        Vec<u8>,
+    )> {
         match self.compact_messages_removing_link(group_addr, old_name, new_name, operation) {
             Err(Error::Unsupported(msg))
                 if msg.contains("dense or creation-order indexed links") =>
@@ -1239,7 +1176,11 @@ impl MutableFile {
         old_name: &str,
         new_name: &str,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>, Vec<u8>)> {
+    ) -> Result<(
+        V2ObjectHeaderProperties,
+        Vec<OwnedObjectHeaderMessage>,
+        Vec<u8>,
+    )> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -1283,6 +1224,8 @@ impl MutableFile {
                         messages.push(OwnedObjectHeaderMessage::from_raw(msg));
                         continue;
                     }
+
+                    messages.push(link_info_for_compact_storage(msg, &link_info, sizeof_addr));
 
                     let heap =
                         FractalHeapHeader::read_at(&mut guard.reader, link_info.fractal_heap_addr)?;
@@ -1340,7 +1283,7 @@ impl MutableFile {
 
         let removed_link = removed_link
             .ok_or_else(|| Error::InvalidFormat(format!("link '{old_name}' not found")))?;
-        Ok((oh.flags, messages, removed_link))
+        Ok(((&oh).into(), messages, removed_link))
     }
 
     fn record_compact_path_addrs(
@@ -1362,7 +1305,10 @@ impl MutableFile {
 
     fn append_rebuilt_compact_paths(
         &mut self,
-        mut modified: BTreeMap<Vec<String>, (u8, Vec<OwnedObjectHeaderMessage>)>,
+        mut modified: BTreeMap<
+            Vec<String>,
+            (V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>),
+        >,
         path_addrs: BTreeMap<Vec<String>, u64>,
         operation: &str,
     ) -> Result<()> {
@@ -1438,81 +1384,39 @@ impl MutableFile {
         let link = compact_link_view(&location.raw_data, self.superblock.sizeof_addr)?;
         let name_offset = link.name_offset;
         let name_size = link.name_size;
-        if new_name.len() != name_size {
-            if location.creation_order_indexed {
-                return Err(Error::Unsupported(
-                    "dense relink with changed message size for creation-order indexed links is not implemented"
-                        .into(),
-                ));
-            }
-            let link = LinkMessage::decode(&location.raw_data, self.superblock.sizeof_addr)?;
-            let mut renamed =
-                encode_renamed_link_message(&link, new_name, self.superblock.sizeof_addr)?;
-            if renamed.len() > location.raw_data.len() {
-                if group_path == "/" {
-                    let operation = "root dense relink";
-                    let (root_flags, root_messages) =
-                        self.messages_renaming_link(group_addr, old_name, new_name, operation)?;
-                    return self.append_rebuilt_root_link_message(
-                        root_messages,
-                        root_flags,
-                        Vec::new(),
-                    );
-                }
-                return self.rename_nested_link_by_rebuild(group_path, old_name, new_name);
-            }
-            renamed.resize(location.raw_data.len(), 0);
-
-            let object_addr = location
-                .direct_block_addr
-                .checked_add(location.object_offset)
-                .ok_or_else(|| Error::InvalidFormat("dense link object address overflow".into()))?;
-            self.write_handle.seek(SeekFrom::Start(object_addr))?;
-            self.write_handle.write_all(&renamed)?;
-
-            let record_size = usize::from(location.btree.record_size);
-            let record_start = location
-                .record_index
-                .checked_mul(record_size)
-                .ok_or_else(|| Error::InvalidFormat("dense link record offset overflow".into()))?;
-            let record_end = record_start
-                .checked_add(record_size)
-                .ok_or_else(|| Error::InvalidFormat("dense link record offset overflow".into()))?;
-            let record = location
-                .leaf_records
-                .get_mut(record_start..record_end)
-                .ok_or_else(|| Error::InvalidFormat("dense link record index is invalid".into()))?;
-            record[..4].copy_from_slice(&dense_link_name_hash(new_name).to_le_bytes());
-            Self::reposition_dense_link_record_by_hash(
-                &mut location.leaf_records,
-                location.record_index,
-                record_size,
-            )?;
-
-            self.rewrite_dense_link_direct_block_checksum(
-                &location.heap,
-                location.direct_block_addr,
-                location.direct_block_size,
-                object_addr,
-                &renamed,
-            )?;
-            self.rewrite_dense_link_name_index(&location)?;
-            self.write_handle.flush()?;
-            self.reopen_reader()?;
-            return Ok(());
+        let same_name_size = new_name.len() == name_size;
+        if !same_name_size && location.creation_order_indexed {
+            return Err(Error::Unsupported(
+                "dense relink with changed message size for creation-order indexed links is not implemented"
+                    .into(),
+            ));
         }
 
-        let name_offset_u64 = Self::usize_to_u64(name_offset, "dense link name offset")?;
-        let file_name_offset = location
+        let mut patch =
+            encode_renamed_compact_link(&location.raw_data, new_name, self.superblock.sizeof_addr)?;
+        if patch.len() > location.raw_data.len() {
+            if !location.creation_order_indexed {
+                let staged = self
+                    .stage_dense_link_rename(group_path, group_addr, old_name, new_name, &patch);
+                match staged {
+                    Ok((writes, eof)) => return self.apply_object_header_replacements(writes, eof),
+                    Err(Error::Unsupported(_)) if same_name_size => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            // Changing the managed object size can require updating its heap ID
+            // in the creation-order index. Keep supporting the existing same-size
+            // rename if the optional new character-set byte cannot fit.
+            encode_link_name_in_place(&mut location.raw_data, name_offset, name_size, new_name)?;
+            patch.clone_from(&location.raw_data);
+        }
+        patch.resize(location.raw_data.len(), 0);
+        let patch_addr = location
             .direct_block_addr
             .checked_add(location.object_offset)
-            .and_then(|offset| offset.checked_add(name_offset_u64))
-            .ok_or_else(|| Error::InvalidFormat("dense link name offset overflow".into()))?;
-        let encoded_name =
-            encode_link_name_in_place(&mut location.raw_data, name_offset, name_size, new_name)?;
-        let encoded_name = encoded_name.to_vec();
-        self.write_handle.seek(SeekFrom::Start(file_name_offset))?;
-        self.write_handle.write_all(&encoded_name)?;
+            .ok_or_else(|| Error::InvalidFormat("dense link object address overflow".into()))?;
+        let patch_pos = self.physical_addr(patch_addr, "dense link object")?;
 
         let record_size = usize::from(location.btree.record_size);
         let record_start = location
@@ -1531,19 +1435,53 @@ impl MutableFile {
             &mut location.leaf_records,
             location.record_index,
             record_size,
+            &location.record_names,
+            new_name,
         )?;
 
+        self.write_handle.seek(SeekFrom::Start(patch_pos))?;
+        self.write_handle.write_all(&patch)?;
         self.rewrite_dense_link_direct_block_checksum(
             &location.heap,
             location.direct_block_addr,
             location.direct_block_size,
-            file_name_offset,
-            &encoded_name,
+            patch_addr,
+            &patch,
         )?;
         self.rewrite_dense_link_name_index(&location)?;
         self.write_handle.flush()?;
         self.reopen_reader()?;
         Ok(())
+    }
+
+    fn stage_dense_link_rename(
+        &self,
+        group_path: &str,
+        group_addr: u64,
+        old_name: &str,
+        new_name: &str,
+        encoded: &[u8],
+    ) -> Result<(Vec<(u64, Vec<u8>)>, u64)> {
+        validate_direct_child_link_name(old_name)?;
+        validate_direct_child_link_name(new_name)?;
+        if self.superblock.version < 2 {
+            return Err(Error::Unsupported(
+                "dense relink with changed message size requires a v2/v3 superblock".into(),
+            ));
+        }
+        let operation = "dense relink";
+        if self.compact_link_parent_addr(group_path, operation)? != group_addr {
+            return Err(Error::InvalidFormat(format!(
+                "group '{group_path}' no longer matches object address {group_addr}"
+            )));
+        }
+        let messages = self.compact_messages_from_dense_links_renaming_link(
+            group_addr, old_name, new_name, encoded, operation,
+        )?;
+        let mut eof = self.write_handle.metadata()?.len();
+        let mut writes = Vec::new();
+        self.plan_v2_object_header_replacement(group_addr, &messages, &mut eof, &mut writes)?;
+        Ok((writes, eof))
     }
 
     fn rewrite_dense_hard_link_addr(
@@ -1574,7 +1512,8 @@ impl MutableFile {
             .direct_block_addr
             .checked_add(location.object_offset)
             .ok_or_else(|| Error::InvalidFormat("dense link object address overflow".into()))?;
-        self.write_handle.seek(SeekFrom::Start(object_addr))?;
+        let object_pos = self.physical_addr(object_addr, "dense link object")?;
+        self.write_handle.seek(SeekFrom::Start(object_pos))?;
         self.write_handle.write_all(&location.raw_data)?;
         self.rewrite_dense_link_direct_block_checksum(
             &location.heap,
@@ -1593,121 +1532,63 @@ impl MutableFile {
     ) -> Result<CompactLinkMessageLocation> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
-        let reader = &mut guard.reader;
-        reader.seek(oh_addr)?;
-
-        let mut first_bytes = [0u8; 4];
-        reader.read_bytes_into(&mut first_bytes)?;
-        if first_bytes != [b'O', b'H', b'D', b'R'] {
+        let (header, locations) = ObjectHeader::read_with_message_locations(
+            &mut guard.reader,
+            oh_addr,
+            object_header::MSG_LINK,
+        )?;
+        if header.version != 2
+            || header
+                .messages
+                .iter()
+                .any(|message| message.msg_type == object_header::MSG_SYMBOL_TABLE)
+        {
             return Err(Error::Unsupported(
-                "link mutation currently supports only v2 object headers".into(),
+                "link mutation currently supports only v2 object headers without symbol tables"
+                    .into(),
             ));
         }
-
-        let version = reader.read_u8()?;
-        if version != 2 {
-            return Err(Error::Unsupported(
-                "link mutation currently supports only v2 object headers".into(),
-            ));
-        }
-
-        let flags = reader.read_u8()?;
-        if flags & !HDR_V2_KNOWN_FLAGS != 0 {
-            return Err(Error::InvalidFormat(format!(
-                "object header v2 flags contain reserved bits: {flags:#04x}"
-            )));
-        }
-        if flags & HDR_STORE_TIMES != 0 {
-            reader.skip(16)?;
-        }
-        if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
-            reader.skip(4)?;
-        }
-
-        let chunk0_size_bytes = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
-        let chunk0_data_size = reader.read_uint(chunk0_size_bytes)?;
-        let chunk0_data_start = reader.position()?;
-        let chunk0_data_end = chunk0_data_start
-            .checked_add(chunk0_data_size)
-            .ok_or_else(|| Error::InvalidFormat("object-header chunk range overflow".into()))?;
-        let oh_check_len = usize::try_from(chunk0_data_end - oh_addr)
-            .map_err(|_| Error::InvalidFormat("object-header checksum range overflow".into()))?;
-
-        let mut has_dense_links = false;
-        let mut found = None;
-        let mut msg_buf = Vec::new();
-        while reader.position()? < chunk0_data_end {
-            let msg_header_pos = reader.position()?;
-            if msg_header_pos
-                .checked_add(4)
-                .is_none_or(|end| end > chunk0_data_end)
+        if let Some(info) = header
+            .messages
+            .iter()
+            .find(|message| message.msg_type == object_header::MSG_LINK_INFO)
+        {
+            let info = LinkInfoMessage::decode(&info.data, sizeof_addr)?;
+            if info.has_dense_storage()
+                || (reject_duplicate_name.is_some() && info.corder_btree_addr.is_some())
             {
-                break;
-            }
-
-            let msg_type = u16::from(reader.read_u8()?);
-            let msg_size = usize::from(reader.read_u16()?);
-            let _msg_flags = reader.read_u8()?;
-            if flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-                reader.skip(2)?;
-            }
-
-            let msg_data_offset = reader.position()?;
-            let msg_size_u64 = Self::usize_to_u64(msg_size, "object-header message size")?;
-            if msg_data_offset
-                .checked_add(msg_size_u64)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                return Err(Error::InvalidFormat(
-                    "object-header message payload exceeds chunk".into(),
-                ));
-            }
-
-            if msg_type == object_header::MSG_LINK {
-                read_message_into(reader, &mut msg_buf, msg_size)?;
-                let link = compact_link_view(&msg_buf, sizeof_addr)?;
-                if let Some(duplicate_name) = reject_duplicate_name {
-                    if link.name == duplicate_name {
-                        return Err(Error::InvalidFormat(format!(
-                            "link '{duplicate_name}' already exists"
-                        )));
-                    }
-                }
-                if link.name == target_name {
-                    let location = CompactLinkMessageLocation {
-                        msg_type_offset: msg_header_pos,
-                        msg_data_offset,
-                        oh_start: oh_addr,
-                        oh_check_len,
-                        name_offset: link.name_offset,
-                        name_size: link.name_size,
-                        link_type: link.link_type,
-                        hard_link_addr: link.hard_link_addr,
-                    };
-                    if reject_duplicate_name.is_none() {
-                        return Ok(location);
-                    }
-                    found = Some(location);
-                }
-            } else if msg_type == object_header::MSG_SYMBOL_TABLE {
                 return Err(Error::Unsupported(
-                    "mutating v1 symbol-table group links is not implemented".into(),
+                    "mutating dense or creation-order indexed links is not implemented".into(),
                 ));
-            } else if msg_type == object_header::MSG_LINK_INFO {
-                read_message_into(reader, &mut msg_buf, msg_size)?;
-                let link_info = LinkInfoMessage::decode(&msg_buf, sizeof_addr)?;
-                if link_info.has_dense_storage() || link_info.corder_btree_addr.is_some() {
-                    has_dense_links = true;
-                }
-            } else {
-                reader.skip(msg_size_u64)?;
             }
         }
 
-        if has_dense_links {
-            return Err(Error::Unsupported(
-                "mutating dense or creation-order indexed links is not implemented".into(),
-            ));
+        let links = header
+            .messages
+            .into_iter()
+            .filter(|message| message.msg_type == object_header::MSG_LINK);
+        let mut found = None;
+        for (raw, message) in links.zip(locations) {
+            let link = compact_link_view(&raw.data, sizeof_addr)?;
+            if reject_duplicate_name.is_some_and(|name| link.name == name) {
+                return Err(Error::InvalidFormat(format!(
+                    "link '{}' already exists",
+                    link.name
+                )));
+            }
+            if link.name == target_name {
+                let location = CompactLinkMessageLocation {
+                    message,
+                    name_size: link.name_size,
+                    link_type: link.link_type,
+                    hard_link_addr: link.hard_link_addr,
+                    raw_data: raw.data,
+                };
+                if reject_duplicate_name.is_none() {
+                    return Ok(location);
+                }
+                found = Some(location);
+            }
         }
         found.ok_or_else(|| Error::InvalidFormat(format!("link '{target_name}' not found")))
     }
@@ -1751,6 +1632,7 @@ impl MutableFile {
         let heap_id_len = usize::from(heap.heap_id_len);
         let record_size = usize::from(btree.record_size);
         let mut found = None;
+        let mut record_names = Vec::new();
         for (idx, record) in leaf_records.chunks_exact(record_size).enumerate() {
             let heap_id = checked_window(record, 4, heap_id_len, "dense link heap ID")?;
             let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
@@ -1760,6 +1642,9 @@ impl MutableFile {
                     "link '{}' already exists",
                     link.name
                 )));
+            }
+            if reject_duplicate_name.is_some() {
+                record_names.push(link.name.to_owned());
             }
             if link.name == target_name {
                 let object_location = heap.managed_object_location(&mut guard.reader, heap_id)?;
@@ -1775,6 +1660,7 @@ impl MutableFile {
             btree,
             creation_order_indexed,
             leaf_records,
+            record_names,
             record_index,
             direct_block_addr: object_location.block_addr,
             direct_block_size: object_location.block_size,
@@ -1787,81 +1673,18 @@ impl MutableFile {
         reader: &mut crate::io::reader::HdfReader<R>,
         oh_addr: u64,
     ) -> Result<LinkInfoMessage> {
-        reader.seek(oh_addr)?;
-
-        let mut first_bytes = [0u8; 4];
-        reader.read_bytes_into(&mut first_bytes)?;
-        if first_bytes != [b'O', b'H', b'D', b'R'] {
+        let header = ObjectHeader::read_at(reader, oh_addr)?;
+        if header.version != 2 {
             return Err(Error::Unsupported(
                 "link mutation currently supports only v2 object headers".into(),
             ));
         }
-
-        let version = reader.read_u8()?;
-        if version != 2 {
-            return Err(Error::Unsupported(
-                "link mutation currently supports only v2 object headers".into(),
-            ));
-        }
-
-        let flags = reader.read_u8()?;
-        if flags & !HDR_V2_KNOWN_FLAGS != 0 {
-            return Err(Error::InvalidFormat(format!(
-                "object header v2 flags contain reserved bits: {flags:#04x}"
-            )));
-        }
-        if flags & HDR_STORE_TIMES != 0 {
-            reader.skip(16)?;
-        }
-        if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
-            reader.skip(4)?;
-        }
-
-        let chunk0_size_bytes = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
-        let chunk0_data_size = reader.read_uint(chunk0_size_bytes)?;
-        let chunk0_data_start = reader.position()?;
-        let chunk0_data_end = chunk0_data_start
-            .checked_add(chunk0_data_size)
-            .ok_or_else(|| Error::InvalidFormat("object-header chunk range overflow".into()))?;
-
-        while reader.position()? < chunk0_data_end {
-            let msg_header_pos = reader.position()?;
-            if msg_header_pos
-                .checked_add(4)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                break;
-            }
-
-            let msg_type = u16::from(reader.read_u8()?);
-            let msg_size = usize::from(reader.read_u16()?);
-            let _msg_flags = reader.read_u8()?;
-            if flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-                reader.skip(2)?;
-            }
-
-            let msg_data_offset = reader.position()?;
-            let msg_size_u64 = Self::usize_to_u64(msg_size, "object-header message size")?;
-            if msg_data_offset
-                .checked_add(msg_size_u64)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                return Err(Error::InvalidFormat(
-                    "object-header message payload exceeds chunk".into(),
-                ));
-            }
-
-            if msg_type == object_header::MSG_LINK_INFO {
-                let mut data = vec![0u8; msg_size];
-                reader.read_bytes_into(&mut data)?;
-                return LinkInfoMessage::decode(&data, reader.sizeof_addr());
-            }
-            reader.skip(msg_size_u64)?;
-        }
-
-        Err(Error::InvalidFormat(
-            "dense link info message not found".into(),
-        ))
+        let message = header
+            .messages
+            .iter()
+            .find(|message| message.msg_type == object_header::MSG_LINK_INFO)
+            .ok_or_else(|| Error::InvalidFormat("dense link info message not found".into()))?;
+        LinkInfoMessage::decode(&message.data, reader.sizeof_addr())
     }
 
     fn read_dense_link_leaf_records_into<R: Read + Seek>(
@@ -1928,8 +1751,9 @@ impl MutableFile {
         leaf.extend_from_slice(&location.leaf_records);
         let checksum = checksum_metadata(&leaf);
         leaf.extend_from_slice(&checksum.to_le_bytes());
-        self.write_handle
-            .seek(SeekFrom::Start(location.btree.root_addr))?;
+        let leaf_pos =
+            self.physical_addr(location.btree.root_addr, "dense link name index leaf")?;
+        self.write_handle.seek(SeekFrom::Start(leaf_pos))?;
         self.write_handle.write_all(&leaf)?;
 
         let record_count_u16 = Self::usize_to_u16(record_count, "dense link record count")?;
@@ -1965,8 +1789,9 @@ impl MutableFile {
         )?);
         let checksum = checksum_metadata(&header);
         header.extend_from_slice(&checksum.to_le_bytes());
-        self.write_handle
-            .seek(SeekFrom::Start(location.btree_header_addr))?;
+        let header_pos =
+            self.physical_addr(location.btree_header_addr, "dense link name index header")?;
+        self.write_handle.seek(SeekFrom::Start(header_pos))?;
         self.write_handle.write_all(&header)?;
         Ok(())
     }
@@ -1975,6 +1800,8 @@ impl MutableFile {
         records: &mut [u8],
         record_index: usize,
         record_size: usize,
+        record_names: &[String],
+        new_name: &str,
     ) -> Result<()> {
         if record_size == 0 || !records.len().is_multiple_of(record_size) {
             return Err(Error::InvalidFormat(
@@ -1982,7 +1809,7 @@ impl MutableFile {
             ));
         }
         let record_count = records.len() / record_size;
-        if record_index >= record_count {
+        if record_index >= record_count || record_names.len() != record_count {
             return Err(Error::InvalidFormat(
                 "dense link record index is invalid".into(),
             ));
@@ -2002,7 +1829,7 @@ impl MutableFile {
                 continue;
             }
             let hash = read_u32_le_at(record, 0, "dense link record hash")?;
-            if changed_hash < hash {
+            if (changed_hash, new_name) < (hash, record_names[idx].as_str()) {
                 insert_index = logical_idx;
                 break;
             }
@@ -2067,91 +1894,53 @@ impl MutableFile {
         checksum_window.fill(0);
         let checksum = checksum_metadata(&block);
         let checksum_pos_u64 = Self::usize_to_u64(checksum_pos, "direct block checksum position")?;
-        self.write_handle.seek(SeekFrom::Start(
-            block_addr.checked_add(checksum_pos_u64).ok_or_else(|| {
-                Error::InvalidFormat("direct block checksum address overflow".into())
-            })?,
-        ))?;
+        let checksum_addr = block_addr
+            .checked_add(checksum_pos_u64)
+            .ok_or_else(|| Error::InvalidFormat("direct block checksum address overflow".into()))?;
+        let checksum_pos = self.physical_addr(checksum_addr, "direct block checksum")?;
+        self.write_handle.seek(SeekFrom::Start(checksum_pos))?;
         self.write_handle.write_all(&checksum.to_le_bytes())?;
         Ok(())
     }
 
     fn decrement_object_refcount_if_present(&mut self, object_addr: u64) -> Result<bool> {
-        let Some(location) = self.find_object_refcount_location(object_addr)? else {
+        let Some(update) = self.plan_object_refcount_decrement(object_addr)? else {
             return Ok(false);
         };
-        if location.refcount <= 1 {
-            return Err(Error::Unsupported(
-                "hard-link deletion would drop explicit object refcount below one".into(),
-            ));
-        }
-        let new_refcount = location.refcount - 1;
-        self.write_handle
-            .seek(SeekFrom::Start(location.value_offset))?;
-        self.write_handle.write_all(&new_refcount.to_le_bytes())?;
-        if let (Some(oh_start), Some(oh_check_len)) = (location.oh_start, location.oh_check_len) {
-            self.rewrite_oh_checksum(oh_start, oh_check_len)?;
-        }
+        self.apply_object_refcount_decrement(update)?;
         Ok(true)
     }
 
-    fn increment_object_refcount_if_present(&mut self, object_addr: u64) -> Result<bool> {
-        let Some(location) = self.find_object_refcount_location(object_addr)? else {
-            return Ok(false);
-        };
-        let new_refcount = location
-            .refcount
-            .checked_add(1)
-            .ok_or_else(|| Error::InvalidFormat("object refcount overflow".into()))?;
-        self.write_handle
-            .seek(SeekFrom::Start(location.value_offset))?;
-        self.write_handle.write_all(&new_refcount.to_le_bytes())?;
-        if let (Some(oh_start), Some(oh_check_len)) = (location.oh_start, location.oh_check_len) {
-            self.rewrite_oh_checksum(oh_start, oh_check_len)?;
-        }
-        Ok(true)
-    }
-
-    fn ensure_explicit_object_refcount(
-        &mut self,
+    pub(super) fn plan_object_refcount_decrement(
+        &self,
         object_addr: u64,
-        minimum_refcount: u32,
-    ) -> Result<u64> {
-        if self.increment_object_refcount_if_present(object_addr)? {
-            return Ok(object_addr);
-        }
-
-        let mut guard = self.inner.lock();
-        let oh = ObjectHeader::read_at(&mut guard.reader, object_addr)?;
-        if oh.version != 2 {
+    ) -> Result<Option<ObjectRefcountDecrement>> {
+        let Some(location) = self.find_object_refcount_location(object_addr)? else {
+            return Ok(None);
+        };
+        if location.count <= 1 {
             return Err(Error::Unsupported(
-                "creating persistent hard-link refcounts currently supports only v2 object headers"
-                    .into(),
+                "deleting the last reference would require reclaiming the object".into(),
             ));
         }
-        if oh.flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-            return Err(Error::Unsupported(
-                "creating persistent hard-link refcounts with object-header creation-order tracking is not implemented"
-                    .into(),
-            ));
-        }
+        Ok(Some(ObjectRefcountDecrement {
+            value_pos: self.physical_addr(location.value_offset, "object refcount")?,
+            new_refcount: location.count - 1,
+            checksum: location.checksum,
+        }))
+    }
 
-        let mut messages = Vec::new();
-        for msg in &oh.messages {
-            match msg.msg_type {
-                object_header::MSG_HEADER_CONTINUATION | object_header::MSG_NIL => {}
-                _ => messages.push(OwnedObjectHeaderMessage::from_raw(msg)),
-            }
+    pub(super) fn apply_object_refcount_decrement(
+        &mut self,
+        update: ObjectRefcountDecrement,
+    ) -> Result<()> {
+        self.write_handle.seek(SeekFrom::Start(update.value_pos))?;
+        self.write_handle
+            .write_all(&update.new_refcount.to_le_bytes())?;
+        if let Some((oh_start, oh_check_len)) = update.checksum {
+            self.rewrite_oh_checksum(oh_start, oh_check_len)?;
         }
-        drop(guard);
-
-        messages.push(OwnedObjectHeaderMessage {
-            msg_type: object_header::MSG_OBJ_REF_COUNT,
-            flags: 0,
-            creation_index: None,
-            data: minimum_refcount.to_le_bytes().to_vec(),
-        });
-        self.append_owned_v2_object_header(&messages, oh.flags)
+        Ok(())
     }
 
     fn find_object_refcount_location(
@@ -2159,203 +1948,47 @@ impl MutableFile {
         object_addr: u64,
     ) -> Result<Option<ObjectRefcountLocation>> {
         let mut guard = self.inner.lock();
-        let reader = &mut guard.reader;
-        reader.seek(object_addr)?;
-
-        let mut first_bytes = [0u8; 4];
-        reader.read_bytes_into(&mut first_bytes)?;
-        if first_bytes != [b'O', b'H', b'D', b'R'] {
-            if first_bytes[0] != 1 {
-                return Err(Error::Unsupported(
-                    "hard-link deletion can update only v1/v2 object refcounts".into(),
-                ));
-            }
-            let value_offset = object_addr.checked_add(4).ok_or_else(|| {
-                Error::InvalidFormat("object-header refcount offset overflow".into())
-            })?;
-            reader.seek(value_offset)?;
-            let refcount = reader.read_u32()?;
-            return Ok(Some(ObjectRefcountLocation {
-                value_offset,
-                oh_start: None,
-                oh_check_len: None,
-                refcount,
-            }));
-        }
-
-        let version = reader.read_u8()?;
-        if version != 2 {
-            return Err(Error::Unsupported(
-                "hard-link deletion can update only v1/v2 object refcounts".into(),
-            ));
-        }
-
-        let flags = reader.read_u8()?;
-        if flags & !HDR_V2_KNOWN_FLAGS != 0 {
-            return Err(Error::InvalidFormat(format!(
-                "object header v2 flags contain reserved bits: {flags:#04x}"
-            )));
-        }
-        if flags & HDR_STORE_TIMES != 0 {
-            reader.skip(16)?;
-        }
-        if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
-            reader.skip(4)?;
-        }
-
-        let chunk0_size_bytes = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
-        let chunk0_data_size = reader.read_uint(chunk0_size_bytes)?;
-        let chunk0_data_start = reader.position()?;
-        let chunk0_data_end = chunk0_data_start
-            .checked_add(chunk0_data_size)
-            .ok_or_else(|| Error::InvalidFormat("object-header chunk range overflow".into()))?;
-        let oh_check_len = usize::try_from(chunk0_data_end - object_addr)
-            .map_err(|_| Error::InvalidFormat("object-header checksum range overflow".into()))?;
-
-        while reader.position()? < chunk0_data_end {
-            let msg_header_pos = reader.position()?;
-            if msg_header_pos
-                .checked_add(4)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                break;
-            }
-
-            let msg_type = u16::from(reader.read_u8()?);
-            let msg_size = usize::from(reader.read_u16()?);
-            let _msg_flags = reader.read_u8()?;
-            if flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-                reader.skip(2)?;
-            }
-
-            let msg_data_offset = reader.position()?;
-            let msg_size_u64 = Self::usize_to_u64(msg_size, "object-header message size")?;
-            if msg_data_offset
-                .checked_add(msg_size_u64)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                return Err(Error::InvalidFormat(
-                    "object-header message payload exceeds chunk".into(),
-                ));
-            }
-
-            if msg_type == object_header::MSG_OBJ_REF_COUNT {
-                if msg_size < 4 {
-                    return Err(Error::InvalidFormat(
-                        "object refcount message is truncated".into(),
-                    ));
-                }
-                let refcount = reader.read_u32()?;
-                return Ok(Some(ObjectRefcountLocation {
-                    value_offset: msg_data_offset,
-                    oh_start: Some(object_addr),
-                    oh_check_len: Some(oh_check_len),
-                    refcount,
-                }));
-            }
-            reader.skip(msg_size_u64)?;
-        }
-
-        Ok(None)
+        ObjectHeader::read_with_refcount_location(&mut guard.reader, object_addr)
     }
 
     fn count_compact_hard_links_to_addr(&self, oh_addr: u64, target_addr: u64) -> Result<usize> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
-        let reader = &mut guard.reader;
-        reader.seek(oh_addr)?;
-
-        let mut first_bytes = [0u8; 4];
-        reader.read_bytes_into(&mut first_bytes)?;
-        if first_bytes != [b'O', b'H', b'D', b'R'] {
+        let header = ObjectHeader::read_at(&mut guard.reader, oh_addr)?;
+        if header.version != 2
+            || header
+                .messages
+                .iter()
+                .any(|message| message.msg_type == object_header::MSG_SYMBOL_TABLE)
+        {
             return Err(Error::Unsupported(
                 "hard-link deletion without explicit refcount supports only v2 compact parent groups"
                     .into(),
             ));
         }
-
-        let version = reader.read_u8()?;
-        if version != 2 {
-            return Err(Error::Unsupported(
-                "hard-link deletion without explicit refcount supports only v2 compact parent groups"
-                    .into(),
-            ));
-        }
-
-        let flags = reader.read_u8()?;
-        if flags & !HDR_V2_KNOWN_FLAGS != 0 {
-            return Err(Error::InvalidFormat(format!(
-                "object header v2 flags contain reserved bits: {flags:#04x}"
-            )));
-        }
-        if flags & HDR_STORE_TIMES != 0 {
-            reader.skip(16)?;
-        }
-        if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
-            reader.skip(4)?;
-        }
-
-        let chunk0_size_bytes = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
-        let chunk0_data_size = reader.read_uint(chunk0_size_bytes)?;
-        let chunk0_data_start = reader.position()?;
-        let chunk0_data_end = chunk0_data_start
-            .checked_add(chunk0_data_size)
-            .ok_or_else(|| Error::InvalidFormat("object-header chunk range overflow".into()))?;
-
-        let mut count = 0usize;
-        let mut msg_buf = Vec::new();
-        while reader.position()? < chunk0_data_end {
-            let msg_header_pos = reader.position()?;
-            if msg_header_pos
-                .checked_add(4)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                break;
-            }
-
-            let msg_type = u16::from(reader.read_u8()?);
-            let msg_size = usize::from(reader.read_u16()?);
-            let _msg_flags = reader.read_u8()?;
-            if flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-                reader.skip(2)?;
-            }
-
-            let msg_data_offset = reader.position()?;
-            let msg_size_u64 = Self::usize_to_u64(msg_size, "object-header message size")?;
-            if msg_data_offset
-                .checked_add(msg_size_u64)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                return Err(Error::InvalidFormat(
-                    "object-header message payload exceeds chunk".into(),
-                ));
-            }
-
-            if msg_type == object_header::MSG_LINK {
-                read_message_into(reader, &mut msg_buf, msg_size)?;
-                let link = compact_link_view(&msg_buf, sizeof_addr)?;
-                if link.link_type == LinkType::Hard && link.hard_link_addr == Some(target_addr) {
-                    count += 1;
-                }
-            } else if msg_type == object_header::MSG_LINK_INFO {
-                read_message_into(reader, &mut msg_buf, msg_size)?;
-                let link_info = LinkInfoMessage::decode(&msg_buf, sizeof_addr)?;
-                if link_info.has_dense_storage() || link_info.corder_btree_addr.is_some() {
-                    return Err(Error::Unsupported(
-                        "hard-link deletion without explicit refcount does not support dense parent links"
-                            .into(),
-                    ));
-                }
-            } else if msg_type == object_header::MSG_SYMBOL_TABLE {
+        if let Some(info) = header
+            .messages
+            .iter()
+            .find(|message| message.msg_type == object_header::MSG_LINK_INFO)
+        {
+            if LinkInfoMessage::decode(&info.data, sizeof_addr)?.has_dense_storage() {
                 return Err(Error::Unsupported(
-                    "hard-link deletion without explicit refcount does not support v1 symbol-table parent groups"
+                    "hard-link deletion without explicit refcount does not support dense parent links"
                         .into(),
                 ));
-            } else {
-                reader.skip(msg_size_u64)?;
             }
         }
-
+        let mut count = 0;
+        for raw in header
+            .messages
+            .iter()
+            .filter(|message| message.msg_type == object_header::MSG_LINK)
+        {
+            let link = compact_link_view(&raw.data, sizeof_addr)?;
+            if link.link_type == LinkType::Hard && link.hard_link_addr == Some(target_addr) {
+                count += 1;
+            }
+        }
         Ok(count)
     }
 
@@ -2364,7 +1997,7 @@ impl MutableFile {
         group_addr: u64,
         new_name: &str,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<(V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>)> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -2410,7 +2043,7 @@ impl MutableFile {
             }
         }
 
-        Ok((oh.flags, messages))
+        Ok(((&oh).into(), messages))
     }
 
     fn messages_for_append(
@@ -2418,7 +2051,7 @@ impl MutableFile {
         group_addr: u64,
         new_name: &str,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<(V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>)> {
         match self.compact_messages_for_append(group_addr, new_name, operation) {
             Err(Error::Unsupported(msg))
                 if msg.contains("dense or creation-order indexed links") =>
@@ -2434,7 +2067,7 @@ impl MutableFile {
         group_addr: u64,
         new_name: &str,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<(V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>)> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -2472,6 +2105,8 @@ impl MutableFile {
                         messages.push(OwnedObjectHeaderMessage::from_raw(msg));
                         continue;
                     }
+
+                    messages.push(link_info_for_compact_storage(msg, &link_info, sizeof_addr));
 
                     let heap =
                         FractalHeapHeader::read_at(&mut guard.reader, link_info.fractal_heap_addr)?;
@@ -2522,7 +2157,7 @@ impl MutableFile {
             }
         }
 
-        Ok((oh.flags, messages))
+        Ok(((&oh).into(), messages))
     }
 
     fn compact_or_dense_hard_link_parent_chain(
@@ -2631,7 +2266,7 @@ impl MutableFile {
         target_name: &str,
         new_addr: u64,
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<(V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>)> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -2701,7 +2336,7 @@ impl MutableFile {
                 "link '{target_name}' not found"
             )));
         }
-        Ok((oh.flags, messages))
+        Ok(((&oh).into(), messages))
     }
 
     fn compact_messages_replacing_hard_links(
@@ -2709,7 +2344,7 @@ impl MutableFile {
         group_addr: u64,
         replacements: &[(String, u64)],
         operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+    ) -> Result<(V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>)> {
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
@@ -2729,153 +2364,17 @@ impl MutableFile {
             .iter()
             .map(OwnedObjectHeaderMessage::from_raw)
             .collect();
-        replace_hard_links_in_messages(messages, oh.flags, replacements, sizeof_addr, operation)
-    }
-
-    fn compact_messages_replacing_and_appending_hard_link(
-        &self,
-        group_addr: u64,
-        target_name: &str,
-        target_addr: u64,
-        new_name: &str,
-        operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
-        match self.compact_messages_replacing_and_appending_compact_hard_link(
-            group_addr,
-            target_name,
-            target_addr,
-            new_name,
-            operation,
-        ) {
-            Err(Error::Unsupported(msg))
-                if msg.contains("dense or creation-order indexed links") =>
-            {
-                let (flags, messages) = self.compact_messages_from_dense_links_for_append(
-                    group_addr, new_name, operation,
-                )?;
-                let replacement = [(target_name.to_string(), target_addr)];
-                let (flags, mut messages) = replace_hard_links_in_messages(
-                    messages,
-                    flags,
-                    &replacement,
-                    self.superblock.sizeof_addr,
-                    operation,
-                )?;
-                messages.push(OwnedObjectHeaderMessage {
-                    msg_type: object_header::MSG_LINK,
-                    flags: 0,
-                    creation_index: None,
-                    data: encode_hard_link_message(
-                        new_name,
-                        target_addr,
-                        self.superblock.sizeof_addr,
-                    )?,
-                });
-                Ok((flags, messages))
-            }
-            other => other,
-        }
-    }
-
-    fn compact_messages_replacing_and_appending_compact_hard_link(
-        &self,
-        group_addr: u64,
-        target_name: &str,
-        target_addr: u64,
-        new_name: &str,
-        operation: &str,
-    ) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
-        if oh.version != 2 {
-            return Err(Error::Unsupported(format!(
-                "{operation} currently supports only v2 compact object headers"
-            )));
-        }
-        if oh.flags & HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-            return Err(Error::Unsupported(format!(
-                "{operation} with object-header creation-order tracking is not implemented"
-            )));
-        }
-
-        let mut replaced = false;
-        let mut messages = Vec::new();
-        for msg in &oh.messages {
-            match msg.msg_type {
-                object_header::MSG_LINK => {
-                    let link = LinkMessage::decode(&msg.data, sizeof_addr)?;
-                    if link.name == new_name {
-                        return Err(Error::InvalidFormat(format!(
-                            "link '{new_name}' already exists"
-                        )));
-                    }
-                    if link.name == target_name {
-                        if replaced {
-                            return Err(Error::InvalidFormat(format!(
-                                "link '{target_name}' appears more than once"
-                            )));
-                        }
-                        if link.link_type != LinkType::Hard {
-                            return Err(Error::Unsupported(format!(
-                                "{operation} requires a compact hard-link target"
-                            )));
-                        }
-                        messages.push(OwnedObjectHeaderMessage {
-                            msg_type: object_header::MSG_LINK,
-                            flags: msg.flags,
-                            creation_index: msg.creation_index,
-                            data: encode_hard_link_message(
-                                target_name,
-                                target_addr,
-                                self.superblock.sizeof_addr,
-                            )?,
-                        });
-                        replaced = true;
-                    } else {
-                        messages.push(OwnedObjectHeaderMessage::from_raw(msg));
-                    }
-                }
-                object_header::MSG_LINK_INFO => {
-                    let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
-                    if link_info.has_dense_storage() || link_info.corder_btree_addr.is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "{operation} for dense or creation-order indexed links is not implemented"
-                        )));
-                    }
-                    messages.push(OwnedObjectHeaderMessage::from_raw(msg));
-                }
-                object_header::MSG_SYMBOL_TABLE => {
-                    return Err(Error::Unsupported(format!(
-                        "{operation} for v1 symbol-table groups is not implemented"
-                    )));
-                }
-                object_header::MSG_HEADER_CONTINUATION | object_header::MSG_NIL => {}
-                _ => messages.push(OwnedObjectHeaderMessage::from_raw(msg)),
-            }
-        }
-        if !replaced {
-            return Err(Error::InvalidFormat(format!(
-                "link '{target_name}' not found"
-            )));
-        }
-        messages.push(OwnedObjectHeaderMessage {
-            msg_type: object_header::MSG_LINK,
-            flags: 0,
-            creation_index: None,
-            data: encode_hard_link_message(new_name, target_addr, self.superblock.sizeof_addr)?,
-        });
-        Ok((oh.flags, messages))
+        replace_hard_links_in_messages(messages, (&oh).into(), replacements, sizeof_addr, operation)
     }
 
     fn append_v2_object_header(
         &mut self,
         messages: &[ObjectHeaderMessageRef<'_>],
-        flags: u8,
+        properties: V2ObjectHeaderProperties,
     ) -> Result<u64> {
-        let encoded = object_header::encode_v2_with_continuations(
+        let encoded = object_header::encode_v2_with_properties(
             messages,
-            flags,
+            properties,
             &[],
             OBJECT_HEADER_CHUNK_DATA_LIMIT,
             OBJECT_HEADER_CHUNK_DATA_LIMIT,
@@ -2887,22 +2386,168 @@ impl MutableFile {
                 "root group creation cannot append continuation object-header chunks yet".into(),
             ));
         }
-        let addr = self.append_aligned_zeros(encoded.prefix.len(), 8)?;
-        self.write_handle.seek(SeekFrom::Start(addr))?;
+        let physical = self.append_aligned_zeros(encoded.prefix.len(), 8)?;
+        let logical = self.logical_addr_from_physical(physical, "appended object header")?;
+        self.write_handle.seek(SeekFrom::Start(physical))?;
         self.write_handle.write_all(&encoded.prefix)?;
-        Ok(addr)
+        Ok(logical)
     }
 
     fn append_owned_v2_object_header(
         &mut self,
         messages: &[OwnedObjectHeaderMessage],
-        flags: u8,
+        properties: V2ObjectHeaderProperties,
     ) -> Result<u64> {
         let refs: Vec<_> = messages
             .iter()
             .map(OwnedObjectHeaderMessage::as_ref)
             .collect();
-        self.append_v2_object_header(&refs, flags)
+        self.append_v2_object_header(&refs, properties)
+    }
+
+    fn compact_link_parent_addr(&self, parent_path: &str, operation: &str) -> Result<u64> {
+        if parent_path == "/" {
+            return Ok(self.superblock.root_addr);
+        }
+        self.compact_or_dense_hard_link_parent_chain(parent_path, operation)?
+            .last()
+            .map(|link| link.child_addr)
+            .ok_or_else(|| Error::InvalidFormat(format!("parent group '{parent_path}' not found")))
+    }
+
+    fn check_group_rebuild_refcounts(
+        &self,
+        addresses: impl IntoIterator<Item = u64>,
+    ) -> Result<()> {
+        let mut guard = self.inner.lock();
+        for addr in addresses {
+            if ObjectHeader::read_at(&mut guard.reader, addr)?.refcount != 1 {
+                return Err(Error::Unsupported(
+                    "rebuilding the group would change the address of a shared group".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_v2_object_header_replacement(
+        &self,
+        addr: u64,
+        messages: &[OwnedObjectHeaderMessage],
+        eof: &mut u64,
+        writes: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Result<()> {
+        let (prefix, chunk0_len) = {
+            let mut guard = self.inner.lock();
+            let reader = &mut guard.reader;
+            reader.seek(addr)?;
+            let mut magic = [0; 4];
+            reader.read_bytes_into(&mut magic)?;
+            if &magic != b"OHDR" || reader.read_u8()? != 2 {
+                return Err(Error::Unsupported(
+                    "rewriting a compact object header in place requires version 2".into(),
+                ));
+            }
+            let flags = reader.read_u8()?;
+            if flags & HDR_STORE_TIMES != 0 {
+                reader.skip(16)?;
+            }
+            if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
+                reader.skip(4)?;
+            }
+            let size_width = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
+            let chunk0_len = Self::u64_to_usize(
+                reader.read_uint(size_width)?,
+                "object-header chunk zero size",
+            )?;
+            let prefix_len =
+                Self::u64_to_usize(reader.position()? - addr, "object-header prefix size")?;
+            let mut prefix = vec![0; prefix_len];
+            reader.seek(addr)?;
+            reader.read_bytes_into(&mut prefix)?;
+            (prefix, chunk0_len)
+        };
+        let continuation_pos = eof.checked_add(7).map(|pos| pos & !7).ok_or_else(|| {
+            Error::InvalidFormat("object-header continuation offset overflow".into())
+        })?;
+        let continuation_addr =
+            self.logical_addr_from_physical(continuation_pos, "object-header continuation")?;
+        let refs: Vec<_> = messages
+            .iter()
+            .map(OwnedObjectHeaderMessage::as_ref)
+            .collect();
+        let (prefix, continuation) = object_header::encode_v2_replacement(
+            prefix,
+            chunk0_len,
+            &refs,
+            continuation_addr,
+            self.superblock.sizeof_addr,
+            self.superblock.sizeof_size,
+        )?;
+        if let Some(continuation) = continuation {
+            let len = Self::usize_to_u64(continuation.len(), "object-header continuation size")?;
+            *eof = continuation_pos.checked_add(len).ok_or_else(|| {
+                Error::InvalidFormat("object-header continuation end overflow".into())
+            })?;
+            writes.push((continuation_pos, continuation));
+        }
+        writes.push((self.physical_addr(addr, "object header")?, prefix));
+        Ok(())
+    }
+
+    fn apply_object_header_replacements(
+        &mut self,
+        mut writes: Vec<(u64, Vec<u8>)>,
+        eof: u64,
+    ) -> Result<()> {
+        if eof != self.superblock.eof_addr {
+            let updated = Superblock {
+                eof_addr: eof,
+                ..self.superblock.clone()
+            };
+            let mut bytes = Vec::new();
+            updated.write_v2(&mut bytes)?;
+            writes.push((updated.base_addr, bytes));
+        }
+        for (pos, image) in writes {
+            self.write_handle.seek(SeekFrom::Start(pos))?;
+            self.write_handle.write_all(&image)?;
+        }
+        self.write_handle.flush()?;
+        self.reopen_reader()
+    }
+
+    fn plan_v2_appended_object_header(
+        &self,
+        messages: &[OwnedObjectHeaderMessage],
+        properties: V2ObjectHeaderProperties,
+        eof: &mut u64,
+        writes: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Result<u64> {
+        let refs: Vec<_> = messages
+            .iter()
+            .map(OwnedObjectHeaderMessage::as_ref)
+            .collect();
+        let encoded = object_header::encode_v2_with_properties(
+            &refs,
+            properties,
+            &[],
+            OBJECT_HEADER_CHUNK_DATA_LIMIT,
+            OBJECT_HEADER_CHUNK_DATA_LIMIT,
+            self.superblock.sizeof_addr,
+            self.superblock.sizeof_size,
+        )?;
+        let pos = eof
+            .checked_add(7)
+            .map(|pos| pos & !7)
+            .ok_or_else(|| Error::InvalidFormat("object-header offset overflow".into()))?;
+        let len = Self::usize_to_u64(encoded.prefix.len(), "object-header size")?;
+        *eof = pos
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidFormat("object-header end overflow".into()))?;
+        let addr = self.logical_addr_from_physical(pos, "appended object header")?;
+        writes.push((pos, encoded.prefix));
+        Ok(addr)
     }
 
     fn rewrite_v2_v3_superblock(&mut self, root_addr: u64, eof_addr: u64) -> Result<()> {
@@ -2914,7 +2559,7 @@ impl MutableFile {
         };
         let mut sb_bytes = Vec::new();
         sb.write_v2(&mut sb_bytes)?;
-        self.write_handle.seek(SeekFrom::Start(0))?;
+        self.write_handle.seek(SeekFrom::Start(sb.base_addr))?;
         self.write_handle.write_all(&sb_bytes)?;
         self.superblock = sb;
         Ok(())
@@ -2937,6 +2582,45 @@ struct OwnedObjectHeaderMessage {
     flags: u8,
     creation_index: Option<u16>,
     data: Vec<u8>,
+}
+
+fn link_info_for_compact_storage(
+    message: &object_header::RawMessage,
+    info: &LinkInfoMessage,
+    sizeof_addr: u8,
+) -> OwnedObjectHeaderMessage {
+    // Keep creation-order tracking properties and clear the dense addresses.
+    let mut compact = OwnedObjectHeaderMessage::from_raw(message);
+    let addr_start = if info.max_creation_index.is_some() {
+        10
+    } else {
+        2
+    };
+    let addr_end = addr_start + 2 * usize::from(sizeof_addr);
+    compact.data[addr_start..addr_end].fill(0xff);
+    compact
+}
+
+fn set_v2_refcount(
+    messages: &mut Vec<OwnedObjectHeaderMessage>,
+    header: &ObjectHeader,
+    count: u32,
+) {
+    let mut data = vec![0];
+    data.extend_from_slice(&count.to_le_bytes());
+    if let Some(message) = messages
+        .iter_mut()
+        .find(|message| message.msg_type == object_header::MSG_OBJ_REF_COUNT)
+    {
+        message.data = data;
+    } else {
+        messages.push(OwnedObjectHeaderMessage {
+            msg_type: object_header::MSG_OBJ_REF_COUNT,
+            flags: 0,
+            creation_index: (header.flags & HDR_ATTR_CRT_ORDER_TRACKED != 0).then_some(0),
+            data,
+        });
+    }
 }
 
 impl OwnedObjectHeaderMessage {
@@ -3044,11 +2728,11 @@ fn owned_compact_absolute_path_components(path: &str, operation: &str) -> Result
 
 fn replace_hard_links_in_messages(
     messages: Vec<OwnedObjectHeaderMessage>,
-    flags: u8,
+    properties: V2ObjectHeaderProperties,
     replacements: &[(String, u64)],
     sizeof_addr: u8,
     operation: &str,
-) -> Result<(u8, Vec<OwnedObjectHeaderMessage>)> {
+) -> Result<(V2ObjectHeaderProperties, Vec<OwnedObjectHeaderMessage>)> {
     let mut replaced = vec![false; replacements.len()];
     let mut out = Vec::with_capacity(messages.len());
 
@@ -3111,7 +2795,7 @@ fn replace_hard_links_in_messages(
             "link '{name}' not found for replacement {idx}"
         )));
     }
-    Ok((flags, out))
+    Ok((properties, out))
 }
 
 fn encode_hard_link_message(name: &str, target_addr: u64, sizeof_addr: u8) -> Result<Vec<u8>> {
@@ -3120,7 +2804,7 @@ fn encode_hard_link_message(name: &str, target_addr: u64, sizeof_addr: u8) -> Re
     let size_flag = link_name_size_flag(name_bytes.len())?;
     buf.push(1);
     buf.push(size_flag | 0x10);
-    buf.push(1);
+    buf.push(link_name_character_set(name));
     encode_link_name_len(&mut buf, name_bytes.len(), size_flag)?;
     buf.extend_from_slice(name_bytes);
     append_le_uint_width(
@@ -3148,7 +2832,7 @@ fn encode_soft_link_message(name: &str, target_path: &str) -> Result<Vec<u8>> {
     buf.push(1);
     buf.push(size_flag | 0x08 | 0x10);
     buf.push(1);
-    buf.push(1);
+    buf.push(link_name_character_set(name));
     encode_link_name_len(&mut buf, name_bytes.len(), size_flag)?;
     buf.extend_from_slice(name_bytes);
     buf.extend_from_slice(&target_len.to_le_bytes());
@@ -3177,7 +2861,7 @@ fn encode_external_link_message(name: &str, filename: &str, object_path: &str) -
     buf.push(1);
     buf.push(size_flag | 0x08 | 0x10);
     buf.push(64);
-    buf.push(1);
+    buf.push(link_name_character_set(name));
     encode_link_name_len(&mut buf, name_bytes.len(), size_flag)?;
     buf.extend_from_slice(name_bytes);
     buf.extend_from_slice(&info_len.to_le_bytes());
@@ -3187,6 +2871,39 @@ fn encode_external_link_message(name: &str, filename: &str, object_path: &str) -
     buf.extend_from_slice(object_path.as_bytes());
     buf.push(0);
     Ok(buf)
+}
+
+fn link_name_character_set(name: &str) -> u8 {
+    u8::from(!name.is_ascii())
+}
+
+fn encode_renamed_compact_link(raw: &[u8], name: &str, sizeof_addr: u8) -> Result<Vec<u8>> {
+    let link = compact_link_view(raw, sizeof_addr)?;
+    let old_size_flag = raw[1] & 0x03;
+    let size_flag = if name.len() == link.name_size {
+        old_size_flag
+    } else {
+        if let LinkType::UserDefined(kind) = link.link_type {
+            return Err(Error::Unsupported(format!(
+                "root compact relink for user-defined link type {kind} is not implemented"
+            )));
+        }
+        link_name_size_flag(name.len())?
+    };
+    let prefix_end = link.name_offset - (1usize << old_size_flag);
+    let mut encoded = raw[..prefix_end].to_vec();
+    encoded[1] = (encoded[1] & !0x03) | size_flag;
+    let char_encoding = link_name_character_set(name);
+    if encoded[1] & 0x10 != 0 {
+        encoded[prefix_end - 1] = char_encoding;
+    } else if char_encoding != 0 {
+        encoded[1] |= 0x10;
+        encoded.push(char_encoding);
+    }
+    encode_link_name_len(&mut encoded, name.len(), size_flag)?;
+    encoded.extend_from_slice(name.as_bytes());
+    encoded.extend_from_slice(&raw[link.name_offset + link.name_size..]);
+    Ok(encoded)
 }
 
 fn encode_renamed_link_message(
@@ -3430,22 +3147,6 @@ fn shape_element_count(shape: &[u64]) -> Result<u64> {
         acc.checked_mul(dim)
             .ok_or_else(|| Error::InvalidFormat("dataset shape element count overflow".into()))
     })
-}
-
-fn read_message_into<R>(
-    reader: &mut HdfReader<R>,
-    scratch: &mut Vec<u8>,
-    msg_size: usize,
-) -> Result<()>
-where
-    R: Read + Seek,
-{
-    scratch.clear();
-    if scratch.capacity() < msg_size {
-        scratch.reserve_exact(msg_size - scratch.capacity());
-    }
-    scratch.resize(msg_size, 0);
-    reader.read_bytes_into(scratch)
 }
 
 fn compact_link_view(raw: &[u8], sizeof_addr: u8) -> Result<CompactLinkView<'_>> {

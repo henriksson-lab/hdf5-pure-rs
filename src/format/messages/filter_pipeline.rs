@@ -2,6 +2,8 @@ use crate::error::{Error, Result};
 
 const MAX_FILTERS: usize = 32;
 const MAX_FILTER_CLIENT_VALUES: usize = 1024;
+// The native NBit set-local callback allows compound metadata up to this limit.
+const MAX_NBIT_CLIENT_VALUES: usize = 4096;
 
 /// Filter IDs.
 pub const FILTER_DEFLATE: u16 = 1;
@@ -95,16 +97,8 @@ impl FilterPipelineMessage {
                 )));
             }
             let flags = read_u16_le(data, &mut pos, "filter pipeline v1 flags")?;
-            let cd_nelmts = usize::from(read_u16_le(
-                data,
-                &mut pos,
-                "filter pipeline v1 client data count",
-            )?);
-            if cd_nelmts > MAX_FILTER_CLIENT_VALUES {
-                return Err(Error::InvalidFormat(format!(
-                    "filter pipeline v1 client data count {cd_nelmts} exceeds supported maximum {MAX_FILTER_CLIENT_VALUES}"
-                )));
-            }
+            let cd_nelmts =
+                read_client_data_count(data, &mut pos, id, "filter pipeline v1 client data count")?;
 
             // Name (null-terminated, padded to 8-byte boundary)
             let name = if name_len > 0 {
@@ -167,16 +161,8 @@ impl FilterPipelineMessage {
             };
 
             let flags = read_u16_le(data, &mut pos, "filter pipeline v2 flags")?;
-            let cd_nelmts = usize::from(read_u16_le(
-                data,
-                &mut pos,
-                "filter pipeline v2 client data count",
-            )?);
-            if cd_nelmts > MAX_FILTER_CLIENT_VALUES {
-                return Err(Error::InvalidFormat(format!(
-                    "filter pipeline v2 client data count {cd_nelmts} exceeds supported maximum {MAX_FILTER_CLIENT_VALUES}"
-                )));
-            }
+            let cd_nelmts =
+                read_client_data_count(data, &mut pos, id, "filter pipeline v2 client data count")?;
 
             let name = if name_len > 0 {
                 let name_bytes = checked_window(data, pos, name_len, "filter pipeline v2 name")?;
@@ -205,6 +191,21 @@ impl FilterPipelineMessage {
             filters,
         })
     }
+}
+
+fn read_client_data_count(data: &[u8], pos: &mut usize, id: u16, context: &str) -> Result<usize> {
+    let count = usize::from(read_u16_le(data, pos, context)?);
+    let max = if id == FILTER_NBIT {
+        MAX_NBIT_CLIENT_VALUES
+    } else {
+        MAX_FILTER_CLIENT_VALUES
+    };
+    if count > max {
+        return Err(Error::InvalidFormat(format!(
+            "{context} {count} exceeds supported maximum {max}"
+        )));
+    }
+    Ok(count)
 }
 
 fn read_client_data(data: &[u8], pos: &mut usize, count: usize, context: &str) -> Result<Vec<u32>> {

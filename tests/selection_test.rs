@@ -518,6 +518,32 @@ fn test_selection_point_iterator_and_projection_helpers() {
 }
 
 #[test]
+fn test_large_finite_slice_step_stops_after_the_last_selected_point() {
+    let shape = [2, 4];
+    let selection = Selection::Slice(vec![
+        SliceInfo::new(0, 2),
+        SliceInfo::with_step(2, 4, u64::MAX),
+    ]);
+    assert!(selection.select_valid(&shape));
+    assert_eq!(selection.selected_count(&shape), Some(2));
+
+    let mut buffer = [0, 1, 2, 3, 4, 5, 6, 7];
+    selection.select_fill(&shape, &mut buffer, 40).unwrap();
+    assert_eq!(buffer, [0, 1, 40, 3, 4, 5, 40, 7]);
+
+    let mut starts = [0; 2];
+    let mut ends = [0; 2];
+    assert_eq!(
+        selection
+            .hyperslab_blocklist_into(&shape, &mut starts, &mut ends)
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(starts, [0, 2]);
+    assert_eq!(ends, [1, 2]);
+}
+
+#[test]
 fn test_selection_bounds_reject_coordinate_overflow() {
     let mut start = Vec::new();
     let mut end = Vec::new();

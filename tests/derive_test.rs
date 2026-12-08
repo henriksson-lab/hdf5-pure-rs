@@ -189,7 +189,7 @@ fn test_derive_compound_validates_enum_fields() {
 
 #[test]
 fn test_derive_padded_struct_rejects_typed_write_byte_view() {
-    let value = Point {
+    let mut value = Point {
         x: 1.0,
         y: 2.0,
         label: 42,
@@ -197,6 +197,17 @@ fn test_derive_padded_struct_rejects_typed_write_byte_view() {
     let err = hdf5_pure_rust::hl::types::slice_as_bytes_checked(std::slice::from_ref(&value))
         .unwrap_err();
     assert!(format!("{err}").contains("padding"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hdf5_pure_rust::hl::types::slice_as_bytes_mut(std::slice::from_mut(&mut value));
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
+#[should_panic(expected = "mutable byte views require a padding-free H5Type")]
+fn test_derive_enum_rejects_unchecked_mutable_byte_view() {
+    let mut value = Color::Red;
+    hdf5_pure_rust::hl::types::slice_as_bytes_mut(std::slice::from_mut(&mut value));
 }
 
 #[test]
@@ -218,11 +229,29 @@ fn test_derive_padded_struct_typed_write_roundtrips_without_padding_exposure() {
     }
 
     let file = File::open(&path).unwrap();
-    let values = file.dataset("points").unwrap().read::<Point>().unwrap();
+    let dataset = file.dataset("points").unwrap();
+    let values = dataset.read::<Point>().unwrap();
     assert_eq!(values.len(), 1);
     assert_eq!(values[0].x, expected.x);
     assert_eq!(values[0].y, expected.y);
     assert_eq!(values[0].label, expected.label);
+
+    let initial = Point {
+        x: 0.0,
+        y: 0.0,
+        label: 0,
+    };
+    let [mut full, mut selected, mut scalar] = [initial; 3];
+    dataset.read_into(std::slice::from_mut(&mut full)).unwrap();
+    dataset
+        .read_slice_into(0..1, std::slice::from_mut(&mut selected))
+        .unwrap();
+    dataset.read_scalar_into(&mut scalar).unwrap();
+    for observed in [full, selected, scalar] {
+        assert_eq!(observed.x, expected.x);
+        assert_eq!(observed.y, expected.y);
+        assert_eq!(observed.label, expected.label);
+    }
 }
 
 #[test]

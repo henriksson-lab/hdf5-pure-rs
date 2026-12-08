@@ -3,8 +3,11 @@ use std::io::{Seek, SeekFrom, Write};
 
 use crate::error::{Error, Result};
 use crate::format::btree_v2::BTreeV2Header;
+use crate::format::chunk_grid::chunk_skips_filters;
 use crate::format::messages::data_layout::{ChunkIndexType, LayoutClass};
-use crate::format::messages::filter_pipeline::{FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE};
+use crate::format::messages::filter_pipeline::{
+    FilterPipelineMessage, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
+};
 
 use super::MutableFile;
 
@@ -14,6 +17,27 @@ enum WritableChunkIndexKind {
     FixedArray,
     ExtensibleArray,
     BTreeV2,
+}
+
+enum ChunkWriteFilter {
+    Shuffle,
+    Deflate,
+    Fletcher32,
+}
+
+impl TryFrom<u16> for ChunkWriteFilter {
+    type Error = Error;
+
+    fn try_from(filter_id: u16) -> Result<Self> {
+        match filter_id {
+            FILTER_SHUFFLE => Ok(Self::Shuffle),
+            FILTER_DEFLATE => Ok(Self::Deflate),
+            FILTER_FLETCHER32 => Ok(Self::Fletcher32),
+            other => Err(Error::Unsupported(format!(
+                "write_chunk cannot encode filter {other}"
+            ))),
+        }
+    }
 }
 
 impl MutableFile {
@@ -27,15 +51,38 @@ impl MutableFile {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> Result<()> {
+        self.write_chunk_with_storage_extent(dataset_path, chunk_coords, data, None, &[])
+    }
+
+    /// Encode a chunk for the target extent before publishing it.
+    pub(super) fn write_chunk_for_storage_extent(
+        &mut self,
+        dataset_path: &str,
+        chunk_coords: &[u64],
+        data: &[u8],
+        storage_dims: &[u64],
+        fill_heaps: &[u8],
+    ) -> Result<()> {
+        self.write_chunk_with_storage_extent(
+            dataset_path,
+            chunk_coords,
+            data,
+            Some(storage_dims),
+            fill_heaps,
+        )
+    }
+
+    fn write_chunk_with_storage_extent(
+        &mut self,
+        dataset_path: &str,
+        chunk_coords: &[u64],
+        data: &[u8],
+        storage_dims: Option<&[u64]>,
+        fill_heaps: &[u8],
+    ) -> Result<()> {
         let ds = self.dataset(dataset_path)?;
         let info = ds.info()?;
         let index_kind = Self::writable_chunk_index_kind(&info);
-        if self.superblock.base_addr != 0 && index_kind != WritableChunkIndexKind::BTreeV1 {
-            return Err(Error::Unsupported(
-                "write_chunk supports userblock files only for v1 B-tree chunk indexes".into(),
-            ));
-        }
-
         if info.layout.layout_class != LayoutClass::Chunked {
             return Err(Error::InvalidFormat(
                 "write_chunk only supports chunked datasets".into(),
@@ -56,31 +103,82 @@ impl MutableFile {
         }
 
         let chunk_data_dims = Self::chunk_data_dims(&info)?;
-        Self::validate_chunk_coords(chunk_coords, &info.dataspace.dims, chunk_data_dims)?;
+        let allocating_extent = storage_dims.is_some()
+            && chunk_coords
+                .iter()
+                .zip(&info.dataspace.dims)
+                .any(|(start, extent)| start >= extent);
+        Self::validate_chunk_coords(
+            chunk_coords,
+            storage_dims.unwrap_or(&info.dataspace.dims),
+            chunk_data_dims,
+        )?;
 
         let element_size = Self::u64_to_usize(u64::from(info.datatype.size), "datatype size")?;
         let expected_len = Self::expected_chunk_len(chunk_data_dims, element_size)?;
         Self::validate_chunk_write_len(data.len(), expected_len)?;
-        let filtered = Self::encode_chunk_write_data(&info, data, element_size)?;
+        let chunk_data = if chunk_skips_filters(
+            info.layout.chunk_flags,
+            storage_dims.unwrap_or(&info.dataspace.dims),
+            chunk_data_dims,
+            chunk_coords,
+        ) {
+            Cow::Borrowed(data)
+        } else {
+            Self::encode_chunk_write_data(&info, data, element_size)?
+        };
 
         let index_addr = info
             .layout
             .chunk_index_addr
             .ok_or_else(|| Error::InvalidFormat("chunked dataset missing B-tree address".into()))?;
 
-        self.validate_chunk_index_rewrite(
-            index_kind,
-            index_addr,
-            &info,
-            chunk_coords,
-            chunk_data_dims,
-            expected_len,
-        )?;
+        match index_kind {
+            WritableChunkIndexKind::BTreeV1 => {
+                self.validate_btree_v1_chunk_mutation(index_addr, chunk_coords)?;
+            }
+            WritableChunkIndexKind::FixedArray => self.validate_fixed_array_chunk_index(
+                index_addr,
+                ds.addr(),
+                &info,
+                chunk_coords,
+                chunk_data_dims,
+                expected_len,
+            )?,
+            WritableChunkIndexKind::ExtensibleArray => self.validate_extensible_array_chunk_write(
+                index_addr,
+                &info,
+                chunk_coords,
+                chunk_data_dims,
+                expected_len,
+                allocating_extent,
+            )?,
+            WritableChunkIndexKind::BTreeV2 => self.validate_btree_v2_chunk_index(
+                index_addr,
+                &info,
+                chunk_coords.len(),
+                expected_len,
+            )?,
+        }
 
-        let chunk_physical_addr = self.write_handle.seek(SeekFrom::End(0))?;
-        let chunk_addr =
-            self.logical_addr_from_physical(chunk_physical_addr, "appended chunk address")?;
-        self.write_handle.write_all(&filtered)?;
+        let chunk_size = Self::usize_to_u64(chunk_data.len(), "stored chunk size")?;
+        let mut encoded = [0; 8];
+        if index_kind == WritableChunkIndexKind::BTreeV1 {
+            Self::encode_uint_le_into(chunk_size, &mut encoded, 4, "v1 B-tree chunk size")?;
+        } else if info
+            .filter_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| !pipeline.filters.is_empty())
+        {
+            let size_width = Self::filtered_chunk_size_len(
+                info.layout.version,
+                expected_len,
+                self.superblock.sizeof_size,
+            );
+            Self::encode_uint_le_into(chunk_size, &mut encoded, size_width, "stored chunk size")?;
+        }
+
+        let chunk_addr = self.append_chunk_storage(&chunk_data, fill_heaps, chunk_size)?;
         self.rewrite_chunk_index(
             index_kind,
             index_addr,
@@ -88,20 +186,53 @@ impl MutableFile {
             &info,
             chunk_coords,
             chunk_data_dims,
-            Self::usize_to_u64(filtered.len(), "filtered chunk size")?,
+            chunk_size,
             chunk_addr,
             expected_len,
             element_size,
+            allocating_extent,
         )?;
-        let physical_eof = self.write_handle.seek(SeekFrom::End(0))?;
-        let logical_eof = physical_eof
-            .checked_sub(self.superblock.base_addr)
-            .ok_or_else(|| Error::InvalidFormat("file EOF is before HDF5 base address".into()))?;
-        self.rewrite_superblock_eof(logical_eof)?;
+        self.rewrite_superblock_eof()?;
         self.write_handle.flush()?;
         self.reopen_reader()?;
 
         Ok(())
+    }
+
+    pub(super) fn append_chunk_storage(
+        &mut self,
+        chunk_data: &[u8],
+        fill_heaps: &[u8],
+        chunk_size: u64,
+    ) -> Result<u64> {
+        let chunk_physical_addr = self
+            .write_handle
+            .seek(SeekFrom::End(0))?
+            .checked_add(Self::usize_to_u64(
+                fill_heaps.len(),
+                "fill heap payload size",
+            )?)
+            .ok_or_else(|| Error::InvalidFormat("appended chunk address overflow".into()))?;
+        let chunk_addr =
+            self.logical_addr_from_physical(chunk_physical_addr, "appended chunk address")?;
+        let eof = chunk_physical_addr
+            .checked_add(chunk_size)
+            .ok_or_else(|| Error::InvalidFormat("appended chunk end address overflow".into()))?;
+        let mut encoded = [0; 8];
+        let encoded_eof = Self::encode_uint_le_into(
+            eof,
+            &mut encoded,
+            usize::from(self.superblock.sizeof_addr),
+            "appended chunk end address",
+        )?;
+        if encoded_eof.iter().all(|&byte| byte == u8::MAX) {
+            return Err(Error::InvalidFormat(
+                "appended chunk end address exceeds file address range".into(),
+            ));
+        }
+        self.write_handle.write_all(fill_heaps)?;
+        self.write_handle.write_all(chunk_data)?;
+        Ok(chunk_addr)
     }
 
     pub(super) fn chunk_data_dims(info: &crate::hl::dataset::DatasetInfo) -> Result<&[u64]> {
@@ -162,7 +293,10 @@ impl MutableFile {
         Ok(())
     }
 
-    fn expected_chunk_len(chunk_data_dims: &[u64], element_size: usize) -> Result<usize> {
+    pub(super) fn expected_chunk_len(
+        chunk_data_dims: &[u64],
+        element_size: usize,
+    ) -> Result<usize> {
         let chunk_elements = chunk_data_dims.iter().try_fold(1usize, |acc, &dim| {
             let dim = Self::u64_to_usize(dim, "chunk dimension")?;
             acc.checked_mul(dim)
@@ -182,7 +316,7 @@ impl MutableFile {
         Ok(())
     }
 
-    fn encode_chunk_write_data<'a>(
+    pub(super) fn encode_chunk_write_data<'a>(
         info: &crate::hl::dataset::DatasetInfo,
         data: &'a [u8],
         element_size: usize,
@@ -191,8 +325,8 @@ impl MutableFile {
         let mut filter_buf = Vec::new();
         if let Some(ref pipeline) = info.filter_pipeline {
             for filter in &pipeline.filters {
-                match filter.id {
-                    FILTER_SHUFFLE => {
+                match ChunkWriteFilter::try_from(filter.id)? {
+                    ChunkWriteFilter::Shuffle => {
                         filter_buf.clear();
                         filter_buf.resize(filtered.len(), 0);
                         crate::filters::shuffle::shuffle_into(
@@ -202,7 +336,7 @@ impl MutableFile {
                         )?;
                         Self::replace_encoded_filter_buffer(&mut filtered, &mut filter_buf);
                     }
-                    FILTER_DEFLATE => {
+                    ChunkWriteFilter::Deflate => {
                         let level = filter.client_data.first().copied().unwrap_or(6);
                         filter_buf.clear();
                         crate::filters::deflate::compress_into(
@@ -212,18 +346,20 @@ impl MutableFile {
                         )?;
                         Self::replace_encoded_filter_buffer(&mut filtered, &mut filter_buf);
                     }
-                    FILTER_FLETCHER32 => {
+                    ChunkWriteFilter::Fletcher32 => {
                         crate::filters::fletcher32::append_checksum_in_place(filtered.to_mut())?;
-                    }
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "write_chunk cannot encode filter {other}"
-                        )));
                     }
                 }
             }
         }
         Ok(filtered)
+    }
+
+    pub(super) fn validate_chunk_write_filters(pipeline: &FilterPipelineMessage) -> Result<()> {
+        for filter in &pipeline.filters {
+            ChunkWriteFilter::try_from(filter.id)?;
+        }
+        Ok(())
     }
 
     fn replace_encoded_filter_buffer<'a>(filtered: &mut Cow<'a, [u8]>, filter_buf: &mut Vec<u8>) {
@@ -234,48 +370,7 @@ impl MutableFile {
         }
     }
 
-    fn validate_chunk_index_rewrite(
-        &mut self,
-        index_kind: WritableChunkIndexKind,
-        index_addr: u64,
-        info: &crate::hl::dataset::DatasetInfo,
-        chunk_coords: &[u64],
-        chunk_data_dims: &[u64],
-        unfiltered_chunk_bytes: usize,
-    ) -> Result<()> {
-        match index_kind {
-            WritableChunkIndexKind::FixedArray | WritableChunkIndexKind::ExtensibleArray => {
-                Self::linear_chunk_index(chunk_coords, &info.dataspace.dims, chunk_data_dims)?;
-                Ok(())
-            }
-            WritableChunkIndexKind::BTreeV1 => self.validate_btree_v1_chunk_index(index_addr),
-            WritableChunkIndexKind::BTreeV2 => self.validate_btree_v2_chunk_index(
-                index_addr,
-                info,
-                chunk_coords.len(),
-                unfiltered_chunk_bytes,
-            ),
-        }
-    }
-
-    fn validate_btree_v1_chunk_index(&mut self, btree_addr: u64) -> Result<()> {
-        let mut guard = self.inner.lock();
-        guard.reader.seek(btree_addr)?;
-        let mut magic = [0u8; 4];
-        guard.reader.read_bytes_into(&mut magic)?;
-        if magic != [b'T', b'R', b'E', b'E'] {
-            return Err(Error::InvalidFormat("invalid chunk B-tree magic".into()));
-        }
-        let node_type = guard.reader.read_u8()?;
-        if node_type != 1 {
-            return Err(Error::InvalidFormat(format!(
-                "expected raw-data chunk B-tree, got type {node_type}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn validate_btree_v2_chunk_index(
+    pub(super) fn validate_btree_v2_chunk_index(
         &mut self,
         index_addr: u64,
         info: &crate::hl::dataset::DatasetInfo,
@@ -355,6 +450,7 @@ impl MutableFile {
         chunk_addr: u64,
         expected_len: usize,
         element_size: usize,
+        allocating_extent: bool,
     ) -> Result<()> {
         match index_kind {
             WritableChunkIndexKind::FixedArray => self.rewrite_fixed_array_chunk(
@@ -375,6 +471,7 @@ impl MutableFile {
                 filtered_len,
                 chunk_addr,
                 expected_len,
+                allocating_extent,
             ),
             WritableChunkIndexKind::BTreeV2 => self.rewrite_btree_v2_chunk(
                 index_addr,
@@ -412,7 +509,7 @@ mod tests {
 
     #[test]
     fn expected_chunk_len_rejects_element_count_overflow() {
-        let err = MutableFile::expected_chunk_len(&[u64::MAX, 2], 1).unwrap_err();
+        let err = MutableFile::expected_chunk_len(&[usize::MAX as u64, 2], 1).unwrap_err();
         assert!(
             err.to_string().contains("chunk element count"),
             "unexpected error: {err}"

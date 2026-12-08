@@ -488,12 +488,17 @@ mod tests {
         assert!(Reference::decode_ref(&trailing).is_err());
         assert!(Reference::decode_token_region_compat_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 1]).is_err());
         assert!(Reference::decode_region_slice(&u64::MAX.to_le_bytes()).is_err());
-        let mut declared_over_4g = (4u64 * 1024 * 1024 * 1024 + 1).to_le_bytes().to_vec();
+        let declared_len = (1_u64 << 32) + 1;
+        let mut declared_over_4g = declared_len.to_le_bytes().to_vec();
         declared_over_4g.extend_from_slice(&[1, 2, 3]);
         let err = Reference::decode_region_slice(&declared_over_4g).unwrap_err();
+        let expected = if usize::try_from(declared_len).is_ok() {
+            "reference region payload has invalid length"
+        } else {
+            "reference region length exceeds usize"
+        };
         assert!(
-            err.to_string()
-                .contains("reference region payload has invalid length"),
+            err.to_string().contains(expected),
             "unexpected error: {err}"
         );
         assert_eq!(r.open_attr_api_common(), 8);

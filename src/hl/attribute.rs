@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -14,12 +14,15 @@ use crate::format::fractal_heap::{FractalHeapHeader, FractalHeapManagedObjectCac
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::attribute_info::AttributeInfoMessage;
 use crate::format::messages::dataspace::{DataspaceMessage, DataspaceType};
-use crate::format::messages::datatype::DatatypeClass;
-use crate::format::messages::datatype::DatatypeMessage;
-use crate::format::object_header::{self, ObjectHeader};
+use crate::format::messages::datatype::{ByteOrder, DatatypeClass, DatatypeMessage};
+use crate::format::object_header::{
+    self, resolve_shared_payload, resolve_sohm_payload, ObjectHeader, RawMessage, MSG_ATTRIBUTE,
+    MSG_FLAG_SHARED,
+};
 use crate::hl::dataspace::Dataspace;
 use crate::hl::datatype::Datatype;
 use crate::hl::file::{register_open_object, unregister_open_object, FileInner, OpenObjectKind};
+use crate::io::reader::HdfReader;
 
 /// An HDF5 attribute, parsed from an object header.
 pub struct Attribute {
@@ -99,14 +102,16 @@ impl AttributeTable {
     }
 }
 
-/// Build a default in-memory `AttributeMessage` for `name` whose payload is
-/// `data`, using a fixed-point datatype sized to fit the bytes and a scalar
-/// or 1-D simple dataspace depending on whether the data is empty.
+/// Describe raw bytes as unsigned eight-bit elements, with a null dataspace
+/// for an empty payload.
 fn default_attribute_message(name: &str, data: Vec<u8>) -> Result<AttributeMessage> {
-    let data_len_u32 = u32::try_from(data.len().max(1))
-        .map_err(|_| Error::InvalidFormat("attribute data length exceeds u32".into()))?;
-    let data_len_u64 = u64::try_from(data.len())
+    let data_len = u64::try_from(data.len())
         .map_err(|_| Error::InvalidFormat("attribute data length exceeds u64".into()))?;
+    let (space_type, dims) = if data.is_empty() {
+        (DataspaceType::Null, Vec::new())
+    } else {
+        (DataspaceType::Simple, vec![data_len])
+    };
     Ok(AttributeMessage {
         version: 3,
         name: name.to_string(),
@@ -115,22 +120,14 @@ fn default_attribute_message(name: &str, data: Vec<u8>) -> Result<AttributeMessa
             version: 1,
             class: DatatypeClass::FixedPoint,
             class_bits: [0, 0, 0],
-            size: data_len_u32,
-            properties: vec![0, 0, 0, 0],
+            size: 1,
+            properties: vec![0, 0, 8, 0],
         },
         dataspace: DataspaceMessage {
             version: 2,
-            space_type: if data.is_empty() {
-                DataspaceType::Scalar
-            } else {
-                DataspaceType::Simple
-            },
-            ndims: if data.is_empty() { 0 } else { 1 },
-            dims: if data.is_empty() {
-                Vec::new()
-            } else {
-                vec![data_len_u64]
-            },
+            space_type,
+            ndims: u8::from(!dims.is_empty()),
+            dims,
             max_dims: None,
         },
         data,
@@ -182,8 +179,8 @@ pub fn H5A__create(table: &mut AttributeTable, attr: AttributeMessage) -> Result
     Ok(())
 }
 
-/// Create an attribute on an object by name, using a default datatype and
-/// dataspace derived from the data payload. Mirrors `H5A__create_by_name`.
+/// Create a named in-memory attribute from raw bytes using an unsigned-byte
+/// datatype and a null dataspace when the payload is empty.
 #[allow(non_snake_case)]
 pub fn H5A__create_by_name(table: &mut AttributeTable, name: &str, data: Vec<u8>) -> Result<()> {
     H5A__create(table, default_attribute_message(name, data)?)
@@ -358,12 +355,28 @@ pub fn H5A__read_into(entry: &AttributeTableEntry, out: &mut [u8]) -> Result<()>
     Ok(())
 }
 
-/// Replace an attribute's data bytes with `data`. Mirrors `H5A__write` /
-/// `H5Awrite`.
+/// Replace the declared value bytes or the existing raw span, including any
+/// alignment bytes. An incompatible length leaves the attribute unchanged.
 #[allow(non_snake_case)]
 pub fn H5A__write(entry: &mut AttributeTableEntry, data: &[u8]) {
-    entry.attr.data.clear();
-    entry.attr.data.extend_from_slice(data);
+    let _ = write_attribute_bytes(entry, data);
+}
+
+fn write_attribute_bytes(entry: &mut AttributeTableEntry, data: &[u8]) -> Result<()> {
+    let value_size = entry.attr.data_size()?;
+    let raw = &mut entry.attr.data;
+    if data.len() < value_size || (data.len() != value_size && data.len() != raw.len()) {
+        return Err(Error::InvalidFormat(format!(
+            "attribute '{}' cannot be written with {} bytes (declared value size is {value_size})",
+            entry.attr.name,
+            data.len()
+        )));
+    }
+    if raw.len() < data.len() {
+        raw.resize(data.len(), 0);
+    }
+    raw[..data.len()].copy_from_slice(data);
+    Ok(())
 }
 
 /// Borrow an attribute table entry where ownership is not required.
@@ -722,11 +735,40 @@ pub fn H5A__dense_write_bt2_cb_bytes(entry: &AttributeTableEntry) -> &[u8] {
     H5A__dense_btree2_name_encode_bytes(entry)
 }
 
-/// Modify an existing attribute stored in dense form. Mirrors
-/// `H5A__dense_write`.
+/// Update the value of an existing dense attribute, preserving its datatype,
+/// dataspace and table entry metadata. Mirrors `H5A__dense_write`.
 #[allow(non_snake_case)]
 pub fn H5A__dense_write(table: &mut AttributeTable, attr: AttributeMessage) -> Result<()> {
-    H5A__dense_insert(table, attr)
+    table.ensure_open()?;
+    let index = table
+        .find_index(&attr.name)
+        .ok_or_else(|| Error::InvalidFormat(format!("attribute '{}' not found", attr.name)))?;
+    let entry = &mut table.attrs[index];
+    let current_type = &entry.attr.datatype;
+    let new_type = &attr.datatype;
+    if current_type.class != new_type.class
+        || current_type.size != new_type.size
+        || current_type.class_bits != new_type.class_bits
+        || current_type.properties != new_type.properties
+    {
+        return Err(Error::InvalidFormat(format!(
+            "replacement datatype differs for attribute '{}'",
+            attr.name
+        )));
+    }
+
+    let current_space = &entry.attr.dataspace;
+    let new_space = &attr.dataspace;
+    if current_space.space_type != new_space.space_type
+        || current_space.ndims != new_space.ndims
+        || current_space.dims != new_space.dims
+    {
+        return Err(Error::InvalidFormat(format!(
+            "replacement dataspace differs for attribute '{}'",
+            attr.name
+        )));
+    }
+    write_attribute_bytes(entry, &attr.data)
 }
 
 /// Fractal-heap callback that borrows the attribute entry.
@@ -996,6 +1038,17 @@ impl Attribute {
         Ok(())
     }
 
+    fn typed_data(&self) -> Result<&[u8]> {
+        // Object-header alignment can leave bytes after the declared value.
+        // Raw access retains them, while typed reads use the dataspace size.
+        checked_window(
+            &self.msg.data,
+            0,
+            self.msg.data_size()?,
+            "attribute typed data",
+        )
+    }
+
     /// Get the datatype size in bytes.
     pub fn element_size(&self) -> usize {
         match usize::try_from(self.msg.datatype.size) {
@@ -1041,19 +1094,12 @@ impl Attribute {
 
     /// Try to read the attribute as a single f64 scalar.
     pub fn read_scalar_f64(&self) -> Option<f64> {
-        let bytes = checked_window(&self.msg.data, 0, 8, "attribute f64 scalar").ok()?;
-        Some(f64::from_le_bytes(bytes.try_into().ok()?))
+        self.read_scalar::<f64>().ok()
     }
 
     /// Try to read the attribute as a single i64 scalar.
     pub fn read_scalar_i64(&self) -> Option<i64> {
-        if let Ok(bytes) = checked_window(&self.msg.data, 0, 8, "attribute i64 scalar") {
-            Some(i64::from_le_bytes(bytes.try_into().ok()?))
-        } else if let Ok(bytes) = checked_window(&self.msg.data, 0, 4, "attribute i32 scalar") {
-            Some(i64::from(i32::from_le_bytes(bytes.try_into().ok()?)))
-        } else {
-            None
-        }
+        self.read_scalar::<i64>().ok()
     }
 
     /// Read a scalar FALSE/TRUE enum attribute as a Rust boolean.
@@ -1064,31 +1110,58 @@ impl Attribute {
                 self.msg.name
             )));
         }
+        let elem_size = self.element_size();
+        let base = self.msg.datatype.enum_base()?;
+        let packed = base.bit_offset().unwrap_or(0) != 0
+            || base
+                .precision()
+                .is_some_and(|precision| usize::from(precision) != elem_size.saturating_mul(8));
         let false_value = self.msg.datatype.enum_valueof("FALSE")?;
         let true_value = self.msg.datatype.enum_valueof("TRUE")?;
-        if false_value != Some(0) || true_value.is_none() {
+        let false_is_zero = match false_value {
+            Some(0) => true,
+            Some(stored) if packed && (1..=8).contains(&elem_size) => {
+                // Enum member metadata retains its on-disk representation.
+                // Recover the base type's bytes before interpreting the label.
+                let conversion = crate::hl::conversion::ReadConversion::for_dataset::<u64>(&base)?;
+                let logical = if base.byte_order() == Some(ByteOrder::BigEndian) {
+                    conversion
+                        .bytes_to_scalar_from_slice::<u64>(&stored.to_be_bytes()[8 - elem_size..])?
+                } else {
+                    conversion
+                        .bytes_to_scalar_from_slice::<u64>(&stored.to_le_bytes()[..elem_size])?
+                };
+                logical == 0
+            }
+            _ => false,
+        };
+        if !false_is_zero || true_value.is_none() {
             return Err(Error::Unsupported(format!(
                 "attribute '{}' is not a FALSE/TRUE enum attribute",
                 self.msg.name
             )));
         }
 
-        let elem_size = self.element_size();
         if elem_size == 0 {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' has zero-sized enum datatype",
                 self.msg.name
             )));
         }
-        if self.msg.data.len() != elem_size {
+        let data = self.typed_data()?;
+        if data.len() != elem_size {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' boolean scalar has {} bytes, expected {elem_size}",
                 self.msg.name,
-                self.msg.data.len()
+                data.len()
             )));
         }
 
-        Ok(self.msg.data.iter().any(|&byte| byte != 0))
+        if packed {
+            Ok(self.read_scalar::<u128>()? != 0)
+        } else {
+            Ok(data.iter().any(|&byte| byte != 0))
+        }
     }
 
     /// Read the attribute value as a typed Vec.
@@ -1099,6 +1172,7 @@ impl Attribute {
     fn read_vec<T: crate::hl::types::H5Type>(&self) -> crate::Result<Vec<T>> {
         let conversion =
             crate::hl::conversion::ReadConversion::for_dataset::<T>(&self.msg.datatype)?;
+        let data = self.typed_data()?;
         let elem_size = self.element_size();
         let count = if elem_size == 0 {
             return Err(Error::InvalidFormat(format!(
@@ -1106,23 +1180,23 @@ impl Attribute {
                 self.msg.name
             )));
         } else {
-            self.msg.data.len() / elem_size
+            data.len() / elem_size
         };
-        if !self.msg.data.len().is_multiple_of(elem_size) {
+        if !data.len().is_multiple_of(elem_size) {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' data length {} is not a multiple of element size {}",
                 self.msg.name,
-                self.msg.data.len(),
+                data.len(),
                 elem_size
             )));
         }
 
         if conversion.is_same_size_bytes() {
             let mut values = Vec::<T>::with_capacity(count);
-            let raw_out = unsafe {
-                std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, self.msg.data.len())
-            };
-            raw_out.copy_from_slice(&self.msg.data);
+            let raw_out = crate::hl::types::initialized_spare_bytes(
+                &mut values.spare_capacity_mut()[..count],
+            );
+            raw_out.copy_from_slice(data);
             conversion.convert_bytes_in_place(raw_out);
             T::validate_byte_slice(raw_out)?;
             unsafe {
@@ -1132,7 +1206,7 @@ impl Attribute {
         }
 
         let mut values = Vec::with_capacity(count);
-        for chunk in self.msg.data.chunks_exact(elem_size) {
+        for chunk in data.chunks_exact(elem_size) {
             values.push(conversion.bytes_to_scalar_from_slice(chunk)?);
         }
         Ok(values)
@@ -1142,6 +1216,7 @@ impl Attribute {
     pub fn read_into<T: crate::hl::types::H5Type>(&self, out: &mut [T]) -> crate::Result<()> {
         let conversion =
             crate::hl::conversion::ReadConversion::for_dataset::<T>(&self.msg.datatype)?;
+        let data = self.typed_data()?;
         let elem_size = self.element_size();
         let count = if elem_size == 0 {
             return Err(Error::InvalidFormat(format!(
@@ -1149,13 +1224,13 @@ impl Attribute {
                 self.msg.name
             )));
         } else {
-            self.msg.data.len() / elem_size
+            data.len() / elem_size
         };
-        if !self.msg.data.len().is_multiple_of(elem_size) {
+        if !data.len().is_multiple_of(elem_size) {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' data length {} is not a multiple of element size {}",
                 self.msg.name,
-                self.msg.data.len(),
+                data.len(),
                 elem_size
             )));
         }
@@ -1166,47 +1241,15 @@ impl Attribute {
             )));
         }
 
-        if conversion.is_same_size_bytes() && !T::requires_validation() {
-            let raw_out = crate::hl::types::slice_as_bytes_mut(out);
-            raw_out.copy_from_slice(&self.msg.data);
-            conversion.convert_bytes_in_place(raw_out);
-            return Ok(());
-        }
-
-        if conversion.is_same_size_bytes() {
-            let mut raw = self.msg.data.clone();
-            conversion.convert_bytes_in_place(&mut raw);
-            T::validate_byte_slice(&raw)?;
-            let raw_out = crate::hl::types::slice_as_bytes_mut(out);
-            raw_out.copy_from_slice(&raw);
-            return Ok(());
-        }
-
-        conversion.bytes_into_slice(&self.msg.data, out)
+        conversion.bytes_into_slice(data, out)
     }
 
     /// Read the attribute as a typed scalar.
     pub fn read_scalar<T: crate::hl::types::H5Type>(&self) -> crate::Result<T> {
         let conversion =
             crate::hl::conversion::ReadConversion::for_dataset::<T>(&self.msg.datatype)?;
-        if conversion.is_same_size_bytes()
-            && !T::requires_validation()
-            && self.msg.data.len() == T::type_size()
-        {
-            let mut value = std::mem::MaybeUninit::<T>::uninit();
-            let raw_out = unsafe {
-                std::slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, T::type_size())
-            };
-            raw_out.copy_from_slice(&self.msg.data);
-            conversion.convert_bytes_in_place(raw_out);
-            return Ok(unsafe { value.assume_init() });
-        }
-        if conversion.is_same_size_bytes() && self.msg.data.len() == T::type_size() {
-            let mut raw = self.msg.data.clone();
-            conversion.convert_bytes_in_place(&mut raw);
-            return crate::hl::types::bytes_to_vec::<T>(raw).map(|mut values| values.remove(0));
-        }
-        conversion.bytes_to_scalar_from_slice(&self.msg.data)
+        let data = self.typed_data()?;
+        conversion.bytes_to_scalar_from_slice(data)
     }
 
     /// Read the attribute as a string (for fixed-length string attributes).
@@ -1239,16 +1282,17 @@ impl Attribute {
                 self.msg.name
             )));
         }
-        if !self.msg.data.len().is_multiple_of(elem_size) {
+        let data = self.typed_data()?;
+        if !data.len().is_multiple_of(elem_size) {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' string data length {} is not a multiple of element size {}",
                 self.msg.name,
-                self.msg.data.len(),
+                data.len(),
                 elem_size
             )));
         }
 
-        let Some(chunk) = self.msg.data.chunks_exact(elem_size).next() else {
+        let Some(chunk) = data.chunks_exact(elem_size).next() else {
             return Ok(Cow::Borrowed(""));
         };
         let padding = self.msg.datatype.string_padding().unwrap_or(1);
@@ -1305,17 +1349,18 @@ impl Attribute {
                 self.msg.name
             )));
         }
-        if !self.msg.data.len().is_multiple_of(elem_size) {
+        let data = self.typed_data()?;
+        if !data.len().is_multiple_of(elem_size) {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' string data length {} is not a multiple of element size {}",
                 self.msg.name,
-                self.msg.data.len(),
+                data.len(),
                 elem_size
             )));
         }
 
         let padding = self.msg.datatype.string_padding().unwrap_or(1);
-        for chunk in self.msg.data.chunks_exact(elem_size) {
+        for chunk in data.chunks_exact(elem_size) {
             visitor(decode_fixed_string_slice_with_padding(chunk, padding)?)?;
         }
         Ok(())
@@ -1333,29 +1378,25 @@ impl Attribute {
                 self.msg.name
             ))
         })?;
-        let mut guard = inner.lock();
-        let sizeof_addr = usize::from(guard.superblock.sizeof_addr);
-        if sizeof_addr > 8 {
-            return Err(Error::Unsupported(format!(
-                "attribute '{}' variable-length descriptor address width {sizeof_addr} exceeds 64-bit support",
-                self.msg.name
-            )));
-        }
+        let file_addr_width = usize::from(inner.lock().superblock.sizeof_addr);
+        let sizeof_addr =
+            crate::hl::value::vlen_string_address_width(file_addr_width, self.element_size())?;
         let ref_size = 4usize
             .checked_add(sizeof_addr)
             .and_then(|v| v.checked_add(4))
             .ok_or_else(|| Error::InvalidFormat("vlen string reference size overflow".into()))?;
-        if !self.msg.data.len().is_multiple_of(ref_size) {
+        let descriptors = self.typed_data()?;
+        if !descriptors.len().is_multiple_of(ref_size) {
             return Err(Error::InvalidFormat(format!(
                 "attribute '{}' vlen string data length {} is not a multiple of reference size {}",
                 self.msg.name,
-                self.msg.data.len(),
+                descriptors.len(),
                 ref_size
             )));
         }
 
         let mut heap_cache = crate::format::global_heap::GlobalHeapObjectCache::new();
-        for chunk in self.msg.data.chunks_exact(ref_size) {
+        for chunk in descriptors.chunks_exact(ref_size) {
             let (seq_len, addr, index) = decode_vlen_string_ref(chunk, sizeof_addr)?;
 
             if addr == 0 || crate::io::reader::is_undef_addr(addr) {
@@ -1367,21 +1408,22 @@ impl Attribute {
                 collection_addr: addr,
                 object_index: index,
             };
-            heap_cache.visit_object(&mut guard.reader, &gh_ref, |data| {
-                if seq_len > data.len() {
-                    return Err(Error::InvalidFormat(format!(
-                        "attribute '{}' vlen string payload too short: expected {} bytes, got {}",
-                        self.msg.name,
-                        seq_len,
-                        data.len()
-                    )));
-                }
-                let bytes = &data[..seq_len];
-                visitor(decode_utf8_string_slice(
-                    bytes,
-                    "attribute vlen string payload",
-                )?)
+            let data = {
+                let mut guard = inner.lock();
+                heap_cache.read_object_bytes(&mut guard.reader, &gh_ref)?
+            };
+            let bytes = data.get(..seq_len).ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "attribute '{}' vlen string payload too short: expected {} bytes, got {}",
+                    self.msg.name,
+                    seq_len,
+                    data.len()
+                ))
             })?;
+            visitor(decode_utf8_string_slice(
+                bytes,
+                "attribute vlen string payload",
+            )?)?;
         }
         Ok(())
     }
@@ -1446,8 +1488,6 @@ fn read_u16_le_at(data: &[u8], pos: usize, context: &str) -> Result<u16> {
     Ok(u16::from_le_bytes(bytes))
 }
 
-/// Decode a fixed-length string element, stopping at the first NUL byte
-/// and (for `padding == 2`, i.e. space-padded) trimming trailing whitespace.
 #[cfg(test)]
 fn decode_fixed_string_with_padding(bytes: &[u8], padding: u8) -> Result<String> {
     Ok(decode_fixed_string_slice_with_padding(bytes, padding)?.to_string())
@@ -1455,11 +1495,7 @@ fn decode_fixed_string_with_padding(bytes: &[u8], padding: u8) -> Result<String>
 
 /// Decode a fixed-length string element as a borrowed `str`.
 fn decode_fixed_string_slice_with_padding(bytes: &[u8], padding: u8) -> Result<&str> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let bytes = &bytes[..end];
-    let s = std::str::from_utf8(bytes)
-        .map_err(|_| Error::InvalidFormat("attribute fixed string payload is not UTF-8".into()))?;
-    Ok(if padding == 2 { s.trim_end() } else { s })
+    crate::hl::value::decode_fixed_string(bytes, padding, "attribute fixed string payload")
 }
 
 /// Decode `bytes` as borrowed UTF-8 and trim trailing NUL bytes.
@@ -1578,75 +1614,114 @@ fn collect_attributes_into_impl(
     addr: u64,
     out: &mut Vec<Attribute>,
 ) -> Result<()> {
-    let (oh, sizeof_addr) = {
+    visit_decoded_attributes(inner, addr, |message, order| {
+        out.push(Attribute::from_message(message, order, inner));
+        Ok(())
+    })
+}
+
+pub(crate) fn visit_decoded_attributes(
+    inner: &Arc<Mutex<FileInner<BufReader<fs::File>>>>,
+    addr: u64,
+    mut visitor: impl FnMut(AttributeMessage, Option<u64>) -> Result<()>,
+) -> Result<()> {
+    visit_encoded_attributes(inner, addr, |raw, order| {
+        let attr = decode_attribute_in_file(&mut inner.lock().reader, raw);
+        match attr {
+            Ok(attr) => visitor(attr, order),
+            Err(err) => {
+                eprintln!("Warning: failed to decode attribute: {err}");
+                Ok(())
+            }
+        }
+    })
+}
+
+fn visit_encoded_attributes(
+    inner: &Arc<Mutex<FileInner<BufReader<fs::File>>>>,
+    addr: u64,
+    mut visitor: impl FnMut(&[u8], Option<u64>) -> Result<()>,
+) -> Result<()> {
+    let (header, sizeof_addr) = {
         let mut guard = inner.lock();
-        let oh = ObjectHeader::read_at(&mut guard.reader, addr)?;
-        (oh, guard.superblock.sizeof_addr)
+        let header = ObjectHeader::read_at(&mut guard.reader, addr)?;
+        (header, guard.superblock.sizeof_addr)
     };
-
-    for msg in &oh.messages {
-        if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            match AttributeMessage::decode(&msg.data) {
-                Ok(attr_msg) => out.push(Attribute::from_message(
-                    attr_msg,
-                    msg.creation_index.map(u64::from),
-                    inner,
-                )),
-                Err(e) => {
-                    // Skip malformed attributes
-                    eprintln!("Warning: failed to decode attribute: {e}");
-                }
+    for msg in &header.messages {
+        if msg.msg_type == MSG_ATTRIBUTE {
+            let raw = compact_attribute_payload(&mut inner.lock().reader, msg);
+            match raw {
+                Ok(raw) => visitor(&raw, msg.creation_index.map(u64::from))?,
+                Err(err) => eprintln!("Warning: failed to read attribute: {err}"),
             }
         }
     }
 
-    for msg in &oh.messages {
-        if msg.msg_type == object_header::MSG_ATTR_INFO {
-            let attr_info = AttributeInfoMessage::decode(&msg.data, sizeof_addr)?;
-            if attr_info.has_dense_storage() {
-                let (heap, heap_refs) = {
-                    let mut guard = inner.lock();
-                    let heap =
-                        FractalHeapHeader::read_at(&mut guard.reader, attr_info.fractal_heap_addr)?;
-                    let heap_id_len = usize::from(heap.heap_id_len);
-                    let mut heap_refs = Vec::new();
-                    collect_dense_attribute_heap_refs(
-                        &mut guard.reader,
-                        attr_info.name_btree_addr,
-                        heap_id_len,
-                        &mut heap_refs,
-                    )?;
-                    (heap, heap_refs)
-                };
-                let mut cache = FractalHeapManagedObjectCache::new();
-
-                for heap_ref in heap_refs {
-                    let attr_data = {
-                        let mut guard = inner.lock();
-                        heap.read_managed_object_cached(
-                            &mut guard.reader,
-                            &heap_ref.heap_id,
-                            &mut cache,
-                        )
-                    };
-                    if let Ok(attr_data) = attr_data {
-                        match AttributeMessage::decode(&attr_data) {
-                            Ok(attr_msg) => out.push(Attribute::from_message(
-                                attr_msg,
-                                heap_ref.creation_order,
-                                inner,
-                            )),
-                            Err(e) => {
-                                eprintln!("Warning: failed to decode dense attribute: {e}");
-                            }
-                        }
-                    }
-                }
+    for msg in &header.messages {
+        if msg.msg_type != object_header::MSG_ATTR_INFO {
+            continue;
+        }
+        let info = AttributeInfoMessage::decode(&msg.data, sizeof_addr)?;
+        if !info.has_dense_storage() {
+            continue;
+        }
+        let (heap, heap_refs) = {
+            let mut guard = inner.lock();
+            let heap = FractalHeapHeader::read_at(&mut guard.reader, info.fractal_heap_addr)?;
+            let mut refs = Vec::new();
+            collect_dense_attribute_heap_refs(
+                &mut guard.reader,
+                info.name_btree_addr,
+                usize::from(heap.heap_id_len),
+                &mut refs,
+            )?;
+            (heap, refs)
+        };
+        let mut cache = FractalHeapManagedObjectCache::new();
+        for entry in heap_refs {
+            let raw = dense_attribute_payload(&mut inner.lock().reader, &heap, &entry, &mut cache);
+            if let Ok(raw) = raw {
+                visitor(&raw, entry.creation_order)?;
             }
         }
     }
-
     Ok(())
+}
+
+pub(crate) fn decode_attribute_in_file<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    raw: &[u8],
+) -> Result<AttributeMessage> {
+    AttributeMessage::decode_with_shared(raw, reader.sizeof_size(), |msg_type, bytes| {
+        resolve_shared_payload(reader, msg_type, bytes)
+    })
+}
+
+fn compact_attribute_payload<'a, R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    msg: &'a RawMessage,
+) -> Result<Cow<'a, [u8]>> {
+    if msg.flags & MSG_FLAG_SHARED != 0 {
+        resolve_shared_payload(reader, MSG_ATTRIBUTE, &msg.data).map(Cow::Owned)
+    } else {
+        Ok(Cow::Borrowed(&msg.data))
+    }
+}
+
+fn dense_attribute_payload<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    heap: &FractalHeapHeader,
+    entry: &DenseAttributeHeapRef,
+    cache: &mut FractalHeapManagedObjectCache,
+) -> Result<Vec<u8>> {
+    if entry.shared {
+        let heap_id = entry.heap_id.as_slice().try_into().map_err(|_| {
+            Error::InvalidFormat("shared dense attribute heap ID must have eight bytes".into())
+        })?;
+        resolve_sohm_payload(reader, MSG_ATTRIBUTE, heap_id)
+    } else {
+        heap.read_managed_object_cached(reader, &entry.heap_id, cache)
+    }
 }
 
 /// Extract the 4-byte creation-order index that follows the heap ID and
@@ -1665,6 +1740,7 @@ fn dense_attribute_record_name_hash(record: &[u8], heap_id_len: usize) -> Option
 
 struct DenseAttributeHeapRef {
     heap_id: Vec<u8>,
+    shared: bool,
     creation_order: Option<u64>,
 }
 
@@ -1672,9 +1748,9 @@ fn dense_attribute_heap_ref_from_record(
     record: &[u8],
     heap_id_len: usize,
 ) -> Result<Option<DenseAttributeHeapRef>> {
-    if record.len() < heap_id_len {
+    let Some(&flags) = record.get(heap_id_len) else {
         return Ok(None);
-    }
+    };
     let mut heap_id = Vec::new();
     heap_id.try_reserve_exact(heap_id_len).map_err(|err| {
         Error::InvalidFormat(format!("dense attribute heap-id allocation failed: {err}"))
@@ -1682,6 +1758,7 @@ fn dense_attribute_heap_ref_from_record(
     heap_id.extend_from_slice(&record[..heap_id_len]);
     Ok(Some(DenseAttributeHeapRef {
         heap_id,
+        shared: flags & MSG_FLAG_SHARED != 0,
         creation_order: dense_attribute_record_creation_order(record, heap_id_len),
     }))
 }
@@ -1767,11 +1844,11 @@ where
 
     let mut cache = FractalHeapManagedObjectCache::new();
     for heap_ref in heap_refs {
-        let attr_data = heap.read_managed_object_cached(reader, &heap_ref.heap_id, &mut cache);
+        let attr_data = dense_attribute_payload(reader, &heap, &heap_ref, &mut cache);
         if let Ok(attr_data) = attr_data {
             match attribute_message_name(&attr_data) {
                 Ok(attr_name) if attr_name == name => {
-                    return AttributeMessage::decode(&attr_data)
+                    return decode_attribute_in_file(reader, &attr_data)
                         .map(|attr_msg| Some((attr_msg, heap_ref.creation_order)));
                 }
                 Ok(_) => {}
@@ -1807,7 +1884,7 @@ where
 
     let mut cache = FractalHeapManagedObjectCache::new();
     for heap_ref in heap_refs {
-        let attr_data = heap.read_managed_object_cached(reader, &heap_ref.heap_id, &mut cache);
+        let attr_data = dense_attribute_payload(reader, &heap, &heap_ref, &mut cache);
         if let Ok(attr_data) = attr_data {
             match attribute_message_name(&attr_data) {
                 Ok(attr_name) if attr_name == name => return Ok(true),
@@ -1862,56 +1939,13 @@ pub(crate) fn visit_attribute_names<F>(
 where
     F: FnMut(&str) -> Result<()>,
 {
-    let mut guard = inner.lock();
-    let oh = ObjectHeader::read_at(&mut guard.reader, addr)?;
-
-    for msg in &oh.messages {
-        if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            match attribute_message_name(&msg.data) {
-                Ok(name) => visitor(name)?,
-                Err(e) => {
-                    eprintln!("Warning: failed to decode attribute: {e}");
-                }
-            }
+    visit_encoded_attributes(inner, addr, |raw, _| match attribute_message_name(raw) {
+        Ok(name) => visitor(name),
+        Err(err) => {
+            eprintln!("Warning: failed to decode attribute name: {err}");
+            Ok(())
         }
-    }
-
-    for msg in &oh.messages {
-        if msg.msg_type == object_header::MSG_ATTR_INFO {
-            let attr_info = AttributeInfoMessage::decode(&msg.data, guard.superblock.sizeof_addr)?;
-            if attr_info.has_dense_storage() {
-                let heap =
-                    FractalHeapHeader::read_at(&mut guard.reader, attr_info.fractal_heap_addr)?;
-                let heap_id_len = usize::from(heap.heap_id_len);
-                let mut heap_refs = Vec::new();
-                collect_dense_attribute_heap_refs(
-                    &mut guard.reader,
-                    attr_info.name_btree_addr,
-                    heap_id_len,
-                    &mut heap_refs,
-                )?;
-
-                let mut cache = FractalHeapManagedObjectCache::new();
-                for heap_ref in heap_refs {
-                    let attr_data = heap.read_managed_object_cached(
-                        &mut guard.reader,
-                        &heap_ref.heap_id,
-                        &mut cache,
-                    );
-                    if let Ok(attr_data) = attr_data {
-                        match attribute_message_name(&attr_data) {
-                            Ok(name) => visitor(name)?,
-                            Err(e) => {
-                                eprintln!("Warning: failed to decode dense attribute: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    })
 }
 
 /// Get attribute names from an object header.
@@ -1939,7 +1973,14 @@ pub(crate) fn attr_exists(
 
     for msg in &oh.messages {
         if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            match attribute_message_name(&msg.data) {
+            let raw = match compact_attribute_payload(&mut guard.reader, msg) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!("Warning: failed to read attribute: {err}");
+                    continue;
+                }
+            };
+            match attribute_message_name(&raw) {
                 Ok(attr_name) if attr_name == name => return Ok(true),
                 Ok(_) => {}
                 Err(e) => {
@@ -1975,9 +2016,16 @@ pub(crate) fn get_attr(
 
     for msg in &oh.messages {
         if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            match attribute_message_name(&msg.data) {
+            let raw = match compact_attribute_payload(&mut guard.reader, msg) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!("Warning: failed to read attribute: {err}");
+                    continue;
+                }
+            };
+            match attribute_message_name(&raw) {
                 Ok(attr_name) if attr_name == name => {
-                    let attr_msg = AttributeMessage::decode(&msg.data)?;
+                    let attr_msg = decode_attribute_in_file(&mut guard.reader, &raw)?;
                     let creation_order = msg.creation_index.map(u64::from);
                     drop(guard);
                     return Ok(Attribute::from_message(attr_msg, creation_order, inner));
@@ -2015,9 +2063,9 @@ mod tests {
     use super::{
         checked_window, decode_fixed_string_with_padding, decode_vlen_string_ref,
         default_attribute_message, Attribute, AttributeTable, H5A__compact_visit_table,
-        H5A__copy_into, H5A__create_by_name, H5A__dense_btree2_corder_fmt, H5A__get_type_ref,
-        H5A__iter_names, H5A__open_by_idx_ref, H5A__open_common_ref, H5A__read_bytes,
-        H5A__read_into, H5A_get_space_ref, H5Aget_name_by_idx_ref,
+        H5A__copy_into, H5A__create, H5A__create_by_name, H5A__dense_btree2_corder_fmt,
+        H5A__get_type_ref, H5A__iter_names, H5A__open_by_idx_ref, H5A__open_common_ref,
+        H5A__read_bytes, H5A__read_into, H5A__write, H5A_get_space_ref, H5Aget_name_by_idx_ref,
     };
     use crate::format::messages::dataspace::{DataspaceMessage, DataspaceType};
     use crate::format::messages::datatype::{DatatypeClass, DatatypeMessage};
@@ -2046,14 +2094,134 @@ mod tests {
     }
 
     #[test]
-    fn default_attribute_message_uses_checked_lengths() {
-        let msg = default_attribute_message("a", vec![1, 2, 3]).unwrap();
-        assert_eq!(msg.datatype.size, 3);
-        assert_eq!(msg.dataspace.dims, vec![3]);
+    fn default_attribute_metadata_roundtrips_raw_bytes() {
+        use crate::engine::object_api::H5O__dtype_encode;
+        use crate::format::messages::attribute::AttributeMessage;
 
-        let scalar = default_attribute_message("empty", Vec::new()).unwrap();
-        assert_eq!(scalar.datatype.size, 1);
-        assert!(scalar.dataspace.dims.is_empty());
+        let payload = vec![1, 128, 255];
+        let cases = [
+            ("bytes", payload, DataspaceType::Simple, vec![3]),
+            ("empty", Vec::new(), DataspaceType::Null, Vec::new()),
+        ];
+        let mut table = AttributeTable::new();
+        for (name, data, expected_space, expected_dims) in cases {
+            H5A__create_by_name(&mut table, name, data.clone()).unwrap();
+            let entry = H5A__open_common_ref(&table, name).unwrap();
+            let msg = &entry.attr;
+            assert_eq!(msg.datatype.size, 1);
+            assert_eq!(msg.datatype.precision(), Some(8));
+            assert_eq!(msg.dataspace.space_type, expected_space);
+            assert_eq!(msg.dataspace.dims, expected_dims);
+            assert_eq!(msg.data_size().unwrap(), data.len());
+            assert_eq!(H5A__read_bytes(entry), data);
+
+            let dtype = H5O__dtype_encode(&msg.datatype).unwrap();
+            let space = msg.dataspace.encode().unwrap();
+            let mut raw = vec![msg.version, 0];
+            for len in [msg.name.len() + 1, dtype.len(), space.len()] {
+                raw.extend_from_slice(&u16::try_from(len).unwrap().to_le_bytes());
+            }
+            raw.push(msg.char_encoding);
+            raw.extend_from_slice(msg.name.as_bytes());
+            raw.push(0);
+            raw.extend_from_slice(&dtype);
+            raw.extend_from_slice(&space);
+            raw.extend_from_slice(&msg.data);
+            let decoded = Attribute {
+                msg: AttributeMessage::decode(&raw).unwrap(),
+                creation_order: None,
+                inner: None,
+                object_id: None,
+            };
+            assert_eq!(decoded.read::<u8>().unwrap(), data);
+            assert_eq!(
+                decoded.read::<u16>().unwrap(),
+                data.into_iter().map(u16::from).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn raw_attribute_write_preserves_extent_and_alignment() {
+        let mut table = AttributeTable::new();
+        let mut message = default_attribute_message("values", vec![1, 0, 2, 0]).unwrap();
+        message.datatype.size = 2;
+        message.datatype.properties = vec![0, 0, 16, 0];
+        message.dataspace.dims = vec![2];
+        H5A__create(&mut table, message).unwrap();
+        let mut entry = H5A__open_common_ref(&table, "values").unwrap().clone();
+
+        for data in [&[12, 0][..], &[12, 0, 13, 0, 14, 0]] {
+            H5A__write(&mut entry, data);
+            assert_eq!(H5A__read_bytes(&entry), [1, 0, 2, 0]);
+            assert_eq!(entry.attr.data_size().unwrap(), 4);
+        }
+        H5A__write(&mut entry, &[12, 0, 13, 0]);
+        assert_eq!(H5A__read_bytes(&entry), [12, 0, 13, 0]);
+
+        entry.attr.data.extend_from_slice(&[0; 4]);
+        H5A__write(&mut entry, &[3, 0, 4, 0, 5, 0]);
+        assert_eq!(H5A__read_bytes(&entry), [12, 0, 13, 0, 0, 0, 0, 0]);
+        H5A__write(&mut entry, &[3, 0, 4, 0]);
+        assert_eq!(H5A__read_bytes(&entry), [3, 0, 4, 0, 0, 0, 0, 0]);
+        H5A__write(&mut entry, &[5, 0, 6, 0, 0, 0, 0, 0]);
+        let mut out = [0; 8];
+        H5A__read_into(&entry, &mut out).unwrap();
+        assert_eq!(out, [5, 0, 6, 0, 0, 0, 0, 0]);
+        assert_eq!(entry.attr.data_size().unwrap(), 4);
+
+        H5A__create_by_name(&mut table, "empty", Vec::new()).unwrap();
+        let mut empty = H5A__open_common_ref(&table, "empty").unwrap().clone();
+        H5A__write(&mut empty, &[1]);
+        assert!(H5A__read_bytes(&empty).is_empty());
+        assert_eq!(empty.attr.data_size().unwrap(), 0);
+    }
+
+    #[test]
+    fn dense_attribute_write_updates_existing_value_only() {
+        use super::{H5A__dense_insert, H5A__dense_write};
+
+        let mut table = AttributeTable::new();
+        let original = default_attribute_message("dense", vec![1, 2]).unwrap();
+        H5A__dense_insert(&mut table, original.clone()).unwrap();
+        H5A__dense_insert(
+            &mut table,
+            default_attribute_message("other", vec![7]).unwrap(),
+        )
+        .unwrap();
+        table.attrs[0].shared_refcount = 3;
+
+        let mut updated = original.clone();
+        updated.data = vec![3, 4];
+        H5A__dense_write(&mut table, updated.clone()).unwrap();
+
+        let mut wrong_type = updated.clone();
+        wrong_type.datatype.class_bits[0] = 0x08;
+        let mut wrong_shape = updated.clone();
+        wrong_shape.dataspace.ndims = 2;
+        wrong_shape.dataspace.dims = vec![1, 2];
+        let mut short = updated.clone();
+        short.data = vec![10];
+        let mut missing = updated;
+        missing.name = "missing".into();
+
+        for invalid in [wrong_type, wrong_shape, short, missing] {
+            assert!(H5A__dense_write(&mut table, invalid).is_err());
+            assert_eq!(
+                table.names().unwrap().collect::<Vec<_>>(),
+                ["dense", "other"]
+            );
+            let entry = H5A__open_common_ref(&table, "dense").unwrap();
+            assert_eq!(entry.creation_order, Some(0));
+            assert_eq!(entry.shared_refcount, 3);
+            assert_eq!(entry.attr.datatype.class_bits, original.datatype.class_bits);
+            assert_eq!(entry.attr.dataspace, original.dataspace);
+            assert_eq!(H5A__read_bytes(entry), [3, 4]);
+            assert_eq!(
+                H5A__read_bytes(H5A__open_common_ref(&table, "other").unwrap()),
+                [7]
+            );
+        }
     }
 
     #[test]
@@ -2108,7 +2276,7 @@ mod tests {
         H5A__read_into(entry, &mut out).unwrap();
         assert_eq!(out, [1, 2, 3]);
 
-        assert_eq!(H5A__get_type_ref(entry).size, 3);
+        assert_eq!(H5A__get_type_ref(entry).size, 1);
         assert_eq!(H5A_get_space_ref(entry).dims.as_slice(), &[3]);
 
         let mut copied = H5A__open_common_ref(&table, "beta").unwrap().clone();
@@ -2198,8 +2366,14 @@ mod tests {
         assert!(err.to_string().contains("not UTF-8"));
         assert_eq!(text, "stale");
 
+        let mut scalar = default_attribute_message("count", 42i32.to_le_bytes().to_vec()).unwrap();
+        scalar.datatype.size = 4;
+        scalar.datatype.properties = vec![0, 0, 32, 0];
+        scalar.dataspace.space_type = DataspaceType::Scalar;
+        scalar.dataspace.ndims = 0;
+        scalar.dataspace.dims.clear();
         let numeric_attr = Attribute {
-            msg: default_attribute_message("count", 42i32.to_le_bytes().to_vec()).unwrap(),
+            msg: scalar,
             creation_order: None,
             inner: None,
             object_id: None,
@@ -2225,7 +2399,7 @@ mod tests {
         assert!(err.to_string().contains("output buffer"));
         assert_eq!(typed, [7, 7]);
 
-        let unsupported_float_attr = Attribute {
+        let invalid_float_attr = Attribute {
             msg: crate::format::messages::attribute::AttributeMessage {
                 version: 3,
                 name: "half".to_string(),
@@ -2251,12 +2425,12 @@ mod tests {
             object_id: None,
         };
         let mut converted = [123i16];
-        let err = unsupported_float_attr
+        let err = invalid_float_attr
             .read_into(&mut converted)
-            .expect_err("unsupported attribute conversion should fail");
+            .expect_err("attribute with missing float layout should fail");
         assert!(
             err.to_string()
-                .contains("floating-point conversion supports 4- and 8-byte source payloads"),
+                .contains("floating-point datatype fields are missing"),
             "unexpected error: {err}"
         );
         assert_eq!(converted, [123]);

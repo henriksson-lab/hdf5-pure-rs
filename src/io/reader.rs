@@ -1,6 +1,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
+use crate::format::object_header::SharedMessageIndex;
 
 /// Low-level binary reader for HDF5 files.
 ///
@@ -14,6 +15,8 @@ pub struct HdfReader<R: Read + Seek> {
     sizeof_size: u8,
     /// Physical file offset of logical HDF5 address zero.
     base_addr: u64,
+    superblock_extension: Option<u64>,
+    pub(crate) shared_message_indexes: Option<Vec<SharedMessageIndex>>,
 }
 
 impl<R: Read + Seek> HdfReader<R> {
@@ -25,6 +28,8 @@ impl<R: Read + Seek> HdfReader<R> {
             sizeof_addr: 8,
             sizeof_size: 8,
             base_addr: 0,
+            superblock_extension: None,
+            shared_message_indexes: None,
         }
     }
 
@@ -54,6 +59,15 @@ impl<R: Read + Seek> HdfReader<R> {
     /// Return the physical file offset corresponding to logical HDF5 address zero.
     pub fn base_addr(&self) -> u64 {
         self.base_addr
+    }
+
+    pub(crate) fn set_superblock_extension(&mut self, extension: Option<u64>) {
+        self.superblock_extension = extension;
+        self.shared_message_indexes = None;
+    }
+
+    pub(crate) fn superblock_extension(&self) -> Option<u64> {
+        self.superblock_extension
     }
 
     /// Borrow the wrapped reader.

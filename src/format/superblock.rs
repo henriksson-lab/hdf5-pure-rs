@@ -83,6 +83,7 @@ impl Superblock {
     /// Read and parse the superblock from the beginning of an HDF5 file.
     pub fn read<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<Self> {
         reader.set_base_addr(0);
+        reader.set_superblock_extension(None);
         let superblock_offset = Self::find_signature(reader)?;
 
         let version = reader.read_u8()?;
@@ -98,6 +99,9 @@ impl Superblock {
             Self::read_v2_v3(reader, version, superblock_offset)
         }?;
         reader.set_base_addr(superblock.base_addr);
+        if superblock.version >= 2 && superblock.ext_addr != UNDEF_ADDR {
+            reader.set_superblock_extension(Some(superblock.ext_addr));
+        }
         Ok(superblock)
     }
 

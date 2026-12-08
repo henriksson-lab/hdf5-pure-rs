@@ -13,8 +13,6 @@ use crate::format::btree_v2;
 use crate::format::checksum::checksum_lookup3;
 use crate::format::fractal_heap::{FractalHeapHeader, FractalHeapManagedObjectCache};
 use crate::format::local_heap::LocalHeap;
-use crate::format::messages::attribute::AttributeMessage;
-use crate::format::messages::attribute_info::AttributeInfoMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::messages::link::{LinkMessage, LinkType};
 use crate::format::messages::link_info::LinkInfoMessage;
@@ -22,7 +20,7 @@ use crate::format::messages::symbol_table::SymbolTableMessage;
 use crate::format::object_header::{self, ObjectHeader};
 use crate::format::superblock::Superblock;
 use crate::format::symbol_table::SymbolTableNode;
-use crate::hl::attribute::Attribute;
+use crate::hl::attribute::{visit_attribute_names, visit_decoded_attributes, Attribute};
 use crate::hl::dataset::Dataset;
 use crate::hl::dataset_builder::dtype_for_type;
 use crate::hl::datatype::Datatype;
@@ -362,7 +360,7 @@ fn refresh_shared_reader(
     parent_name: &str,
     dataset_name: &str,
 ) -> Result<Dataset> {
-    let (path, access_plist, dset_no_attrs_hint, open_objects, next_object_id) = {
+    let (path, origins, access_plist, dset_no_attrs_hint, open_objects, next_object_id) = {
         let guard = inner.lock();
         (
             guard.path.clone().ok_or_else(|| {
@@ -370,6 +368,7 @@ fn refresh_shared_reader(
                     "hdf5-metno compatibility dataset creation requires a file path".into(),
                 )
             })?,
+            guard.origins.clone(),
             guard.access_plist.clone(),
             guard.dset_no_attrs_hint,
             guard.open_objects.clone(),
@@ -385,6 +384,7 @@ fn refresh_shared_reader(
         reader,
         superblock,
         path: Some(path),
+        origins,
         intent: FileIntent::ReadWrite,
         access_plist,
         dset_no_attrs_hint,
@@ -562,7 +562,7 @@ impl Group {
     }
 
     fn refresh_shared_reader_from_path(&self) -> Result<()> {
-        let (path, access_plist, dset_no_attrs_hint, open_objects, next_object_id) = {
+        let (path, origins, access_plist, dset_no_attrs_hint, open_objects, next_object_id) = {
             let guard = self.inner.lock();
             (
                 guard.path.clone().ok_or_else(|| {
@@ -570,6 +570,7 @@ impl Group {
                         "hdf5-metno compatibility group mutation requires a file path".into(),
                     )
                 })?,
+                guard.origins.clone(),
                 guard.access_plist.clone(),
                 guard.dset_no_attrs_hint,
                 guard.open_objects.clone(),
@@ -584,6 +585,7 @@ impl Group {
             reader,
             superblock,
             path: Some(path),
+            origins,
             intent: FileIntent::ReadWrite,
             access_plist,
             dset_no_attrs_hint,
@@ -653,31 +655,62 @@ impl Group {
         self.visit_links_owned(|link| visitor(&link))
     }
 
-    fn visit_links_owned<F>(&self, mut visitor: F) -> Result<()>
+    fn visit_links_owned<F>(&self, visitor: F) -> Result<()>
     where
         F: FnMut(LinkMessage) -> Result<()>,
     {
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let group_addr = self.current_metadata_addr_locked(&mut guard)?;
-        let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
+        self.visit_links_impl(false, visitor)
+    }
+
+    fn visit_link_refs<F>(&self, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(LinkMessageRef<'_>) -> Result<()>,
+    {
+        self.visit_links_owned(|link| visitor(LinkMessageRef::from_message(&link)))
+    }
+
+    fn visit_links_impl<F>(&self, skip_invalid_inline: bool, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(LinkMessage) -> Result<()>,
+    {
+        let (oh, sizeof_addr) = {
+            let mut guard = self.inner.lock();
+            let sizeof_addr = guard.superblock.sizeof_addr;
+            let group_addr = self.current_metadata_addr_locked(&mut guard)?;
+            (
+                ObjectHeader::read_at(&mut guard.reader, group_addr)?,
+                sizeof_addr,
+            )
+        };
 
         for msg in &oh.messages {
             if msg.msg_type == object_header::MSG_SYMBOL_TABLE {
                 let stab = SymbolTableMessage::decode(&msg.data, sizeof_addr)?;
-                return Self::visit_v1_group_members(
-                    &mut guard.reader,
+                let mut links = Vec::new();
+                Self::visit_v1_group_members(
+                    &mut self.inner.lock().reader,
                     stab.btree_addr,
                     stab.name_heap_addr,
-                    |name, addr| visitor(LinkMessageRef::hard_link(name, addr).to_owned()),
-                );
+                    |name, addr| {
+                        links.push(LinkMessageRef::hard_link(name, addr).to_owned());
+                        Ok(())
+                    },
+                )?;
+                for link in links {
+                    visitor(link)?;
+                }
+                return Ok(());
             }
         }
 
         let mut visited = false;
         for msg in &oh.messages {
             if msg.msg_type == object_header::MSG_LINK {
-                let link = LinkMessage::decode(&msg.data, sizeof_addr)?;
+                let link = match LinkMessage::decode(&msg.data, sizeof_addr) {
+                    Ok(link) => link,
+                    Err(_) if skip_invalid_inline => continue,
+                    Err(err) => return Err(err),
+                };
                 visited = true;
                 visitor(link)?;
             }
@@ -690,62 +723,7 @@ impl Group {
             if msg.msg_type == object_header::MSG_LINK_INFO {
                 let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
                 if link_info.has_dense_storage() {
-                    return Self::visit_dense_link_messages(
-                        &mut guard.reader,
-                        &link_info,
-                        sizeof_addr,
-                        &mut visitor,
-                    );
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn visit_link_refs<F>(&self, mut visitor: F) -> Result<()>
-    where
-        F: FnMut(LinkMessageRef<'_>) -> Result<()>,
-    {
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let group_addr = self.current_metadata_addr_locked(&mut guard)?;
-        let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
-
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_SYMBOL_TABLE {
-                let stab = SymbolTableMessage::decode(&msg.data, sizeof_addr)?;
-                return Self::visit_v1_group_members(
-                    &mut guard.reader,
-                    stab.btree_addr,
-                    stab.name_heap_addr,
-                    |name, addr| visitor(LinkMessageRef::hard_link(name, addr)),
-                );
-            }
-        }
-
-        let mut visited = false;
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK {
-                let link = LinkMessage::decode(&msg.data, sizeof_addr)?;
-                visited = true;
-                visitor(LinkMessageRef::from_message(&link))?;
-            }
-        }
-        if visited {
-            return Ok(());
-        }
-
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK_INFO {
-                let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
-                if link_info.has_dense_storage() {
-                    return Self::visit_dense_link_refs(
-                        &mut guard.reader,
-                        &link_info,
-                        sizeof_addr,
-                        &mut visitor,
-                    );
+                    return self.visit_dense_link_messages(&link_info, sizeof_addr, visitor);
                 }
             }
         }
@@ -818,54 +796,9 @@ impl Group {
     where
         F: FnMut(&str, u64) -> Result<()>,
     {
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let group_addr = self.current_metadata_addr_locked(&mut guard)?;
-        let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
-
-        // Check for v1 symbol table message
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_SYMBOL_TABLE {
-                let stab = SymbolTableMessage::decode(&msg.data, sizeof_addr)?;
-                return Self::visit_v1_group_members(
-                    &mut guard.reader,
-                    stab.btree_addr,
-                    stab.name_heap_addr,
-                    |name, addr| visitor(name, addr),
-                );
-            }
-        }
-
-        // V2: collect from link messages
-        let mut visited = false;
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK {
-                if let Ok(link) = LinkMessage::decode(&msg.data, sizeof_addr) {
-                    visited = true;
-                    visitor(&link.name, link.hard_link_addr.unwrap_or(0))?;
-                }
-            }
-        }
-        if visited {
-            return Ok(());
-        }
-
-        // V2 dense storage: link info message with fractal heap + v2 B-tree
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK_INFO {
-                let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
-                if link_info.has_dense_storage() {
-                    return Self::visit_dense_link_refs(
-                        &mut guard.reader,
-                        &link_info,
-                        sizeof_addr,
-                        |link| visitor(link.name, link.hard_link_addr.unwrap_or(0)),
-                    );
-                }
-            }
-        }
-
-        Ok(())
+        self.visit_links_impl(true, |link| {
+            visitor(&link.name, link.hard_link_addr.unwrap_or(0))
+        })
     }
 
     fn visit_v1_group_members<R, F>(
@@ -955,24 +888,34 @@ impl Group {
     }
 
     /// Visit dense links from fractal heap + v2 B-tree as full LinkMessage objects.
-    fn visit_dense_link_messages<R, F>(
-        reader: &mut crate::io::reader::HdfReader<R>,
+    fn visit_dense_link_messages<F>(
+        &self,
         link_info: &LinkInfoMessage,
         sizeof_addr: u8,
         mut visitor: F,
     ) -> Result<()>
     where
-        R: std::io::Read + std::io::Seek,
         F: FnMut(LinkMessage) -> Result<()>,
     {
-        let heap = FractalHeapHeader::read_at(reader, link_info.fractal_heap_addr)?;
-        let heap_id_len = usize::from(heap.heap_id_len);
-        let mut heap_ids = Vec::new();
-        Self::collect_dense_link_heap_ids(reader, link_info, heap_id_len, &mut heap_ids)?;
+        let (heap, heap_ids) = {
+            let mut guard = self.inner.lock();
+            let reader = &mut guard.reader;
+            let heap = FractalHeapHeader::read_at(reader, link_info.fractal_heap_addr)?;
+            let mut heap_ids = Vec::new();
+            Self::collect_dense_link_heap_ids(
+                reader,
+                link_info,
+                usize::from(heap.heap_id_len),
+                &mut heap_ids,
+            )?;
+            (heap, heap_ids)
+        };
 
         let mut cache = FractalHeapManagedObjectCache::new();
         for heap_id in &heap_ids {
-            if let Ok(link_data) = heap.read_managed_object_cached(reader, heap_id, &mut cache) {
+            let link_data =
+                heap.read_managed_object_cached(&mut self.inner.lock().reader, heap_id, &mut cache);
+            if let Ok(link_data) = link_data {
                 if let Ok(link) = LinkMessage::decode(&link_data, sizeof_addr) {
                     visitor(link)?;
                 }
@@ -999,34 +942,6 @@ impl Group {
             heap_ids.push(heap_id.to_vec());
             Ok(())
         })
-    }
-
-    /// Visit dense links from fractal heap + v2 B-tree as borrowed link views.
-    fn visit_dense_link_refs<R, F>(
-        reader: &mut crate::io::reader::HdfReader<R>,
-        link_info: &LinkInfoMessage,
-        sizeof_addr: u8,
-        mut visitor: F,
-    ) -> Result<()>
-    where
-        R: std::io::Read + std::io::Seek,
-        F: FnMut(LinkMessageRef<'_>) -> Result<()>,
-    {
-        let heap = FractalHeapHeader::read_at(reader, link_info.fractal_heap_addr)?;
-        let heap_id_len = usize::from(heap.heap_id_len);
-        let mut heap_ids = Vec::new();
-        Self::collect_dense_link_heap_ids(reader, link_info, heap_id_len, &mut heap_ids)?;
-
-        let mut cache = FractalHeapManagedObjectCache::new();
-        for heap_id in &heap_ids {
-            if let Ok(link_data) = heap.read_managed_object_cached(reader, heap_id, &mut cache) {
-                if let Ok(link) = LinkMessage::decode(&link_data, sizeof_addr) {
-                    visitor(LinkMessageRef::from_message(&link))?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
     fn find_dense_link_by_name<R>(
@@ -1074,14 +989,6 @@ impl Group {
 
     /// Find a specific link by name, checking both inline messages and dense storage.
     pub(crate) fn find_link_by_name(&self, name: &str) -> Result<LinkMessage> {
-        self.with_link_by_name(name, |link| Ok(link.clone()))
-    }
-
-    pub(crate) fn with_link_by_name<R, F>(&self, name: &str, visitor: F) -> Result<R>
-    where
-        F: FnOnce(&LinkMessage) -> Result<R>,
-    {
-        let mut visitor = Some(visitor);
         let mut guard = self.inner.lock();
         let sizeof_addr = guard.superblock.sizeof_addr;
         let group_addr = self.current_metadata_addr_locked(&mut guard)?;
@@ -1112,10 +1019,7 @@ impl Group {
                     },
                 )?;
                 if let Some(link) = found {
-                    let visitor = visitor.take().ok_or_else(|| {
-                        Error::InvalidFormat("link visitor called more than once".into())
-                    })?;
-                    return visitor(&link);
+                    return Ok(link);
                 }
             }
         }
@@ -1125,10 +1029,7 @@ impl Group {
             if msg.msg_type == object_header::MSG_LINK {
                 if let Ok(link) = LinkMessage::decode(&msg.data, sizeof_addr) {
                     if link.name == name {
-                        let visitor = visitor.take().ok_or_else(|| {
-                            Error::InvalidFormat("link visitor called more than once".into())
-                        })?;
-                        return visitor(&link);
+                        return Ok(link);
                     }
                 }
             }
@@ -1145,16 +1046,20 @@ impl Group {
                         sizeof_addr,
                         name,
                     )? {
-                        let visitor = visitor.take().ok_or_else(|| {
-                            Error::InvalidFormat("link visitor called more than once".into())
-                        })?;
-                        return visitor(&link);
+                        return Ok(link);
                     }
                 }
             }
         }
 
         Err(Error::InvalidFormat(format!("link '{name}' not found")))
+    }
+
+    pub(crate) fn with_link_by_name<R, F>(&self, name: &str, visitor: F) -> Result<R>
+    where
+        F: FnOnce(&LinkMessage) -> Result<R>,
+    {
+        visitor(&self.find_link_by_name(name)?)
     }
 
     /// Open a sub-group by name.
@@ -1498,69 +1403,7 @@ impl Group {
     where
         F: FnOnce(LinkMessageRef<'_>) -> Result<R>,
     {
-        let mut visitor = Some(visitor);
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let group_addr = self.current_metadata_addr_locked(&mut guard)?;
-        let oh = ObjectHeader::read_at(&mut guard.reader, group_addr)?;
-
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_SYMBOL_TABLE {
-                let stab = SymbolTableMessage::decode(&msg.data, sizeof_addr)?;
-                let mut found = None;
-                Self::visit_v1_group_members(
-                    &mut guard.reader,
-                    stab.btree_addr,
-                    stab.name_heap_addr,
-                    |member_name, addr| {
-                        if member_name == name {
-                            found = Some((member_name.to_string(), addr));
-                        }
-                        Ok(())
-                    },
-                )?;
-                if let Some((member_name, addr)) = found {
-                    let visit = visitor.take().ok_or_else(|| {
-                        Error::InvalidFormat("link ref visitor called more than once".into())
-                    })?;
-                    return visit(LinkMessageRef::hard_link(&member_name, addr));
-                }
-            }
-        }
-
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK {
-                if let Ok(link) = LinkMessage::decode(&msg.data, sizeof_addr) {
-                    if link.name == name {
-                        let visit = visitor.take().ok_or_else(|| {
-                            Error::InvalidFormat("link ref visitor called more than once".into())
-                        })?;
-                        return visit(LinkMessageRef::from_message(&link));
-                    }
-                }
-            }
-        }
-
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK_INFO {
-                let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
-                if link_info.has_dense_storage() {
-                    if let Some(link) = Self::find_dense_link_by_name(
-                        &mut guard.reader,
-                        &link_info,
-                        sizeof_addr,
-                        name,
-                    )? {
-                        let visit = visitor.take().ok_or_else(|| {
-                            Error::InvalidFormat("link ref visitor called more than once".into())
-                        })?;
-                        return visit(LinkMessageRef::from_message(&link));
-                    }
-                }
-            }
-        }
-
-        Err(Error::InvalidFormat(format!("link '{name}' not found")))
+        self.with_link_by_name(name, |link| visitor(LinkMessageRef::from_message(link)))
     }
 
     fn with_link_by_idx<R, F>(&self, index: usize, visitor: F) -> Result<R>
@@ -1740,33 +1583,9 @@ impl Group {
 
     /// This function is part of the hdf5-metno compatibility layer and should not be removed.
     pub fn link_hard(&self, target: &str, link_name: &str) -> Result<()> {
-        let target_addr = self.object_addr_for_hard_link_target(target)?;
+        let (target_path, target_addr) = self.resolve_hard_link_target(target)?;
         let mut file = self.mutable_file_for_group()?;
-        if relative_same_group_direct_target_name(target).is_some() {
-            let target_path = group_child_path(&self.name, target);
-            file.create_compact_hard_link_to_target_path(
-                &self.name,
-                link_name,
-                &target_path,
-                target_addr,
-            )?;
-        } else if let Some(target_name) = same_group_direct_target_name(&self.name, target) {
-            file.create_compact_same_group_hard_link(
-                &self.name,
-                link_name,
-                target_name,
-                target_addr,
-            )?;
-        } else if normalized_absolute_child_path(target).is_some() {
-            file.create_compact_hard_link_to_target_path(
-                &self.name,
-                link_name,
-                target,
-                target_addr,
-            )?;
-        } else {
-            file.create_compact_hard_link(&self.name, link_name, target_addr)?;
-        }
+        file.create_compact_hard_link_from_path(&self.name, link_name, &target_path, target_addr)?;
         self.refresh_shared_reader_from_path()
     }
 
@@ -1785,12 +1604,9 @@ impl Group {
     /// This function is part of the hdf5-metno compatibility layer and should not be removed.
     pub fn relink(&self, name: &str, path: &str) -> Result<()> {
         let mut file = self.mutable_file_for_group()?;
-        if path.contains('/') {
-            let (dest_group, dest_name) = relink_destination(&self.name, path)?;
-            file.move_group_link(&self.name, name, &dest_group, &dest_name)?;
-        } else {
-            file.rename_group_link(&self.name, name, path)?;
-        }
+        let (source_group, source_name) = relink_path_parts(&self.name, name)?;
+        let (dest_group, dest_name) = relink_path_parts(&self.name, path)?;
+        file.move_group_link(&source_group, source_name, &dest_group, dest_name)?;
         self.refresh_shared_reader_from_path()
     }
 
@@ -1827,35 +1643,22 @@ impl Group {
         })
     }
 
-    fn object_addr_for_hard_link_target(&self, target: &str) -> Result<u64> {
+    fn resolve_hard_link_target(&self, target: &str) -> Result<(String, u64)> {
         if target.is_empty() {
             return Err(Error::InvalidFormat(
                 "hard link target cannot be empty".into(),
             ));
         }
-        if target == "/" {
-            return Ok(File::from_inner(self.inner.clone()).root_group()?.addr());
-        }
-
         let file = File::from_inner(self.inner.clone());
-        if !target.starts_with('/') {
+        if !target.starts_with('/') && self.name != "/" {
             let relative_target = group_child_path(&self.name, target);
-            if let Ok(dataset) = file.dataset(&relative_target) {
-                return Ok(dataset.addr());
+            match file.resolve_hard_link_target(&relative_target) {
+                Ok(target) => return Ok(target),
+                Err(err @ Error::Unsupported(_)) => return Err(err),
+                Err(_) => {}
             }
-            if let Ok(group) = file.group(&relative_target) {
-                return Ok(group.addr());
-            }
         }
-        if let Ok(dataset) = file.dataset(target) {
-            return Ok(dataset.addr());
-        }
-        if let Ok(group) = file.group(target) {
-            return Ok(group.addr());
-        }
-        Err(Error::InvalidFormat(format!(
-            "hard link target '{target}' not found"
-        )))
+        file.resolve_hard_link_target(target)
     }
 
     fn object_info_at(&self, addr: u64) -> Result<ObjectInfo> {
@@ -1929,70 +1732,27 @@ fn object_info_from_header(addr: u64, oh: &ObjectHeader) -> ObjectInfo {
     }
 }
 
-fn same_group_direct_target_name<'a>(group_name: &str, target: &'a str) -> Option<&'a str> {
-    let target = target.strip_prefix('/')?;
-    if target.is_empty() || target.contains("/.") || target.contains("//") {
-        return None;
+fn relink_path_parts<'a>(group_name: &str, path: &'a str) -> Result<(String, &'a str)> {
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    let name = parts
+        .next_back()
+        .ok_or_else(|| Error::InvalidFormat("relink path must name a link".into()))?;
+    if name == "." {
+        return Err(Error::InvalidFormat("relink path must name a link".into()));
     }
-
-    if group_name == "/" {
-        return (!target.contains('/')).then_some(target);
-    }
-
-    let group = group_name.strip_prefix('/')?;
-    let child = target.strip_prefix(group)?.strip_prefix('/')?;
-    (!child.is_empty() && !child.contains('/')).then_some(child)
-}
-
-fn relative_same_group_direct_target_name(target: &str) -> Option<&str> {
-    (!target.is_empty()
-        && !target.starts_with('/')
-        && !target.contains('/')
-        && target != "."
-        && target != "..")
-        .then_some(target)
-}
-
-fn normalized_absolute_child_path(path: &str) -> Option<(&str, &str)> {
-    if path == "/" || !path.starts_with('/') || path.contains("/.") || path.contains("//") {
-        return None;
-    }
-    let (parent, name) = path.rsplit_once('/')?;
-    if name.is_empty() {
-        return None;
-    }
-    Some((if parent.is_empty() { "/" } else { parent }, name))
-}
-
-fn relink_destination(group_name: &str, path: &str) -> Result<(String, String)> {
-    if path.is_empty() || path == "/" {
-        return Err(Error::InvalidFormat(
-            "relink destination cannot be empty".into(),
-        ));
-    }
-    if path.contains("/.") || path.contains("//") {
-        return Err(Error::Unsupported(
-            "cross-group compact relink currently supports only normalized paths".into(),
-        ));
-    }
-
-    let absolute = if path.starts_with('/') {
-        path.to_string()
-    } else if group_name == "/" {
-        format!("/{path}")
+    let mut parent = if path.starts_with('/') || group_name == "/" {
+        String::new()
     } else {
-        format!("{group_name}/{path}")
+        group_name.to_string()
     };
-    let (parent, name) = absolute.rsplit_once('/').ok_or_else(|| {
-        Error::InvalidFormat(format!("relink destination '{path}' is not a child path"))
-    })?;
-    if name.is_empty() {
-        return Err(Error::InvalidFormat(
-            "relink destination cannot be empty".into(),
-        ));
+    for part in parts.filter(|part| *part != ".") {
+        parent.push('/');
+        parent.push_str(part);
     }
-    let parent = if parent.is_empty() { "/" } else { parent };
-    Ok((parent.to_string(), name.to_string()))
+    if parent.is_empty() {
+        parent.push('/');
+    }
+    Ok((parent, name))
 }
 
 fn object_comment_from_header(oh: &ObjectHeader) -> Result<Option<String>> {
@@ -2010,14 +1770,12 @@ fn object_comment_from_header(oh: &ObjectHeader) -> Result<Option<String>> {
 pub(crate) fn visit_attr_names_at<F>(
     inner: &Arc<Mutex<FileInner<BufReader<fs::File>>>>,
     addr: u64,
-    mut visitor: F,
+    visitor: F,
 ) -> Result<()>
 where
     F: FnMut(&str) -> Result<()>,
 {
-    visit_attr_messages_at(inner, addr, |attr_msg, _creation_order| {
-        visitor(&attr_msg.name)
-    })
+    visit_attribute_names(inner, addr, visitor)
 }
 
 pub(crate) fn visit_attrs_at<F>(
@@ -2028,96 +1786,10 @@ pub(crate) fn visit_attrs_at<F>(
 where
     F: FnMut(&Attribute) -> Result<()>,
 {
-    visit_attr_messages_at(inner, addr, |attr_msg, creation_order| {
+    visit_decoded_attributes(inner, addr, |attr_msg, creation_order| {
         let attr = Attribute::from_message(attr_msg, creation_order, inner);
         visitor(&attr)
     })
-}
-
-fn visit_attr_messages_at<F>(
-    inner: &Arc<Mutex<FileInner<BufReader<fs::File>>>>,
-    addr: u64,
-    mut visitor: F,
-) -> Result<()>
-where
-    F: FnMut(AttributeMessage, Option<u64>) -> Result<()>,
-{
-    let (oh, sizeof_addr) = {
-        let mut guard = inner.lock();
-        let oh = ObjectHeader::read_at(&mut guard.reader, addr)?;
-        (oh, guard.superblock.sizeof_addr)
-    };
-
-    for msg in &oh.messages {
-        if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            match AttributeMessage::decode(&msg.data) {
-                Ok(attr_msg) => visitor(attr_msg, msg.creation_index.map(u64::from))?,
-                Err(e) => {
-                    eprintln!("Warning: failed to decode attribute: {e}");
-                }
-            }
-        }
-    }
-
-    for msg in &oh.messages {
-        if msg.msg_type != object_header::MSG_ATTR_INFO {
-            continue;
-        }
-
-        let attr_info = AttributeInfoMessage::decode(&msg.data, sizeof_addr)?;
-        if !attr_info.has_dense_storage() {
-            continue;
-        }
-
-        let (heap, records) = {
-            let mut guard = inner.lock();
-            let heap = FractalHeapHeader::read_at(&mut guard.reader, attr_info.fractal_heap_addr)?;
-            let mut records = Vec::new();
-            btree_v2::collect_all_records_into(
-                &mut guard.reader,
-                attr_info.name_btree_addr,
-                &mut records,
-            )?;
-            (heap, records)
-        };
-        let heap_id_len = usize::from(heap.heap_id_len);
-
-        let mut heap_ids = Vec::new();
-        let mut creation_orders = Vec::new();
-        for record in &records {
-            if record.len() < heap_id_len {
-                continue;
-            }
-
-            heap_ids.push(&record[..heap_id_len]);
-            creation_orders.push(dense_attribute_record_creation_order(record, heap_id_len));
-        }
-
-        let attr_data = {
-            let mut guard = inner.lock();
-            heap.read_managed_objects_batched(&mut guard.reader, &heap_ids)
-        };
-
-        for (attr_data, creation_order) in attr_data.into_iter().zip(creation_orders) {
-            if let Ok(attr_data) = attr_data {
-                match AttributeMessage::decode(&attr_data) {
-                    Ok(attr_msg) => visitor(attr_msg, creation_order)?,
-                    Err(e) => {
-                        eprintln!("Warning: failed to decode dense attribute: {e}");
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn dense_attribute_record_creation_order(record: &[u8], heap_id_len: usize) -> Option<u64> {
-    let start = heap_id_len.checked_add(1)?;
-    let end = start.checked_add(4)?;
-    let bytes = record.get(start..end)?;
-    Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
 }
 
 fn dense_link_heap_id(record: &[u8], heap_id_len: usize) -> Result<Option<&[u8]>> {

@@ -1,20 +1,25 @@
+use std::collections::HashMap;
+
 use crate::error::{Error, Result};
-use crate::format::messages::datatype::{ByteOrder, DatatypeClass, DatatypeMessage, FloatFields};
+use crate::format::messages::datatype::{
+    ByteOrder, CompoundFieldView, DatatypeClass, DatatypeMessage, FloatFields,
+};
 use crate::hl::types::{self, H5Type, PrimitiveType};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ReadConversion {
     element_size: usize,
+    swap_size: usize,
     byte_order: Option<ByteOrder>,
     kind: ConversionKind,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ConversionKind {
     SameSizeBytes,
+    Datatype(Box<DatatypeReadConversion>),
     Integer {
-        src_size: usize,
-        src_signed: bool,
+        source: IntegerLayout,
         dst_size: usize,
         dst_signed: bool,
     },
@@ -23,8 +28,7 @@ enum ConversionKind {
         dst_size: usize,
     },
     IntegerToFloat {
-        src_size: usize,
-        src_signed: bool,
+        source: IntegerLayout,
         dst_size: usize,
     },
     FloatToInteger {
@@ -32,6 +36,100 @@ enum ConversionKind {
         dst_size: usize,
         dst_signed: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+struct DatatypeReadConversion {
+    source: DatatypeMessage,
+    destination: DatatypeMessage,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IntegerLayout {
+    size: usize,
+    signed: bool,
+    precision: usize,
+    offset: usize,
+    padding: u8,
+}
+
+impl IntegerLayout {
+    fn full(size: usize, signed: bool) -> Self {
+        Self {
+            size,
+            signed,
+            precision: size.saturating_mul(8),
+            offset: 0,
+            padding: 0,
+        }
+    }
+
+    fn from_datatype(datatype: &DatatypeMessage, size: usize) -> Result<Self> {
+        let base;
+        let atom = if datatype.class == DatatypeClass::Enum {
+            base = datatype.enum_base()?;
+            &base
+        } else {
+            datatype
+        };
+        let storage_bits = size
+            .checked_mul(8)
+            .ok_or_else(|| Error::InvalidFormat("integer storage bit size overflow".into()))?;
+        let offset = usize::from(atom.bit_offset().unwrap_or(0));
+        let precision = if atom.class == DatatypeClass::Time {
+            let bytes = atom.properties.get(..2).ok_or_else(|| {
+                Error::InvalidFormat("time datatype precision is truncated".into())
+            })?;
+            usize::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+        } else {
+            atom.precision().map_or(storage_bits, usize::from)
+        };
+        if precision == 0
+            || offset
+                .checked_add(precision)
+                .is_none_or(|end| end > storage_bits)
+        {
+            return Err(Error::InvalidFormat(
+                "integer precision window exceeds its storage size".into(),
+            ));
+        }
+
+        Ok(Self {
+            size,
+            signed: atom.is_signed().unwrap_or(false),
+            precision,
+            offset,
+            padding: atom.class_bits[0] & 0x06,
+        })
+    }
+
+    fn is_full_width(self) -> bool {
+        self.offset == 0 && self.precision == self.size.saturating_mul(8)
+    }
+
+    fn decode(self, bytes: &[u8], order: Option<ByteOrder>) -> IntegerValue {
+        let mut raw = read_unsigned(bytes, order);
+        if !self.is_full_width() {
+            raw = (raw >> self.offset) & unsigned_max(self.precision);
+        }
+        if self.signed {
+            let shift = 128 - self.precision;
+            IntegerValue::Signed(((raw << shift) as i128) >> shift)
+        } else {
+            IntegerValue::Unsigned(raw)
+        }
+    }
+
+    fn pack(self, bits: u128) -> u128 {
+        let mut raw = bits << self.offset;
+        if self.padding & 0x02 != 0 {
+            raw |= unsigned_max(self.offset);
+        }
+        if self.padding & 0x04 != 0 {
+            raw |= unsigned_max(self.size * 8) & !unsigned_max(self.offset + self.precision);
+        }
+        raw
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +142,13 @@ struct FloatSource {
 struct FloatLayout {
     fields: FloatFields,
     exponent_bias: u32,
+    normalization: FloatNormalization,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatNormalization {
+    Explicit,
+    Implied,
 }
 
 impl ReadConversion {
@@ -53,6 +158,17 @@ impl ReadConversion {
             .map_err(|_| Error::InvalidFormat("datatype size does not fit in usize".into()))?;
         let byte_order = datatype.byte_order();
 
+        if datatype.class == DatatypeClass::Array
+            && requested == stored
+            && T::primitive_type().is_none()
+            && T::enum_base_type().is_none()
+            && T::compound_fields().is_none()
+        {
+            if let Some(conversion) = Self::for_native_array(datatype, stored)? {
+                return Ok(conversion);
+            }
+        }
+
         // Dispatch on source class — each per-class helper picks the
         // matching `ConversionKind` (mirroring how libhdf5's
         // `H5T_path_find` registers per-class converters in
@@ -60,20 +176,82 @@ impl ReadConversion {
         // dispatcher's fallthrough so each helper can stay focused on
         // the type-class-specific decisions.
         let kind = match datatype.class {
+            DatatypeClass::Enum if T::enum_base_type().is_some() => {
+                Self::kind_for_declared_type::<T>(datatype)?
+            }
             class if is_integer_like_class(class) => {
                 Self::kind_for_integer_source::<T>(datatype, requested, stored)?
             }
             DatatypeClass::FloatingPoint => {
                 Self::kind_for_float_source::<T>(datatype, requested, stored)?
             }
+            DatatypeClass::Compound if T::compound_fields().is_some() => {
+                Self::kind_for_declared_type::<T>(datatype)?
+            }
             _ => Self::kind_for_passthrough(requested, stored)?,
         };
 
         Ok(Self {
             element_size: stored,
+            swap_size: stored,
             byte_order,
             kind,
         })
+    }
+
+    fn kind_for_declared_type<T: H5Type>(datatype: &DatatypeMessage) -> Result<ConversionKind> {
+        let dtype = crate::hl::dataset_builder::dtype_for_type::<T>()?;
+        let destination = DatatypeMessage::decode(&dtype.encode()?)?;
+        if cfg!(target_endian = "little") && same_datatype_representation(datatype, &destination)? {
+            return Ok(ConversionKind::SameSizeBytes);
+        }
+        Ok(ConversionKind::Datatype(Box::new(DatatypeReadConversion {
+            source: datatype.clone(),
+            destination,
+        })))
+    }
+
+    fn for_native_array(datatype: &DatatypeMessage, stored: usize) -> Result<Option<Self>> {
+        let mut leaf = datatype.array_base()?;
+        while leaf.class == DatatypeClass::Array {
+            leaf = leaf.array_base()?;
+        }
+        let size = usize::try_from(leaf.size)
+            .map_err(|_| Error::InvalidFormat("array base size does not fit in usize".into()))?;
+        let kind = match leaf.class {
+            DatatypeClass::FixedPoint | DatatypeClass::BitField
+                if matches!(size, 1 | 2 | 4 | 8 | 16) =>
+            {
+                let source = IntegerLayout::from_datatype(&leaf, size)?;
+                if source.is_full_width() {
+                    ConversionKind::SameSizeBytes
+                } else {
+                    ConversionKind::Integer {
+                        source,
+                        dst_size: size,
+                        dst_signed: source.signed,
+                    }
+                }
+            }
+            DatatypeClass::FloatingPoint if matches!(size, 4 | 8) => {
+                let source = FloatSource::from_datatype(&leaf, size)?;
+                if source.layout.is_none() {
+                    ConversionKind::SameSizeBytes
+                } else {
+                    ConversionKind::FloatToFloat {
+                        source,
+                        dst_size: size,
+                    }
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            element_size: stored,
+            swap_size: size,
+            byte_order: leaf.byte_order(),
+            kind,
+        }))
     }
 
     /// Source class is FixedPoint / Enum / BitField / Time. Mirrors libhdf5's
@@ -83,26 +261,31 @@ impl ReadConversion {
         requested: usize,
         stored: usize,
     ) -> Result<ConversionKind> {
+        let source = IntegerLayout::from_datatype(datatype, stored)?;
         if let Some((dst_signed, dst_size)) = target_integer::<T>() {
-            let src_signed = datatype.is_signed().unwrap_or(false);
-            Ok(if requested == stored && src_signed == dst_signed {
+            Ok(
+                if requested == stored && source.signed == dst_signed && source.is_full_width() {
+                    ConversionKind::SameSizeBytes
+                } else {
+                    ConversionKind::Integer {
+                        source,
+                        dst_size,
+                        dst_signed,
+                    }
+                },
+            )
+        } else if let Some(dst_size) = target_float::<T>() {
+            Ok(ConversionKind::IntegerToFloat { source, dst_size })
+        } else if T::enum_members().is_some() && requested == stored {
+            Ok(if source.is_full_width() {
                 ConversionKind::SameSizeBytes
             } else {
                 ConversionKind::Integer {
-                    src_size: stored,
-                    src_signed,
-                    dst_size,
-                    dst_signed,
+                    source,
+                    dst_size: stored,
+                    dst_signed: source.signed,
                 }
             })
-        } else if let Some(dst_size) = target_float::<T>() {
-            Ok(ConversionKind::IntegerToFloat {
-                src_size: stored,
-                src_signed: datatype.is_signed().unwrap_or(false),
-                dst_size,
-            })
-        } else if T::enum_members().is_some() && requested == stored {
-            Ok(ConversionKind::SameSizeBytes)
         } else {
             Err(Error::InvalidFormat(format!(
                 "requested element size {requested} does not match dataset element size {stored}"
@@ -152,7 +335,7 @@ impl ReadConversion {
     }
 
     pub(crate) fn bytes_into_vec<T: H5Type>(&self, mut bytes: Vec<u8>) -> Result<Vec<T>> {
-        match self.kind {
+        match &self.kind {
             ConversionKind::SameSizeBytes => {
                 self.convert_bytes_in_place(&mut bytes);
                 types::bytes_to_vec(bytes)
@@ -166,20 +349,10 @@ impl ReadConversion {
     }
 
     pub(crate) fn bytes_into_slice<T: H5Type>(&self, bytes: &[u8], out: &mut [T]) -> Result<()> {
-        if matches!(self.kind, ConversionKind::SameSizeBytes) && T::requires_validation() {
-            let mut raw = bytes.to_vec();
-            self.convert_bytes_in_place(&mut raw);
-            T::validate_byte_slice(&raw)?;
-            let raw_out = types::slice_as_bytes_mut(out);
-            if raw_out.len() != raw.len() {
-                return Err(Error::InvalidFormat(format!(
-                    "typed output buffer has {} bytes, expected {}",
-                    raw_out.len(),
-                    raw.len()
-                )));
-            }
-            raw_out.copy_from_slice(&raw);
-            return Ok(());
+        if !types::supports_mut_byte_view::<T>() {
+            let mut raw = vec![0; std::mem::size_of_val(out)];
+            self.bytes_into_raw_out(bytes, &mut raw)?;
+            return types::copy_bytes_into(&raw, out);
         }
         let raw_out = types::slice_as_bytes_mut(out);
         self.bytes_into_raw_out(bytes, raw_out)
@@ -198,37 +371,68 @@ impl ReadConversion {
                 raw_out.copy_from_slice(bytes);
                 self.convert_bytes_in_place(raw_out);
             }
+            ConversionKind::Datatype(ref plan) => {
+                let mut converted = Vec::new();
+                let dst_size = usize::try_from(plan.destination.size).map_err(|_| {
+                    Error::InvalidFormat("destination datatype size does not fit in usize".into())
+                })?;
+                if plan.source.class == DatatypeClass::Enum {
+                    convert_enum_bytes_into(
+                        bytes,
+                        &plan.source,
+                        &plan.destination,
+                        self.element_size,
+                        dst_size,
+                        true,
+                        &mut converted,
+                    )?;
+                } else {
+                    convert_between_datatypes_into(
+                        bytes,
+                        &plan.source,
+                        &plan.destination,
+                        &mut converted,
+                    )?;
+                }
+                if raw_out.len() != converted.len() {
+                    return Err(Error::InvalidFormat(format!(
+                        "typed output buffer has {} bytes, expected {}",
+                        raw_out.len(),
+                        converted.len()
+                    )));
+                }
+                if cfg!(target_endian = "big") {
+                    for record in converted.chunks_exact_mut(dst_size) {
+                        normalize_datatype_byte_order(&plan.destination, record)?;
+                    }
+                }
+                raw_out.copy_from_slice(&converted);
+            }
             ConversionKind::Integer {
-                src_size,
-                src_signed,
+                source,
                 dst_size,
                 dst_signed,
             } => {
                 convert_integer_bytes_into(
                     bytes,
-                    src_size,
-                    src_signed,
+                    source,
                     self.byte_order,
                     raw_out,
-                    dst_size,
-                    dst_signed,
+                    IntegerLayout::full(dst_size, dst_signed),
+                    None,
                 )?;
             }
             ConversionKind::FloatToFloat { source, dst_size } => {
                 convert_float_source_bytes_into(bytes, source, self.byte_order, raw_out, dst_size)?;
             }
-            ConversionKind::IntegerToFloat {
-                src_size,
-                src_signed,
-                dst_size,
-            } => {
+            ConversionKind::IntegerToFloat { source, dst_size } => {
                 convert_integer_to_float_bytes_into(
                     bytes,
-                    src_size,
-                    src_signed,
+                    source,
                     self.byte_order,
                     raw_out,
                     dst_size,
+                    None,
                 )?;
             }
             ConversionKind::FloatToInteger {
@@ -241,8 +445,8 @@ impl ReadConversion {
                     source,
                     self.byte_order,
                     raw_out,
-                    dst_size,
-                    dst_signed,
+                    IntegerLayout::full(dst_size, dst_signed),
+                    None,
                 )?;
             }
         }
@@ -254,17 +458,16 @@ impl ReadConversion {
         if elem_size == 0 {
             return Err(Error::Other("zero-size type".into()));
         }
-        let count = converted_element_count(bytes.len(), self.source_element_size()?)?;
-        let out_len = count
+        let count = converted_element_count(bytes.len(), self.element_size)?;
+        count
             .checked_mul(elem_size)
             .ok_or_else(|| Error::InvalidFormat("typed conversion output size overflow".into()))?;
 
-        let mut values = Vec::<T>::with_capacity(count);
-        // SAFETY: The vector has capacity for `count` values, `out_len` is
-        // exactly `count * size_of::<T>()`, and the conversion routines fully
-        // initialize the byte range before `set_len`.
-        let raw_out =
-            unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, out_len) };
+        let mut values = Vec::<T>::new();
+        values.try_reserve_exact(count).map_err(|err| {
+            Error::InvalidFormat(format!("typed conversion buffer allocation failed: {err}"))
+        })?;
+        let raw_out = types::initialized_spare_bytes(&mut values.spare_capacity_mut()[..count]);
         self.bytes_into_raw_out(bytes, raw_out)?;
         T::validate_byte_slice(raw_out)?;
         // SAFETY: `bytes_into_raw_out` initialized every byte of each element
@@ -273,30 +476,6 @@ impl ReadConversion {
             values.set_len(count);
         }
         Ok(values)
-    }
-
-    fn source_element_size(&self) -> Result<usize> {
-        match self.kind {
-            ConversionKind::SameSizeBytes => Ok(self.element_size),
-            ConversionKind::Integer { src_size, .. }
-            | ConversionKind::FloatToFloat {
-                source: FloatSource { size: src_size, .. },
-                ..
-            }
-            | ConversionKind::IntegerToFloat { src_size, .. }
-            | ConversionKind::FloatToInteger {
-                source: FloatSource { size: src_size, .. },
-                ..
-            } => {
-                if src_size == 0 {
-                    Err(Error::InvalidFormat(
-                        "conversion source element size is zero".into(),
-                    ))
-                } else {
-                    Ok(src_size)
-                }
-            }
-        }
     }
 
     pub(crate) fn bytes_to_scalar_from_slice<T: H5Type>(&self, bytes: &[u8]) -> Result<T> {
@@ -309,11 +488,7 @@ impl ReadConversion {
         }
 
         let mut value = std::mem::MaybeUninit::<T>::uninit();
-        // SAFETY: The raw byte view covers one uninitialized `T`; conversion
-        // writes exactly `T::type_size()` bytes before `assume_init`.
-        let raw_out = unsafe {
-            std::slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, T::type_size())
-        };
+        let raw_out = types::initialized_spare_bytes(std::slice::from_mut(&mut value));
         self.bytes_into_raw_out(bytes, raw_out)?;
         T::validate_bytes(raw_out)?;
         // SAFETY: `bytes_into_raw_out` initialized the complete object bytes.
@@ -325,8 +500,28 @@ impl ReadConversion {
     }
 
     pub(crate) fn convert_bytes_in_place(&self, bytes: &mut [u8]) {
-        maybe_swap_elements(bytes, self.element_size, self.byte_order);
+        maybe_swap_elements(bytes, self.swap_size, self.byte_order);
     }
+}
+
+// DtypeSpec describes little-endian wire bytes. Apply native byte order only
+// after the named member conversion has placed fields at their Rust offsets.
+fn normalize_datatype_byte_order(datatype: &DatatypeMessage, bytes: &mut [u8]) -> Result<()> {
+    if datatype.class == DatatypeClass::Compound {
+        for field in datatype.compound_fields_iter()? {
+            let field = field?;
+            let end = field.byte_offset.checked_add(field.size).ok_or_else(|| {
+                Error::InvalidFormat("converted compound member offset overflow".into())
+            })?;
+            let member = bytes.get_mut(field.byte_offset..end).ok_or_else(|| {
+                Error::InvalidFormat("converted compound member exceeds record bounds".into())
+            })?;
+            normalize_datatype_byte_order(&field.datatype, member)?;
+        }
+    } else {
+        maybe_swap_elements(bytes, bytes.len(), datatype.byte_order());
+    }
+    Ok(())
 }
 
 pub(crate) fn convert_between_datatypes_into(
@@ -340,15 +535,16 @@ pub(crate) fn convert_between_datatypes_into(
     let dst_size = usize::try_from(destination.size).map_err(|_| {
         Error::InvalidFormat("destination datatype size does not fit in usize".into())
     })?;
+    if source.class == DatatypeClass::Enum && destination.class == DatatypeClass::Enum {
+        return convert_enum_bytes_into(bytes, source, destination, src_size, dst_size, false, out);
+    }
     if is_integer_like_class(source.class) {
         if is_integer_like_class(destination.class) {
             return convert_integer_bytes_to_order_into(
                 bytes,
-                src_size,
-                source.is_signed().unwrap_or(false),
+                IntegerLayout::from_datatype(source, src_size)?,
                 source.byte_order(),
-                dst_size,
-                destination.is_signed().unwrap_or(false),
+                IntegerLayout::from_datatype(destination, dst_size)?,
                 destination.byte_order(),
                 out,
             );
@@ -356,11 +552,9 @@ pub(crate) fn convert_between_datatypes_into(
         if destination.class == DatatypeClass::FloatingPoint {
             return convert_integer_to_float_bytes_to_order_into(
                 bytes,
-                src_size,
-                source.is_signed().unwrap_or(false),
+                IntegerLayout::from_datatype(source, src_size)?,
                 source.byte_order(),
-                dst_size,
-                destination.byte_order(),
+                FloatTarget::from_datatype(destination, dst_size)?,
                 out,
             );
         }
@@ -368,10 +562,9 @@ pub(crate) fn convert_between_datatypes_into(
     if source.class == DatatypeClass::FloatingPoint && is_integer_like_class(destination.class) {
         return convert_float_to_integer_bytes_to_order_into(
             bytes,
-            src_size,
+            FloatSource::from_datatype(source, src_size)?,
             source.byte_order(),
-            dst_size,
-            destination.is_signed().unwrap_or(false),
+            IntegerLayout::from_datatype(destination, dst_size)?,
             destination.byte_order(),
             out,
         );
@@ -380,13 +573,38 @@ pub(crate) fn convert_between_datatypes_into(
         return convert_array_datatype_bytes_into(bytes, source, destination, out);
     }
     match (source.class, destination.class) {
+        (DatatypeClass::Compound, DatatypeClass::Compound) => {
+            convert_compound_datatype_bytes_into(bytes, source, destination, src_size, dst_size, out)
+        }
+        (DatatypeClass::String, DatatypeClass::String)
+            if src_size != dst_size
+                || source.string_padding() != destination.string_padding()
+                || source.char_set() != destination.char_set() =>
+        {
+            convert_fixed_string_bytes_into(bytes, source, destination, src_size, dst_size, out)
+        }
         (DatatypeClass::FloatingPoint, DatatypeClass::FloatingPoint) => {
+            if src_size == dst_size
+                && source.class_bits[0] & !1 == destination.class_bits[0] & !1
+                && source.class_bits[1..] == destination.class_bits[1..]
+                && source.properties == destination.properties
+            {
+                converted_element_count(bytes.len(), src_size)?;
+                let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
+                next.copy_from_slice(bytes);
+                if source.byte_order() != destination.byte_order() {
+                    for record in next.chunks_exact_mut(src_size) {
+                        record.reverse();
+                    }
+                }
+                *out = next;
+                return Ok(());
+            }
             convert_float_bytes_to_order_into(
                 bytes,
-                src_size,
+                FloatSource::from_datatype(source, src_size)?,
                 source.byte_order(),
-                dst_size,
-                destination.byte_order(),
+                FloatTarget::from_datatype(destination, dst_size)?,
                 out,
             )
         }
@@ -412,6 +630,143 @@ pub(crate) fn convert_between_datatypes_into(
             source.class, source.size, destination.class, destination.size
         ))),
     }
+}
+
+fn convert_enum_bytes_into(
+    bytes: &[u8],
+    source: &DatatypeMessage,
+    destination: &DatatypeMessage,
+    src_size: usize,
+    dst_size: usize,
+    allow_unmatched_names: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    converted_element_count(bytes.len(), src_size)?;
+    if dst_size == 0 {
+        return Err(Error::InvalidFormat("enum destination size is zero".into()));
+    }
+    if same_datatype_representation(source, destination)? {
+        let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
+        next.copy_from_slice(bytes);
+        *out = next;
+        return Ok(());
+    }
+
+    let by_name = destination
+        .enum_member_bytes()?
+        .collect::<Result<HashMap<_, _>>>()?;
+    let mut by_value = HashMap::new();
+    for member in source.enum_member_bytes()? {
+        let (name, value) = member?;
+        let Some(&destination_value) = by_name.get(name) else {
+            if allow_unmatched_names {
+                // Typed reads historically accept same-code enum definitions.
+                // Map shared names and leave other values to numeric conversion
+                // and the destination Rust type's validation.
+                continue;
+            }
+            return Err(Error::Unsupported(format!(
+                "destination enum has no member '{name}'"
+            )));
+        };
+        if value.len() != src_size || destination_value.len() != dst_size {
+            return Err(Error::InvalidFormat(
+                "enum member value size does not match its datatype".into(),
+            ));
+        }
+        by_value.insert(value, destination_value);
+    }
+
+    let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
+    let mut numeric_layouts = None;
+    for (record, output) in bytes
+        .chunks_exact(src_size)
+        .zip(next.chunks_exact_mut(dst_size))
+    {
+        if let Some(value) = by_value.get(record) {
+            output.copy_from_slice(value);
+        } else {
+            if allow_unmatched_names && src_size != dst_size {
+                return Err(Error::InvalidFormat(
+                    "enum value has no matching destination member".into(),
+                ));
+            }
+            // Typed reads historically reinterpreted same-width codes. Keep
+            // their signed representation until the Rust type validates it.
+            let (src, dst) = match numeric_layouts {
+                Some(layouts) => layouts,
+                None => {
+                    let src = IntegerLayout::from_datatype(source, src_size)?;
+                    let dst = if allow_unmatched_names {
+                        IntegerLayout::full(dst_size, src.signed)
+                    } else {
+                        IntegerLayout::from_datatype(destination, dst_size)?
+                    };
+                    let layouts = (src, dst);
+                    numeric_layouts = Some(layouts);
+                    layouts
+                }
+            };
+            convert_integer_bytes_into(
+                record,
+                src,
+                source.byte_order(),
+                output,
+                dst,
+                destination.byte_order(),
+            )?;
+        }
+    }
+    *out = next;
+    Ok(())
+}
+
+fn convert_fixed_string_bytes_into(
+    bytes: &[u8],
+    source: &DatatypeMessage,
+    destination: &DatatypeMessage,
+    src_size: usize,
+    dst_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if source.char_set() != destination.char_set() {
+        return Err(Error::Unsupported(
+            "fixed string conversion between different character sets".into(),
+        ));
+    }
+    let src_padding = source.string_padding().unwrap_or(1);
+    let dst_padding = destination.string_padding().unwrap_or(1);
+    if src_padding > 2 || dst_padding > 2 || dst_size == 0 {
+        return Err(Error::InvalidFormat(
+            "invalid fixed string size or padding for conversion".into(),
+        ));
+    }
+    converted_element_count(bytes.len(), src_size)?;
+    let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
+    if dst_padding == 2 {
+        next.fill(b' ');
+    }
+    let dst_capacity = dst_size - usize::from(dst_padding == 0);
+    for (record, output) in bytes
+        .chunks_exact(src_size)
+        .zip(next.chunks_exact_mut(dst_size))
+    {
+        let nchars = if src_padding == 2 {
+            record
+                .iter()
+                .rposition(|&byte| byte != b' ')
+                .map_or(0, |index| index + 1)
+        } else {
+            record
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(src_size)
+        }
+        .min(dst_capacity);
+        output[..nchars].copy_from_slice(&record[..nchars]);
+    }
+    *out = next;
+    Ok(())
 }
 
 fn convert_array_datatype_bytes_into(
@@ -479,6 +834,143 @@ fn array_dims_vec(datatype: &DatatypeMessage) -> Result<Vec<u64>> {
     datatype.array_dims_iter()?.collect()
 }
 
+fn convert_compound_datatype_bytes_into(
+    bytes: &[u8],
+    source: &DatatypeMessage,
+    destination: &DatatypeMessage,
+    src_size: usize,
+    dst_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    converted_element_count(bytes.len(), src_size)?;
+    if dst_size == 0 {
+        return Err(Error::InvalidFormat(
+            "compound conversion destination size is zero".into(),
+        ));
+    }
+
+    let src_fields = compound_fields_by_offset(source)?;
+    let dst_fields = compound_fields_by_offset(destination)?;
+    let matching_prefix = compound_prefix_matches(&src_fields, &dst_fields)?;
+    if matching_prefix && src_fields.len() == dst_fields.len() && src_size == dst_size {
+        out.try_reserve_exact(bytes.len().saturating_sub(out.len()))
+            .map_err(|err| {
+                Error::InvalidFormat(format!("compound conversion allocation failed: {err}"))
+            })?;
+        out.clear();
+        out.extend_from_slice(bytes);
+        return Ok(());
+    }
+
+    let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
+    if matching_prefix && src_fields.len() != dst_fields.len() {
+        // HDF5 copies the prefix through the last matching field for an
+        // unchanged prefix subset. Any remaining destination bytes stay zero.
+        let last = &src_fields[src_fields.len().min(dst_fields.len()) - 1];
+        let prefix_len = last.byte_offset + last.size;
+        for (src, dst) in bytes
+            .chunks_exact(src_size)
+            .zip(next.chunks_exact_mut(dst_size))
+        {
+            dst[..prefix_len].copy_from_slice(&src[..prefix_len]);
+        }
+    } else {
+        let members: HashMap<_, _> = src_fields
+            .iter()
+            .map(|field| (field.raw_name, field))
+            .collect();
+        let mut matched = Vec::new();
+        for dst in &dst_fields {
+            if let Some(&src) = members.get(dst.raw_name) {
+                let unchanged = same_datatype_representation(&src.datatype, &dst.datatype)?;
+                matched.push((src, dst, unchanged));
+            }
+        }
+
+        let mut converted = Vec::new();
+        for (src_record, dst_record) in bytes
+            .chunks_exact(src_size)
+            .zip(next.chunks_exact_mut(dst_size))
+        {
+            for &(src, dst, unchanged) in &matched {
+                let src_bytes = &src_record[src.byte_offset..src.byte_offset + src.size];
+                let dst_bytes = &mut dst_record[dst.byte_offset..dst.byte_offset + dst.size];
+                if unchanged {
+                    dst_bytes.copy_from_slice(src_bytes);
+                    continue;
+                }
+                convert_between_datatypes_into(
+                    src_bytes,
+                    &src.datatype,
+                    &dst.datatype,
+                    &mut converted,
+                )?;
+                if converted.len() != dst_bytes.len() {
+                    return Err(Error::InvalidFormat(format!(
+                        "compound field '{}' conversion produced {} bytes, expected {}",
+                        dst.name,
+                        converted.len(),
+                        dst_bytes.len()
+                    )));
+                }
+                dst_bytes.copy_from_slice(&converted);
+            }
+        }
+    }
+    *out = next;
+    Ok(())
+}
+
+fn compound_fields_by_offset(datatype: &DatatypeMessage) -> Result<Vec<CompoundFieldView<'_>>> {
+    let mut fields = datatype
+        .compound_fields_iter()?
+        .collect::<Result<Vec<_>>>()?;
+    fields.sort_unstable_by_key(|field| field.byte_offset);
+    Ok(fields)
+}
+
+fn compound_prefix_matches(
+    source: &[CompoundFieldView<'_>],
+    destination: &[CompoundFieldView<'_>],
+) -> Result<bool> {
+    for (src, dst) in source.iter().zip(destination) {
+        if src.raw_name != dst.raw_name
+            || src.byte_offset != dst.byte_offset
+            || !same_datatype_representation(&src.datatype, &dst.datatype)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn same_datatype_representation(
+    source: &DatatypeMessage,
+    destination: &DatatypeMessage,
+) -> Result<bool> {
+    if source.class != destination.class || source.size != destination.size {
+        return Ok(false);
+    }
+    if source.version == destination.version
+        && source.class_bits == destination.class_bits
+        && source.properties == destination.properties
+    {
+        return Ok(true);
+    }
+    match source.class {
+        DatatypeClass::Compound => {
+            let src_fields = compound_fields_by_offset(source)?;
+            let dst_fields = compound_fields_by_offset(destination)?;
+            Ok(src_fields.len() == dst_fields.len()
+                && compound_prefix_matches(&src_fields, &dst_fields)?)
+        }
+        DatatypeClass::Array => Ok(array_dims_vec(source)? == array_dims_vec(destination)?
+            && same_datatype_representation(&source.array_base()?, &destination.array_base()?)?),
+        _ => Ok(source.class_bits == destination.class_bits
+            && source.properties == destination.properties),
+    }
+}
+
 fn is_integer_like_class(class: DatatypeClass) -> bool {
     matches!(
         class,
@@ -527,24 +1019,66 @@ fn target_float<T: H5Type>() -> Option<usize> {
 
 impl FloatSource {
     fn from_datatype(datatype: &DatatypeMessage, size: usize) -> Result<Self> {
-        validate_float_size(size, "source")?;
-        let layout = if is_standard_float_layout(datatype, size) {
-            None
-        } else {
-            Some(FloatLayout {
-                fields: datatype.float_fields().ok_or_else(|| {
-                    Error::InvalidFormat("floating-point datatype fields are missing".into())
-                })?,
-                exponent_bias: datatype.exponent_bias().ok_or_else(|| {
-                    Error::InvalidFormat("floating-point exponent bias is missing".into())
-                })?,
-            })
+        let layout = FloatLayout::from_datatype(datatype, size)?;
+        Ok(Self {
+            size,
+            layout: (!is_standard_float_layout(datatype, size)).then_some(layout),
+        })
+    }
+}
+
+impl FloatLayout {
+    fn from_datatype(datatype: &DatatypeMessage, size: usize) -> Result<Self> {
+        if !(1..=16).contains(&size) {
+            return Err(Error::Unsupported(format!(
+                "floating-point layouts support 1- through 16-byte payloads, got {size}"
+            )));
+        }
+        if datatype.version >= 3 && datatype.class_bits[0] & 0x40 != 0 {
+            return Err(Error::Unsupported("VAX floating-point byte order".into()));
+        }
+        let fields = datatype.float_fields().ok_or_else(|| {
+            Error::InvalidFormat("floating-point datatype fields are missing".into())
+        })?;
+        let exponent_bias = datatype.exponent_bias().ok_or_else(|| {
+            Error::InvalidFormat("floating-point exponent bias is missing".into())
+        })?;
+        let normalization = match datatype.mantissa_normalization() {
+            Some(0) => FloatNormalization::Explicit,
+            Some(2) => FloatNormalization::Implied,
+            _ => {
+                return Err(Error::Unsupported(
+                    "floating-point mantissa normalization is unsupported".into(),
+                ));
+            }
         };
-        Ok(Self { size, layout })
+        let storage_bits = size * 8;
+        if usize::from(fields.sign_position) >= storage_bits
+            || !(1..=127).contains(&fields.exponent_size)
+            || !(1..=127).contains(&fields.mantissa_size)
+            || usize::from(fields.exponent_position) + usize::from(fields.exponent_size)
+                > storage_bits
+            || usize::from(fields.mantissa_position) + usize::from(fields.mantissa_size)
+                > storage_bits
+        {
+            return Err(Error::InvalidFormat(
+                "floating-point layout fields exceed their storage size".into(),
+            ));
+        }
+        Ok(Self {
+            fields,
+            exponent_bias,
+            normalization,
+        })
     }
 }
 
 fn is_standard_float_layout(datatype: &DatatypeMessage, size: usize) -> bool {
+    if datatype.mantissa_normalization() != Some(2)
+        || (datatype.version >= 3 && datatype.class_bits[0] & 0x40 != 0)
+    {
+        return false;
+    }
     let Some(fields) = datatype.float_fields() else {
         return false;
     };
@@ -581,38 +1115,32 @@ fn is_standard_float_layout(datatype: &DatatypeMessage, size: usize) -> bool {
 
 fn convert_integer_bytes_into(
     bytes: &[u8],
-    src_size: usize,
-    src_signed: bool,
+    source: IntegerLayout,
     src_order: Option<ByteOrder>,
     out: &mut [u8],
-    dst_size: usize,
-    dst_signed: bool,
+    destination: IntegerLayout,
+    dst_order: Option<ByteOrder>,
 ) -> Result<()> {
-    validate_integer_conversion_buffers(bytes, src_size, out, dst_size)?;
-    for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = if src_signed {
-            IntegerValue::Signed(read_signed(chunk, src_order))
-        } else {
-            IntegerValue::Unsigned(read_unsigned(chunk, src_order))
-        };
-        let raw = clamp_integer(value, dst_size, dst_signed);
-        let dst = conversion_output_window(out, idx, dst_size)?;
-        write_uint_ordered(dst, raw, None);
+    validate_integer_conversion_buffers(bytes, source.size, out, destination.size)?;
+    for (idx, chunk) in bytes.chunks_exact(source.size).enumerate() {
+        let value = source.decode(chunk, src_order);
+        let bits = clamp_integer(value, destination.precision, destination.signed);
+        let dst = conversion_output_window(out, idx, destination.size)?;
+        write_uint_ordered(dst, destination.pack(bits), dst_order);
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn convert_integer_bytes_to_order_into(
     bytes: &[u8],
-    src_size: usize,
-    src_signed: bool,
+    source: IntegerLayout,
     src_order: Option<ByteOrder>,
-    dst_size: usize,
-    dst_signed: bool,
+    destination: IntegerLayout,
     dst_order: Option<ByteOrder>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let src_size = source.size;
+    let dst_size = destination.size;
     if src_size == 0 || dst_size == 0 || src_size > 16 || dst_size > 16 {
         return Err(Error::Unsupported(
             "integer conversion supports 1..=16 byte integer payloads".into(),
@@ -626,28 +1154,41 @@ fn convert_integer_bytes_to_order_into(
     }
 
     let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
-    for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = if src_signed {
-            IntegerValue::Signed(read_signed(chunk, src_order))
-        } else {
-            IntegerValue::Unsigned(read_unsigned(chunk, src_order))
-        };
-        let raw = clamp_integer(value, dst_size, dst_signed);
-        let dst = conversion_output_window(next.as_mut_slice(), idx, dst_size)?;
-        write_uint_ordered(dst, raw, dst_order);
-    }
+    convert_integer_bytes_into(bytes, source, src_order, &mut next, destination, dst_order)?;
     *out = next;
     Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
-enum IntegerValue {
+pub(crate) enum IntegerValue {
     Signed(i128),
     Unsigned(u128),
 }
 
-fn clamp_integer(value: IntegerValue, dst_size: usize, dst_signed: bool) -> u128 {
-    let bits = dst_size * 8;
+/// Decode one integer element from its declared file byte order into its
+/// logical value. Storage padding does not participate in the value.
+pub(crate) fn read_integer_bits(bytes: &[u8], datatype: &DatatypeMessage) -> Result<IntegerValue> {
+    if !is_integer_like_class(datatype.class) {
+        return Err(Error::InvalidFormat("datatype is not integer-like".into()));
+    }
+    let size = usize::try_from(datatype.size)
+        .map_err(|_| Error::InvalidFormat("datatype size does not fit in usize".into()))?;
+    if !(1..=16).contains(&size) {
+        return Err(Error::Unsupported(
+            "integer conversion supports 1..=16 byte integer payloads".into(),
+        ));
+    }
+    if bytes.len() != size {
+        return Err(Error::InvalidFormat(format!(
+            "integer element has {} bytes, expected {size}",
+            bytes.len()
+        )));
+    }
+    let layout = IntegerLayout::from_datatype(datatype, size)?;
+    Ok(layout.decode(bytes, datatype.byte_order()))
+}
+
+fn clamp_integer(value: IntegerValue, bits: usize, dst_signed: bool) -> u128 {
     if dst_signed {
         let (min, max) = signed_bounds(bits);
         let clamped = match value {
@@ -719,18 +1260,6 @@ fn read_unsigned(bytes: &[u8], byte_order: Option<ByteOrder>) -> u128 {
     value
 }
 
-fn read_signed(bytes: &[u8], byte_order: Option<ByteOrder>) -> i128 {
-    let n = bytes.len().min(16);
-    let unsigned = read_unsigned(bytes, byte_order);
-    let bits = n * 8;
-    let sign_bit = 1u128 << (bits - 1);
-    if unsigned & sign_bit == 0 || bits == 128 {
-        unsigned as i128
-    } else {
-        (unsigned as i128) - (1i128 << bits)
-    }
-}
-
 fn write_uint_ordered(bytes: &mut [u8], value: u128, byte_order: Option<ByteOrder>) {
     if cfg!(target_endian = "little") {
         for (idx, byte) in bytes.iter_mut().enumerate() {
@@ -764,10 +1293,37 @@ fn convert_float_source_bytes_into(
 ) -> Result<()> {
     validate_float_size(dst_size, "target")?;
     validate_conversion_buffers(bytes, source.size, out, dst_size, "source float")?;
+    // HDF5's bitwise converter rounds ties and underflow differently from
+    // native arithmetic. Use it when the source differs from a native float.
+    let custom_ieee_width = source.layout.is_some() && matches!(source.size, 4 | 8);
+    let swapped_with_conversion =
+        byte_order_requires_swap(src_order) && (source.layout.is_some() || source.size > dst_size);
+    let software_layouts = (custom_ieee_width || swapped_with_conversion).then(|| {
+        (
+            source
+                .layout
+                .unwrap_or_else(|| ieee_float_layout(source.size)),
+            PackedFloatTarget::new(ieee_float_layout(dst_size), 0),
+        )
+    });
     for (idx, chunk) in bytes.chunks_exact(source.size).enumerate() {
-        let value = read_float_source(chunk, source, src_order)?;
         let dst = conversion_output_window(out, idx, dst_size)?;
-        write_float_ordered(dst, value, None)?;
+        if let Some((source_layout, target_layout)) = software_layouts {
+            let components =
+                float_layout_components(read_unsigned(chunk, src_order), source_layout);
+            if matches!(components.magnitude, FloatMagnitude::Finite { .. }) {
+                write_uint_ordered(dst, target_layout.pack_components(components), None);
+                continue;
+            }
+        }
+        if let Some(layout) = source.layout.filter(|_| dst_size == 4) {
+            let raw = read_unsigned(chunk, src_order);
+            let bits = decode_float_layout(raw, layout, 8, 23);
+            dst.copy_from_slice(&(bits as u32).to_ne_bytes());
+        } else {
+            let value = read_float_source(chunk, source, src_order)?;
+            write_float_ordered(dst, value, None)?;
+        }
     }
     Ok(())
 }
@@ -781,31 +1337,58 @@ fn convert_float_bytes_to_order(
     dst_order: Option<ByteOrder>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    convert_float_bytes_to_order_into(bytes, src_size, src_order, dst_size, dst_order, &mut out)?;
+    validate_float_size(src_size, "source")?;
+    validate_float_size(dst_size, "target")?;
+    convert_float_bytes_to_order_into(
+        bytes,
+        FloatSource {
+            size: src_size,
+            layout: None,
+        },
+        src_order,
+        FloatTarget {
+            size: dst_size,
+            order: dst_order,
+            layout: None,
+        },
+        &mut out,
+    )?;
     Ok(out)
 }
 
 fn convert_float_bytes_to_order_into(
     bytes: &[u8],
-    src_size: usize,
+    source: FloatSource,
     src_order: Option<ByteOrder>,
-    dst_size: usize,
-    dst_order: Option<ByteOrder>,
+    destination: FloatTarget,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    validate_float_size(src_size, "source")?;
-    validate_float_size(dst_size, "target")?;
-    if !bytes.len().is_multiple_of(src_size) {
-        return Err(Error::InvalidFormat(format!(
-            "byte count {} is not a multiple of source float size {src_size}",
-            bytes.len()
-        )));
-    }
-    let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
-    for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = read_float(chunk, src_size, src_order)?;
-        let dst = conversion_output_window(next.as_mut_slice(), idx, dst_size)?;
-        write_float_ordered(dst, value, dst_order)?;
+    converted_element_count(bytes.len(), source.size)?;
+    let mut next = zeroed_conversion_output(bytes.len(), source.size, destination.size)?;
+    let records = bytes
+        .chunks_exact(source.size)
+        .zip(next.chunks_exact_mut(destination.size));
+    if source.layout.is_none() && destination.layout.is_none() {
+        for (chunk, dst) in records {
+            let value = read_float_source(chunk, source, src_order)?;
+            write_float_ordered(dst, value, destination.order)?;
+        }
+    } else {
+        let source_layout = source
+            .layout
+            .unwrap_or_else(|| ieee_float_layout(source.size));
+        let target_layout = destination
+            .layout
+            .unwrap_or_else(|| PackedFloatTarget::new(ieee_float_layout(destination.size), 0));
+        for (chunk, dst) in records {
+            let components =
+                float_layout_components(read_unsigned(chunk, src_order), source_layout);
+            write_uint_ordered(
+                dst,
+                target_layout.pack_components(components),
+                destination.order,
+            );
+        }
     }
     *out = next;
     Ok(())
@@ -824,12 +1407,13 @@ fn convert_integer_to_float_bytes(
 
 fn convert_integer_to_float_bytes_into(
     bytes: &[u8],
-    src_size: usize,
-    src_signed: bool,
+    source: IntegerLayout,
     src_order: Option<ByteOrder>,
     out: &mut [u8],
     dst_size: usize,
+    dst_order: Option<ByteOrder>,
 ) -> Result<()> {
+    let src_size = source.size;
     if src_size == 0 || src_size > 16 {
         return Err(Error::Unsupported(
             "integer-to-float conversion supports 1..=16 byte integer payloads".into(),
@@ -838,13 +1422,12 @@ fn convert_integer_to_float_bytes_into(
     validate_float_size(dst_size, "target")?;
     validate_conversion_buffers(bytes, src_size, out, dst_size, "source integer")?;
     for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = if src_signed {
-            read_signed(chunk, src_order) as f64
-        } else {
-            read_unsigned(chunk, src_order) as f64
+        let value = match source.decode(chunk, src_order) {
+            IntegerValue::Signed(value) => value as f64,
+            IntegerValue::Unsigned(value) => value as f64,
         };
         let dst = conversion_output_window(out, idx, dst_size)?;
-        write_float_ordered(dst, value, None)?;
+        write_float_ordered(dst, value, dst_order)?;
     }
     Ok(())
 }
@@ -859,42 +1442,58 @@ fn convert_integer_to_float_bytes_to_order(
     dst_order: Option<ByteOrder>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    validate_float_size(dst_size, "target")?;
     convert_integer_to_float_bytes_to_order_into(
-        bytes, src_size, src_signed, src_order, dst_size, dst_order, &mut out,
+        bytes,
+        IntegerLayout::full(src_size, src_signed),
+        src_order,
+        FloatTarget {
+            size: dst_size,
+            order: dst_order,
+            layout: None,
+        },
+        &mut out,
     )?;
     Ok(out)
 }
 
 fn convert_integer_to_float_bytes_to_order_into(
     bytes: &[u8],
-    src_size: usize,
-    src_signed: bool,
+    source: IntegerLayout,
     src_order: Option<ByteOrder>,
-    dst_size: usize,
-    dst_order: Option<ByteOrder>,
+    destination: FloatTarget,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let src_size = source.size;
     if src_size == 0 || src_size > 16 {
         return Err(Error::Unsupported(
             "integer-to-float conversion supports 1..=16 byte integer payloads".into(),
         ));
     }
-    validate_float_size(dst_size, "target")?;
-    if !bytes.len().is_multiple_of(src_size) {
-        return Err(Error::InvalidFormat(format!(
-            "byte count {} is not a multiple of source integer size {src_size}",
-            bytes.len()
-        )));
-    }
+    let dst_size = destination.size;
+    converted_element_count(bytes.len(), src_size)?;
     let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
-    for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = if src_signed {
-            read_signed(chunk, src_order) as f64
-        } else {
-            read_unsigned(chunk, src_order) as f64
-        };
-        let dst = conversion_output_window(next.as_mut_slice(), idx, dst_size)?;
-        write_float_ordered(dst, value, dst_order)?;
+    if let Some(layout) = destination.layout {
+        for (src, dst) in bytes
+            .chunks_exact(src_size)
+            .zip(next.chunks_exact_mut(dst_size))
+        {
+            let (negative, magnitude) = match source.decode(src, src_order) {
+                IntegerValue::Signed(value) => (value < 0, value.unsigned_abs()),
+                IntegerValue::Unsigned(value) => (false, value),
+            };
+            let bits = layout.pack_finite(negative, magnitude, 0, FloatRounding::Integer);
+            write_uint_ordered(dst, bits, destination.order);
+        }
+    } else {
+        convert_integer_to_float_bytes_into(
+            bytes,
+            source,
+            src_order,
+            &mut next,
+            dst_size,
+            destination.order,
+        )?;
     }
     *out = next;
     Ok(())
@@ -916,9 +1515,10 @@ fn convert_float_source_to_integer_bytes_into(
     source: FloatSource,
     src_order: Option<ByteOrder>,
     out: &mut [u8],
-    dst_size: usize,
-    dst_signed: bool,
+    destination: IntegerLayout,
+    dst_order: Option<ByteOrder>,
 ) -> Result<()> {
+    let dst_size = destination.size;
     if dst_size == 0 || dst_size > 16 {
         return Err(Error::Unsupported(
             "float-to-integer conversion supports 1..=16 byte integer targets".into(),
@@ -926,12 +1526,49 @@ fn convert_float_source_to_integer_bytes_into(
     }
     validate_conversion_buffers(bytes, source.size, out, dst_size, "source float")?;
     for (idx, chunk) in bytes.chunks_exact(source.size).enumerate() {
-        let value = read_float_source(chunk, source, src_order)?;
-        let raw = clamp_float_to_integer(value, dst_size, dst_signed);
+        let bits = if let Some(layout) = source.layout {
+            let components = float_layout_components(read_unsigned(chunk, src_order), layout);
+            clamp_integer(
+                truncate_float_components(components),
+                destination.precision,
+                destination.signed,
+            )
+        } else {
+            let value = read_float_source(chunk, source, src_order)?;
+            clamp_float_to_integer(value, destination.precision, destination.signed)
+        };
         let dst = conversion_output_window(out, idx, dst_size)?;
-        write_uint_ordered(dst, raw, None);
+        write_uint_ordered(dst, destination.pack(bits), dst_order);
     }
     Ok(())
+}
+
+fn truncate_float_components(components: FloatComponents) -> IntegerValue {
+    let magnitude = match components.magnitude {
+        FloatMagnitude::Nan | FloatMagnitude::Finite { significand: 0, .. } => 0,
+        FloatMagnitude::Infinity => u128::MAX,
+        FloatMagnitude::Finite {
+            significand,
+            binary_exponent,
+            ..
+        } => {
+            if binary_exponent <= -128 {
+                0
+            } else if binary_exponent < 0 {
+                significand >> (-binary_exponent as u32)
+            } else if binary_exponent >= 128 || significand > u128::MAX >> (binary_exponent as u32)
+            {
+                u128::MAX
+            } else {
+                significand << (binary_exponent as u32)
+            }
+        }
+    };
+    if components.negative {
+        IntegerValue::Signed(i128::try_from(magnitude).map_or(i128::MIN, |magnitude| -magnitude))
+    } else {
+        IntegerValue::Unsigned(magnitude)
+    }
 }
 
 #[cfg(test)]
@@ -944,22 +1581,31 @@ fn convert_float_to_integer_bytes_to_order(
     dst_order: Option<ByteOrder>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    validate_float_size(src_size, "source")?;
     convert_float_to_integer_bytes_to_order_into(
-        bytes, src_size, src_order, dst_size, dst_signed, dst_order, &mut out,
+        bytes,
+        FloatSource {
+            size: src_size,
+            layout: None,
+        },
+        src_order,
+        IntegerLayout::full(dst_size, dst_signed),
+        dst_order,
+        &mut out,
     )?;
     Ok(out)
 }
 
 fn convert_float_to_integer_bytes_to_order_into(
     bytes: &[u8],
-    src_size: usize,
+    source: FloatSource,
     src_order: Option<ByteOrder>,
-    dst_size: usize,
-    dst_signed: bool,
+    destination: IntegerLayout,
     dst_order: Option<ByteOrder>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    validate_float_size(src_size, "source")?;
+    let dst_size = destination.size;
+    let src_size = source.size;
     if dst_size == 0 || dst_size > 16 {
         return Err(Error::Unsupported(
             "float-to-integer conversion supports 1..=16 byte integer targets".into(),
@@ -972,12 +1618,14 @@ fn convert_float_to_integer_bytes_to_order_into(
         )));
     }
     let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
-    for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = read_float(chunk, src_size, src_order)?;
-        let raw = clamp_float_to_integer(value, dst_size, dst_signed);
-        let dst = conversion_output_window(next.as_mut_slice(), idx, dst_size)?;
-        write_uint_ordered(dst, raw, dst_order);
-    }
+    convert_float_source_to_integer_bytes_into(
+        bytes,
+        source,
+        src_order,
+        &mut next,
+        destination,
+        dst_order,
+    )?;
     *out = next;
     Ok(())
 }
@@ -1101,52 +1749,134 @@ fn read_float_source(
     source: FloatSource,
     byte_order: Option<ByteOrder>,
 ) -> Result<f64> {
-    if source.layout.is_none() {
+    let Some(layout) = source.layout else {
         return read_float(bytes, source.size, byte_order);
-    }
+    };
     let input = bytes
         .get(..source.size)
         .ok_or_else(|| Error::InvalidFormat("floating-point payload is truncated".into()))?;
-    let layout = source.layout.ok_or_else(|| {
-        Error::InvalidFormat("floating-point layout missing after validation".into())
-    })?;
-    decode_float_layout(read_unsigned(input, byte_order), layout)
+    Ok(f64::from_bits(decode_float_layout(
+        read_unsigned(input, byte_order),
+        layout,
+        11,
+        52,
+    )))
 }
 
-fn decode_float_layout(raw: u128, layout: FloatLayout) -> Result<f64> {
+struct FloatComponents {
+    negative: bool,
+    magnitude: FloatMagnitude,
+}
+
+enum FloatMagnitude {
+    Finite {
+        significand: u128,
+        binary_exponent: i128,
+        subnormal: bool,
+    },
+    Infinity,
+    Nan,
+}
+
+fn float_layout_components(raw: u128, layout: FloatLayout) -> FloatComponents {
     let fields = layout.fields;
-    if fields.exponent_size > 127 || fields.mantissa_size > 127 {
-        return Err(Error::Unsupported(
-            "floating-point conversion supports field sizes up to 127 bits".into(),
-        ));
-    }
-    let sign = ((raw >> fields.sign_position) & 1) != 0;
-    let exponent_mask = (1u128 << fields.exponent_size) - 1;
-    let mantissa_mask = (1u128 << fields.mantissa_size) - 1;
-    let exponent = (raw >> fields.exponent_position) & exponent_mask;
-    let mantissa = (raw >> fields.mantissa_position) & mantissa_mask;
-    let max_exponent = exponent_mask;
-    let sign_mul = if sign { -1.0 } else { 1.0 };
-
-    if exponent == max_exponent {
-        if mantissa == 0 {
-            return Ok(sign_mul * f64::INFINITY);
-        }
-        return Ok(f64::NAN);
-    }
-
-    let denom = 2f64.powi(i32::from(fields.mantissa_size));
-    let fraction = mantissa as f64 / denom;
-    let value = if exponent == 0 {
-        if mantissa == 0 {
-            0.0
+    let negative = (raw >> fields.sign_position) & 1 != 0;
+    let exponent_max = unsigned_max(usize::from(fields.exponent_size));
+    let exponent = (raw >> fields.exponent_position) & exponent_max;
+    let mantissa =
+        (raw >> fields.mantissa_position) & unsigned_max(usize::from(fields.mantissa_size));
+    let explicit = layout.normalization == FloatNormalization::Explicit;
+    if exponent == exponent_max {
+        let explicit_leading_one = 1_u128 << (fields.mantissa_size - 1);
+        let nan = mantissa != 0 && !(explicit && mantissa == explicit_leading_one);
+        let magnitude = if nan {
+            FloatMagnitude::Nan
         } else {
-            fraction * 2f64.powi(1 - layout.exponent_bias as i32)
-        }
+            FloatMagnitude::Infinity
+        };
+        return FloatComponents {
+            negative,
+            magnitude,
+        };
+    }
+
+    let significand = if !explicit && exponent != 0 {
+        (1_u128 << fields.mantissa_size) | mantissa
     } else {
-        (1.0 + fraction) * 2f64.powi(exponent as i32 - layout.exponent_bias as i32)
+        mantissa
     };
-    Ok(sign_mul * value)
+    let binary_exponent = exponent as i128 + i128::from(explicit || exponent == 0)
+        - i128::from(layout.exponent_bias)
+        - i128::from(fields.mantissa_size);
+    FloatComponents {
+        negative,
+        magnitude: FloatMagnitude::Finite {
+            significand,
+            binary_exponent,
+            subnormal: exponent == 0,
+        },
+    }
+}
+
+fn decode_float_layout(
+    raw: u128,
+    layout: FloatLayout,
+    exponent_bits: u32,
+    fraction_bits: u32,
+) -> u64 {
+    let components = float_layout_components(raw, layout);
+    let sign = u64::from(components.negative) << (exponent_bits + fraction_bits);
+    let output_infinity = ((1_u64 << exponent_bits) - 1) << fraction_bits;
+    let (significand, scale) = match components.magnitude {
+        FloatMagnitude::Finite {
+            significand,
+            binary_exponent,
+            ..
+        } => (significand, binary_exponent),
+        FloatMagnitude::Infinity => return sign | output_infinity,
+        FloatMagnitude::Nan => return sign | output_infinity | (1 << (fraction_bits - 1)),
+    };
+    if significand == 0 {
+        return sign;
+    }
+    let leading_bit = 127 - significand.leading_zeros();
+    let exponent = scale.saturating_add(i128::from(leading_bit));
+    let output_bias = (1_i128 << (exponent_bits - 1)) - 1;
+    if exponent > output_bias {
+        return sign | output_infinity;
+    }
+    if exponent >= 1 - output_bias {
+        let fraction = if leading_bit > fraction_bits {
+            round_float_right(significand, leading_bit - fraction_bits) as u64
+        } else {
+            (significand << (fraction_bits - leading_bit)) as u64
+        };
+        let biased = (exponent + output_bias) as u64;
+        let magnitude = ((biased - 1) << fraction_bits) + fraction;
+        return sign | magnitude;
+    }
+
+    // A subnormal encodes its significand in units of the smallest value.
+    // Round at that precision directly instead of scaling a rounded float.
+    let shift = 1 - output_bias - i128::from(fraction_bits) - scale;
+    let magnitude = if shift > 128 {
+        0
+    } else if shift > 0 {
+        round_float_right(significand, shift as u32) as u64
+    } else {
+        (significand << (-shift) as u32) as u64
+    };
+    sign | magnitude
+}
+
+fn round_float_right(significand: u128, shift: u32) -> u128 {
+    let halfway = 1_u128 << (shift - 1);
+    if shift == 128 {
+        return u128::from(significand > halfway);
+    }
+    let rounded = significand >> shift;
+    let discarded = significand & ((1_u128 << shift) - 1);
+    rounded + u128::from(discarded > halfway || (discarded == halfway && rounded & 1 != 0))
 }
 
 fn write_float_ordered(bytes: &mut [u8], value: f64, byte_order: Option<ByteOrder>) -> Result<()> {
@@ -1163,8 +1893,216 @@ fn write_float_ordered(bytes: &mut [u8], value: f64, byte_order: Option<ByteOrde
     Ok(())
 }
 
-fn clamp_float_to_integer(value: f64, dst_size: usize, dst_signed: bool) -> u128 {
-    let bits = dst_size * 8;
+#[derive(Clone, Copy)]
+struct FloatTarget {
+    size: usize,
+    order: Option<ByteOrder>,
+    layout: Option<PackedFloatTarget>,
+}
+
+#[derive(Clone, Copy)]
+struct PackedFloatTarget {
+    fields: FloatFields,
+    exponent_bias: i64,
+    max_exponent: u128,
+    mantissa_mask: u128,
+    padding: u128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatRounding {
+    Normal,
+    Subnormal,
+    Integer,
+}
+
+fn ieee_float_layout(size: usize) -> FloatLayout {
+    let (exponent_size, mantissa_size, exponent_bias) = match size {
+        4 => (8, 23, 127),
+        8 => (11, 52, 1023),
+        _ => unreachable!("standard floating-point width was validated"),
+    };
+    FloatLayout {
+        fields: FloatFields {
+            sign_position: (size * 8 - 1) as u8,
+            exponent_position: mantissa_size,
+            exponent_size,
+            mantissa_position: 0,
+            mantissa_size,
+        },
+        exponent_bias,
+        normalization: FloatNormalization::Implied,
+    }
+}
+
+impl FloatTarget {
+    fn from_datatype(datatype: &DatatypeMessage, size: usize) -> Result<Self> {
+        let order = datatype.byte_order();
+        if is_standard_float_layout(datatype, size) {
+            return Ok(Self {
+                size,
+                order,
+                layout: None,
+            });
+        }
+        let layout = FloatLayout::from_datatype(datatype, size)?;
+        if layout.normalization != FloatNormalization::Implied
+            || datatype.internal_padding() != Some(0)
+        {
+            return Err(Error::Unsupported(
+                "custom float destinations require implied normalization and zero internal padding"
+                    .into(),
+            ));
+        }
+        let offset =
+            usize::from(datatype.bit_offset().ok_or_else(|| {
+                Error::InvalidFormat("floating-point bit offset is missing".into())
+            })?);
+        let precision =
+            usize::from(datatype.precision().ok_or_else(|| {
+                Error::InvalidFormat("floating-point precision is missing".into())
+            })?);
+        if precision == 0 || offset + precision > size * 8 {
+            return Err(Error::InvalidFormat(
+                "floating-point precision window exceeds destination storage".into(),
+            ));
+        }
+        let fields = layout.fields;
+        let field_bits = (1u128 << fields.sign_position)
+            | (unsigned_max(usize::from(fields.exponent_size)) << fields.exponent_position)
+            | (unsigned_max(usize::from(fields.mantissa_size)) << fields.mantissa_position);
+        let precision_bits = unsigned_max(offset + precision) & !unsigned_max(offset);
+        if field_bits.count_ones()
+            != 1 + u32::from(fields.exponent_size) + u32::from(fields.mantissa_size)
+            || field_bits & !precision_bits != 0
+        {
+            return Err(Error::InvalidFormat(
+                "floating-point destination fields overlap or exceed its precision window".into(),
+            ));
+        }
+        let mut padding = 0;
+        if datatype.class_bits[0] & 0x02 != 0 {
+            padding |= unsigned_max(offset);
+        }
+        if datatype.class_bits[0] & 0x04 != 0 {
+            padding |= unsigned_max(size * 8) & !unsigned_max(offset + precision);
+        }
+        Ok(Self {
+            size,
+            order,
+            layout: Some(PackedFloatTarget::new(layout, padding)),
+        })
+    }
+}
+
+impl PackedFloatTarget {
+    fn new(layout: FloatLayout, padding: u128) -> Self {
+        let fields = layout.fields;
+        Self {
+            fields,
+            exponent_bias: i64::from(layout.exponent_bias),
+            max_exponent: unsigned_max(usize::from(fields.exponent_size)),
+            mantissa_mask: unsigned_max(usize::from(fields.mantissa_size)),
+            padding,
+        }
+    }
+
+    fn pack_components(self, components: FloatComponents) -> u128 {
+        let negative = components.negative;
+        match components.magnitude {
+            FloatMagnitude::Finite {
+                significand,
+                binary_exponent,
+                subnormal,
+            } => {
+                let rounding = if subnormal {
+                    FloatRounding::Subnormal
+                } else {
+                    FloatRounding::Normal
+                };
+                self.pack_finite(negative, significand, binary_exponent, rounding)
+            }
+            FloatMagnitude::Infinity => self.pack(negative, self.max_exponent, 0),
+            FloatMagnitude::Nan => self.pack(negative, self.max_exponent, self.mantissa_mask),
+        }
+    }
+
+    fn pack(self, negative: bool, exponent: u128, mantissa: u128) -> u128 {
+        self.padding
+            | (u128::from(negative) << self.fields.sign_position)
+            | (exponent << self.fields.exponent_position)
+            | (mantissa << self.fields.mantissa_position)
+    }
+
+    // The input magnitude is exactly significand * 2^binary_exponent.
+    fn pack_finite(
+        self,
+        negative: bool,
+        significand: u128,
+        binary_exponent: i128,
+        rounding: FloatRounding,
+    ) -> u128 {
+        if significand == 0 {
+            return self.pack(negative, 0, 0);
+        }
+        let from_integer = rounding == FloatRounding::Integer;
+        let mantissa_bits = i128::from(self.fields.mantissa_size);
+        let leading = i128::from(127 - significand.leading_zeros());
+        let exponent = binary_exponent.saturating_add(leading + i128::from(self.exponent_bias));
+        let max_exponent = self.max_exponent as i128;
+        if exponent > max_exponent || (!from_integer && exponent == max_exponent) {
+            return self.pack(negative, self.max_exponent, 0);
+        }
+
+        let fraction = significand ^ (1u128 << leading);
+        if exponent <= 0 && !from_integer {
+            // HDF5 places the leading bit separately for a subnormal result.
+            // A carry while rounding the remaining fraction does not move it.
+            let leading_position = mantissa_bits + exponent - 1;
+            let mantissa = if leading_position >= 0 {
+                let leading_bit = 1u128 << leading_position;
+                let fraction = rescale_significand(fraction, leading_position - leading, false);
+                leading_bit | (fraction & (leading_bit - 1))
+            } else {
+                u128::from(leading_position == -1)
+            };
+            return self.pack(negative, 0, mantissa);
+        }
+
+        let mantissa = rescale_significand(fraction, mantissa_bits - leading, from_integer);
+        if mantissa <= self.mantissa_mask {
+            return self.pack(negative, exponent as u128, mantissa);
+        }
+        if rounding == FloatRounding::Subnormal {
+            return self.pack(negative, exponent as u128, 0);
+        }
+        if exponent == max_exponent - 1 && !from_integer {
+            // HDF5 retains the greatest finite value when float rounding alone
+            // would overflow it.
+            return self.pack(negative, exponent as u128, self.mantissa_mask);
+        }
+        self.pack(negative, (exponent + 1).min(max_exponent) as u128, 0)
+    }
+}
+
+fn rescale_significand(significand: u128, shift: i128, ties_to_even: bool) -> u128 {
+    if shift >= 0 {
+        return significand << shift;
+    }
+    let discarded_bits = -shift;
+    if discarded_bits > 128 {
+        return 0;
+    }
+    let truncated = significand.checked_shr(discarded_bits as u32).unwrap_or(0);
+    let halfway = 1u128 << (discarded_bits - 1);
+    let discarded = significand & (halfway | (halfway - 1));
+    truncated
+        + u128::from(
+            discarded > halfway || (discarded == halfway && (!ties_to_even || truncated & 1 != 0)),
+        )
+}
+
+fn clamp_float_to_integer(value: f64, bits: usize, dst_signed: bool) -> u128 {
     if dst_signed {
         let (min, max) = signed_bounds(bits);
         if value.is_nan() {
@@ -1203,16 +2141,18 @@ pub(crate) fn maybe_swap_elements(
         return;
     }
 
-    let need_swap = match byte_order {
-        Some(ByteOrder::BigEndian) => cfg!(target_endian = "little"),
-        Some(ByteOrder::LittleEndian) => cfg!(target_endian = "big"),
-        None => false,
-    };
-
-    if need_swap {
+    if byte_order_requires_swap(byte_order) {
         for chunk in bytes.chunks_exact_mut(element_size) {
             chunk.reverse();
         }
+    }
+}
+
+fn byte_order_requires_swap(byte_order: Option<ByteOrder>) -> bool {
+    match byte_order {
+        Some(ByteOrder::BigEndian) => cfg!(target_endian = "little"),
+        Some(ByteOrder::LittleEndian) => cfg!(target_endian = "big"),
+        None => false,
     }
 }
 
@@ -1234,7 +2174,7 @@ mod tests {
             class: DatatypeClass::FixedPoint,
             class_bits,
             size,
-            properties: Vec::new(),
+            properties: [0u16.to_le_bytes(), ((size * 8) as u16).to_le_bytes()].concat(),
         }
     }
 
@@ -1271,7 +2211,7 @@ mod tests {
             class: DatatypeClass::Time,
             class_bits,
             size,
-            properties: Vec::new(),
+            properties: ((size * 8) as u16).to_le_bytes().to_vec(),
         }
     }
 

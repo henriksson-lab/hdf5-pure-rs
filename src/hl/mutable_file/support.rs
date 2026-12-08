@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use crate::error::{Error, Result};
 use crate::format::checksum::checksum_metadata;
+use crate::format::chunk_grid::ChunkGrid;
+use crate::format::object_header::ObjectHeaderMessageLocation;
 use crate::format::superblock::Superblock;
 use crate::hl::file::{FileInner, FileIntent};
 use crate::io::reader::HdfReader;
@@ -49,16 +51,70 @@ impl MutableFile {
         Ok(())
     }
 
+    pub(super) fn encoded_object_header_nil_size(
+        message: &ObjectHeaderMessageLocation,
+        data_len: usize,
+    ) -> Result<u16> {
+        Self::usize_to_u16(
+            data_len + message.trailing_gap,
+            "null object-header message size",
+        )
+    }
+
+    pub(super) fn remove_object_header_message(
+        &mut self,
+        message: &ObjectHeaderMessageLocation,
+        null_len: u16,
+    ) -> Result<()> {
+        let Some((chunk_start, check_len)) = message.checksum else {
+            let pos = self.physical_addr(message.type_offset, "object-header message")?;
+            // Version 1 has a two-byte type and an eight-byte message header.
+            let mut null_message = vec![0; 8 + usize::from(null_len)];
+            null_message[2..4].copy_from_slice(&null_len.to_le_bytes());
+            self.write_handle.seek(SeekFrom::Start(pos))?;
+            self.write_handle.write_all(&null_message)?;
+            return Ok(());
+        };
+        let pos = self.physical_addr(chunk_start, "object-header chunk")?;
+        let mut header = vec![0; check_len];
+        {
+            let mut guard = self.inner.lock();
+            guard.reader.seek(chunk_start)?;
+            guard.reader.read_bytes_into(&mut header)?;
+        }
+        let start = usize::try_from(message.type_offset - chunk_start).map_err(|_| {
+            Error::InvalidFormat("object-header message offset exceeds usize".into())
+        })?;
+        let data_start = usize::try_from(message.data_offset - chunk_start)
+            .map_err(|_| Error::InvalidFormat("object-header data offset exceeds usize".into()))?;
+
+        // Stock HDF5 disallows a trailing gap in a chunk with any NIL message.
+        // Shift later messages just far enough for the new NIL to cover the gap.
+        let messages_end = header.len() - message.trailing_gap;
+        let null_end = data_start + usize::from(null_len);
+        header.copy_within(null_end - message.trailing_gap..messages_end, null_end);
+        header[start..null_end].fill(0);
+        header[start + 1..start + 3].copy_from_slice(&null_len.to_le_bytes());
+
+        header.extend_from_slice(&checksum_metadata(&header).to_le_bytes());
+        self.write_handle.seek(SeekFrom::Start(pos))?;
+        self.write_handle.write_all(&header)?;
+        Ok(())
+    }
+
     /// Reopen the read handle to pick up file changes.
     pub(super) fn reopen_reader(&mut self) -> Result<()> {
         let read_file = fs::File::open(&self.path)?;
         let mut reader = HdfReader::new(BufReader::new(read_file));
         let superblock = Superblock::read(&mut reader)?;
         self.superblock = superblock.clone();
-        *self.inner.lock() = FileInner {
+        let mut inner = self.inner.lock();
+        let origins = inner.origins.clone();
+        *inner = FileInner {
             reader,
             superblock,
             path: Some(self.path.clone()),
+            origins,
             intent: FileIntent::ReadWrite,
             access_plist: crate::hl::plist::file_access::FileAccess::default(),
             dset_no_attrs_hint: false,
@@ -68,42 +124,107 @@ impl MutableFile {
         Ok(())
     }
 
-    pub(super) fn linear_chunk_index(
+    pub(super) fn array_chunk_index(
+        info: &crate::hl::dataset::DatasetInfo,
         chunk_coords: &[u64],
-        data_dims: &[u64],
         chunk_dims: &[u64],
     ) -> Result<usize> {
-        if chunk_coords.len() != data_dims.len() || chunk_dims.len() != data_dims.len() {
+        Self::array_chunk_grid(info, chunk_dims)?.index(chunk_coords)
+    }
+
+    pub(super) fn array_chunk_grid(
+        info: &crate::hl::dataset::DatasetInfo,
+        chunk_dims: &[u64],
+    ) -> Result<ChunkGrid> {
+        let max_dims = info
+            .dataspace
+            .max_dims
+            .as_deref()
+            .unwrap_or(&info.dataspace.dims);
+        ChunkGrid::new(max_dims, chunk_dims)
+    }
+
+    pub(super) fn array_chunk_entry_format(
+        &self,
+        info: &crate::hl::dataset::DatasetInfo,
+        chunk_dims: &[u64],
+    ) -> Result<(bool, usize)> {
+        let filtered = info
+            .filter_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| !pipeline.filters.is_empty());
+        if !filtered {
+            return Ok((false, 0));
+        }
+        let element_size = Self::u64_to_usize(u64::from(info.datatype.size), "datatype size")?;
+        let chunk_bytes = Self::expected_chunk_len(chunk_dims, element_size)?;
+        Ok((
+            true,
+            Self::filtered_chunk_size_len(
+                info.layout.version,
+                chunk_bytes,
+                self.superblock.sizeof_size,
+            ),
+        ))
+    }
+
+    pub(super) fn clear_array_chunk_slots(
+        &mut self,
+        regions: BTreeMap<(u64, usize), Vec<u64>>,
+        element_size: usize,
+    ) -> Result<()> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let address_width = usize::from(self.superblock.sizeof_addr);
+        let mut undefined_address = [0; 8];
+        let undefined_address = Self::undefined_addr_bytes_into(
+            &mut undefined_address,
+            address_width,
+            "cleared array chunk address",
+        )?;
+        if element_size < address_width {
             return Err(Error::InvalidFormat(
-                "chunk coordinate rank does not match dataset rank".into(),
+                "array chunk entry is shorter than its address".into(),
             ));
         }
 
-        let mut index = 0usize;
-        for ((&coord, &dim), &chunk) in chunk_coords.iter().zip(data_dims).zip(chunk_dims) {
-            if chunk == 0 {
-                return Err(Error::InvalidFormat("zero chunk dimension".into()));
+        self.write_handle.flush()?;
+        let mut input = fs::File::open(&self.path)?;
+        let mut updates = Vec::with_capacity(regions.len());
+        for ((start, payload_size), elements) in regions {
+            let physical = self.physical_addr(start, "array chunk index block")?;
+            let len = payload_size.checked_add(4).ok_or_else(|| {
+                Error::InvalidFormat("array chunk index block length overflow".into())
+            })?;
+            let mut image = vec![0; len];
+            input.seek(SeekFrom::Start(physical))?;
+            input.read_exact(&mut image)?;
+            let (payload, checksum) = image.split_at_mut(payload_size);
+            for element in elements {
+                let offset = element.checked_sub(start).ok_or_else(|| {
+                    Error::InvalidFormat("array chunk entry precedes its block".into())
+                })?;
+                let offset = Self::u64_to_usize(offset, "array chunk entry offset")?;
+                let end = offset
+                    .checked_add(element_size)
+                    .ok_or_else(|| Error::InvalidFormat("array chunk entry end overflow".into()))?;
+                let entry = payload.get_mut(offset..end).ok_or_else(|| {
+                    Error::InvalidFormat("array chunk entry exceeds its block".into())
+                })?;
+                let (address, fields) = entry.split_at_mut(address_width);
+                address.copy_from_slice(undefined_address);
+                fields.fill(0);
             }
-            let chunks_in_dim = dim
-                .checked_add(chunk - 1)
-                .ok_or_else(|| Error::InvalidFormat("chunk count overflow".into()))?
-                / chunk;
-            let scaled = coord / chunk;
-            if scaled >= chunks_in_dim {
-                return Err(Error::Unsupported(
-                    "fixed-array chunk index updates can replace existing chunks only".into(),
-                ));
-            }
-            let count = usize::try_from(chunks_in_dim)
-                .map_err(|_| Error::InvalidFormat("chunks per dimension overflow".into()))?;
-            let scaled = usize::try_from(scaled)
-                .map_err(|_| Error::InvalidFormat("chunk coordinate overflow".into()))?;
-            index = index
-                .checked_mul(count)
-                .and_then(|value| value.checked_add(scaled))
-                .ok_or_else(|| Error::InvalidFormat("chunk index overflow".into()))?;
+            checksum.copy_from_slice(&checksum_metadata(payload).to_le_bytes());
+            updates.push((physical, image));
         }
-        Ok(index)
+
+        for (physical, image) in updates {
+            self.write_handle.seek(SeekFrom::Start(physical))?;
+            self.write_handle.write_all(&image)?;
+        }
+        Ok(())
     }
 
     pub(super) fn filtered_chunk_size_len(
@@ -245,7 +366,10 @@ impl MutableFile {
         Ok(pos)
     }
 
-    pub(super) fn rewrite_superblock_eof(&mut self, eof_addr: u64) -> Result<()> {
+    pub(super) fn rewrite_superblock_eof(&mut self) -> Result<()> {
+        // The superblock stores the physical end-of-address marker. Object
+        // addresses elsewhere in the file remain relative to the base.
+        let eof_addr = self.write_handle.seek(SeekFrom::End(0))?;
         if self.superblock.version >= 2 {
             let sb = crate::format::superblock::Superblock {
                 eof_addr,
@@ -316,24 +440,6 @@ impl MutableFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn linear_chunk_index_rejects_zero_chunk_dimension() {
-        let err = MutableFile::linear_chunk_index(&[0], &[10], &[0]).unwrap_err();
-        assert!(
-            err.to_string().contains("zero chunk dimension"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn linear_chunk_index_rejects_chunk_count_overflow() {
-        let err = MutableFile::linear_chunk_index(&[0], &[u64::MAX], &[2]).unwrap_err();
-        assert!(
-            err.to_string().contains("chunk count overflow"),
-            "unexpected error: {err}"
-        );
-    }
 
     #[test]
     fn checksum_offset_addition_rejects_overflow() {

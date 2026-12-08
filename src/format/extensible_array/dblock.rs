@@ -346,7 +346,7 @@ pub(super) fn append_data_block_elements<R: Read + Seek>(
         chunk_size_len,
         data_block_addr,
         data_block_elements,
-        page_init,
+        page_init.map(|bits| (bits, 0)),
         count,
         elements,
         &mut checksum_scratch,
@@ -362,7 +362,7 @@ pub(super) fn append_data_block_elements_with_scratch<R: Read + Seek>(
     chunk_size_len: usize,
     data_block_addr: u64,
     data_block_elements: usize,
-    page_init: Option<&[u8]>,
+    page_init: Option<(&[u8], usize)>,
     count: usize,
     elements: &mut Vec<FixedArrayElement>,
     checksum_scratch: &mut Vec<u8>,
@@ -448,9 +448,16 @@ pub(super) fn append_data_block_elements_with_scratch<R: Read + Seek>(
                     "extensible array data block page address",
                 )
             })?;
-            let page_initialized = page_init
-                .map(|bits| super::bit_is_set(bits, page_index))
-                .unwrap_or(true);
+            let page_initialized = if let Some((bits, first_bit)) = page_init {
+                let bit = super::checked_usize_add(
+                    first_bit,
+                    page_index,
+                    "extensible-array page bitmap position",
+                )?;
+                super::bit_is_set(bits, bit)
+            } else {
+                true
+            };
             if page_initialized {
                 checksum_scratch.clear();
                 checksum_scratch.resize(page_size, 0);

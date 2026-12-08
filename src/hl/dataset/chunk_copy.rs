@@ -1,6 +1,7 @@
 use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
+use crate::format::chunk_grid::chunk_skips_filters;
 use crate::format::messages::filter_pipeline::FilterPipelineMessage;
 use crate::io::reader::HdfReader;
 
@@ -19,6 +20,22 @@ struct ChunkCopyPlan {
 }
 
 impl Dataset {
+    pub(super) fn chunk_filter_pipeline<'a>(
+        info: &'a DatasetInfo,
+        chunk_ctx: &ChunkReadContext<'_>,
+        coords: &[u64],
+    ) -> Option<&'a FilterPipelineMessage> {
+        info.filter_pipeline.as_ref().filter(|pipeline| {
+            !pipeline.filters.is_empty()
+                && !chunk_skips_filters(
+                    info.layout.chunk_flags,
+                    chunk_ctx.data_dims,
+                    chunk_ctx.chunk_dims,
+                    coords,
+                )
+        })
+    }
+
     pub(super) fn is_deflate_only_pipeline(pipeline: &FilterPipelineMessage) -> bool {
         pipeline.filters.len() == 1
             && pipeline.filters[0].id == crate::format::messages::filter_pipeline::FILTER_DEFLATE

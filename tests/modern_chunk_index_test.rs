@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use hdf5_pure_rust::format::checksum::checksum_metadata;
-use hdf5_pure_rust::{Dataset, File, H5Type, IntoSelection};
+use hdf5_pure_rust::format::messages::data_layout::ChunkIndexType;
+use hdf5_pure_rust::format::messages::filter_pipeline::FILTER_NBIT;
+use hdf5_pure_rust::{Dataset, File, H5Type, IntoSelection, Selection};
 
 fn dataset_len(ds: &Dataset) -> hdf5_pure_rust::Result<usize> {
     Ok(usize::try_from(ds.size()?).unwrap())
@@ -123,6 +126,82 @@ fn test_v4_fixed_array_chunks_read() {
         &(0..100).collect::<Vec<_>>(),
     )
     .unwrap();
+}
+
+#[test]
+fn test_v4_linear_indexes_use_maximum_chunk_grid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reference_chunk_grids.h5");
+    let generated = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sys
+import h5py
+import numpy as np
+from h5py import h5d, h5p, h5s, h5t
+
+data = np.arange(16, dtype="<i4").reshape((4, 4))
+with h5py.File(sys.argv[1], "w", libver=("v110", "v110")) as f:
+    for name, maxshape in [("fixed", (8, 8)), ("ea_max", (None, 8)), ("ea_axis", (4, None))]:
+        f.create_dataset(name, data=data, chunks=(2, 2), maxshape=maxshape, fillvalue=-1)
+
+    dcpl = h5p.create(h5p.DATASET_CREATE)
+    dcpl.set_chunk((2, 2))
+    dcpl.set_alloc_time(h5d.ALLOC_TIME_EARLY)
+    space = h5s.create_simple((4, 4), (8, 8))
+    implicit = h5d.create(f.id, b"implicit", h5t.STD_I32LE, space, dcpl=dcpl)
+    h5py.Dataset(implicit)[:] = data
+
+with h5py.File(sys.argv[1], "r") as f:
+    for name, dataset in f.items():
+        np.testing.assert_array_equal(dataset[:], data, err_msg=name)
+"#,
+        )
+        .arg(&path)
+        .output()
+        .expect("run h5py fixture generator");
+    assert!(
+        generated.status.success(),
+        "h5py fixture generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let f = File::open(&path).unwrap();
+    let physical = fs::read(&path).unwrap();
+    let expected: Vec<i32> = (0..16).collect();
+    for (name, index_type) in [
+        ("fixed", ChunkIndexType::FixedArray),
+        ("ea_max", ChunkIndexType::ExtensibleArray),
+        ("ea_axis", ChunkIndexType::ExtensibleArray),
+        ("implicit", ChunkIndexType::Implicit),
+    ] {
+        let ds = f.dataset(name).unwrap();
+        assert_eq!(ds.info().unwrap().layout.chunk_index_type, Some(index_type));
+        let mut full = [0i32; 16];
+        read_dataset_into(&ds, &mut full).unwrap();
+        assert_eq!(full.as_slice(), expected, "{name}");
+
+        let mut slab = [0i32; 4];
+        read_dataset_slice_into(&ds, (1..3, 1..3), &mut slab).unwrap();
+        assert_eq!(slab, [5, 6, 9, 10], "{name}");
+
+        let mut offsets = Vec::new();
+        ds.visit_chunk_infos(|offset, _, addr, _| {
+            offsets.push(offset.to_vec());
+            let start = usize::try_from(addr).unwrap();
+            let value = i32::from_le_bytes(physical[start..start + 4].try_into().unwrap());
+            assert_eq!(
+                i64::from(value),
+                (offset[0] * 4 + offset[1]) as i64,
+                "{name}"
+            );
+            Ok(())
+        })
+        .unwrap();
+        offsets.sort();
+        assert_eq!(offsets, [[0, 0], [0, 2], [2, 0], [2, 2]], "{name}");
+    }
 }
 
 #[test]
@@ -300,6 +379,10 @@ fn test_v4_implicit_2d_edge_chunks_read() {
     assert_eq!(vals[7], 7);
     assert_eq!(vals[27], 27);
     assert_eq!(vals[34], 34);
+    let points = Selection::Points(vec![vec![4, 6], vec![0, 0], vec![3, 6], vec![4, 6]]);
+    let mut selected = [0i32; 4];
+    ds.read_slice_into(points, &mut selected).unwrap();
+    assert_eq!(selected, [34, 0, 27, 34]);
 }
 
 #[test]
@@ -754,6 +837,64 @@ fn test_nbit_filter_compound_member_parity_vectors() {
             .map(|value| value.to_bits())
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn test_nbit_filter_accepts_wide_compound_metadata_in_both_pipeline_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let generated = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import os
+import sys
+import h5py
+import numpy as np
+from h5py import h5d, h5p, h5s, h5t, h5z
+
+dtype = np.dtype([("f" + str(i), "<u2") for i in range(300)])
+data = np.empty(4, dtype=dtype)
+for i, name in enumerate(dtype.names):
+    data[name] = i + np.arange(4, dtype=np.uint16)
+
+for name, bounds in [("legacy", ("earliest", "v108")), ("modern", ("v110", "v110"))]:
+    path = os.path.join(sys.argv[1], name + ".h5")
+    with h5py.File(path, "w", libver=bounds) as f:
+        dcpl = h5p.create(h5p.DATASET_CREATE)
+        dcpl.set_chunk((4,))
+        dcpl.set_filter(h5z.FILTER_NBIT)
+        space = h5s.create_simple((4,))
+        dataset = h5py.Dataset(h5d.create(f.id, b"data", h5t.py_create(dtype), space, dcpl=dcpl))
+        dataset[:] = data
+    with h5py.File(path, "r") as f:
+        np.testing.assert_array_equal(f["data"][:], data, err_msg=name)
+"#,
+        )
+        .arg(dir.path())
+        .output()
+        .expect("run h5py NBit fixture generator");
+    assert!(
+        generated.status.success(),
+        "h5py NBit fixture generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let expected: Vec<u8> = (0..4u16)
+        .flat_map(|row| (0..300u16).flat_map(move |member| (row + member).to_le_bytes()))
+        .collect();
+    for (name, version) in [("legacy", 1), ("modern", 2)] {
+        let file = File::open(dir.path().join(format!("{name}.h5"))).unwrap();
+        let dataset = file.dataset("data").unwrap();
+        let pipeline = dataset.info().unwrap().filter_pipeline.unwrap();
+        assert_eq!(pipeline.version, version);
+        assert_eq!(pipeline.filters.len(), 1);
+        assert_eq!(pipeline.filters[0].id, FILTER_NBIT);
+        assert_eq!(pipeline.filters[0].client_data.len(), 1806);
+        assert_eq!(dataset.read_raw().unwrap(), expected, "{name}");
+        let mut tail_field = [0u16; 4];
+        read_dataset_field_into(&dataset, "f299", &mut tail_field).unwrap();
+        assert_eq!(tail_field, [299, 300, 301, 302], "{name}");
+    }
 }
 
 #[test]

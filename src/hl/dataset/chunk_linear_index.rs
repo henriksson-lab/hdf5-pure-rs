@@ -58,7 +58,7 @@ impl Dataset {
             chunk_size_len,
             &mut elements,
         )?;
-        let chunks_per_dim = Self::chunks_per_dim(chunk_ctx.data_dims, chunk_ctx.chunk_dims)?;
+        let stored_grid = Self::stored_chunk_grid(info, chunk_ctx.chunk_dims)?;
         if !Self::has_full_linear_chunk_coverage_1d(elements.iter(), chunk_ctx)? {
             Self::filled_data_into(
                 chunk_ctx.total_bytes / chunk_ctx.element_size,
@@ -117,12 +117,14 @@ impl Dataset {
             if handled.get(chunk_index).copied().unwrap_or(false) {
                 continue;
             }
-            Self::implicit_chunk_coords_into(
-                chunk_index,
-                chunk_ctx.chunk_dims,
-                &chunks_per_dim,
-                &mut coords,
-            )?;
+            stored_grid.coords_into(chunk_index, &mut coords)?;
+            if coords
+                .iter()
+                .zip(chunk_ctx.data_dims)
+                .any(|(start, dim)| start >= dim)
+            {
+                continue;
+            }
             let read_size = usize_from_u64(
                 element.nbytes.unwrap_or(u64_from_usize(
                     chunk_ctx.chunk_bytes,
@@ -153,25 +155,23 @@ impl Dataset {
                 &mut raw_scratch,
             )?;
 
-            if let Some(ref pipeline) = info.filter_pipeline {
-                if !pipeline.filters.is_empty() {
-                    let filtered = filters::apply_pipeline_reverse_with_mask_expected(
-                        &raw_scratch,
-                        pipeline,
-                        chunk_ctx.element_size,
-                        element.filter_mask,
-                        chunk_ctx.chunk_bytes,
-                    )?;
-                    Self::copy_chunk_to_output(
-                        &filtered,
-                        &coords,
-                        chunk_ctx.data_dims,
-                        chunk_ctx.chunk_dims,
-                        chunk_ctx.element_size,
-                        output,
-                    )?;
-                    continue;
-                }
+            if let Some(pipeline) = Self::chunk_filter_pipeline(info, chunk_ctx, &coords) {
+                let filtered = filters::apply_pipeline_reverse_with_mask_expected(
+                    &raw_scratch,
+                    pipeline,
+                    chunk_ctx.element_size,
+                    element.filter_mask,
+                    chunk_ctx.chunk_bytes,
+                )?;
+                Self::copy_chunk_to_output(
+                    &filtered,
+                    &coords,
+                    chunk_ctx.data_dims,
+                    chunk_ctx.chunk_dims,
+                    chunk_ctx.element_size,
+                    output,
+                )?;
+                continue;
             }
 
             Self::copy_chunk_to_output(
@@ -233,7 +233,7 @@ impl Dataset {
             chunk_size_len,
             &mut elements,
         )?;
-        let chunks_per_dim = Self::chunks_per_dim(chunk_ctx.data_dims, chunk_ctx.chunk_dims)?;
+        let stored_grid = Self::stored_chunk_grid(info, chunk_ctx.chunk_dims)?;
         if !Self::has_full_linear_chunk_coverage_1d(elements.iter(), chunk_ctx)? {
             Self::filled_data_into(
                 chunk_ctx.total_bytes / chunk_ctx.element_size,
@@ -292,12 +292,14 @@ impl Dataset {
             if handled.get(chunk_index).copied().unwrap_or(false) {
                 continue;
             }
-            Self::implicit_chunk_coords_into(
-                chunk_index,
-                chunk_ctx.chunk_dims,
-                &chunks_per_dim,
-                &mut coords,
-            )?;
+            stored_grid.coords_into(chunk_index, &mut coords)?;
+            if coords
+                .iter()
+                .zip(chunk_ctx.data_dims)
+                .any(|(start, dim)| start >= dim)
+            {
+                continue;
+            }
             let read_size = usize_from_u64(
                 element.nbytes.unwrap_or(u64_from_usize(
                     chunk_ctx.chunk_bytes,
@@ -328,25 +330,23 @@ impl Dataset {
                 &mut raw_scratch,
             )?;
 
-            if let Some(ref pipeline) = info.filter_pipeline {
-                if !pipeline.filters.is_empty() {
-                    let filtered = filters::apply_pipeline_reverse_with_mask_expected(
-                        &raw_scratch,
-                        pipeline,
-                        chunk_ctx.element_size,
-                        element.filter_mask,
-                        chunk_ctx.chunk_bytes,
-                    )?;
-                    Self::copy_chunk_to_output(
-                        &filtered,
-                        &coords,
-                        chunk_ctx.data_dims,
-                        chunk_ctx.chunk_dims,
-                        chunk_ctx.element_size,
-                        output,
-                    )?;
-                    continue;
-                }
+            if let Some(pipeline) = Self::chunk_filter_pipeline(info, chunk_ctx, &coords) {
+                let filtered = filters::apply_pipeline_reverse_with_mask_expected(
+                    &raw_scratch,
+                    pipeline,
+                    chunk_ctx.element_size,
+                    element.filter_mask,
+                    chunk_ctx.chunk_bytes,
+                )?;
+                Self::copy_chunk_to_output(
+                    &filtered,
+                    &coords,
+                    chunk_ctx.data_dims,
+                    chunk_ctx.chunk_dims,
+                    chunk_ctx.element_size,
+                    output,
+                )?;
+                continue;
             }
 
             Self::copy_chunk_to_output(

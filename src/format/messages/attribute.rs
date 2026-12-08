@@ -1,8 +1,11 @@
 use crate::error::{Error, Result};
 use crate::format::messages::dataspace::{DataspaceMessage, DataspaceType};
 use crate::format::messages::datatype::DatatypeMessage;
+use crate::format::object_header::{MSG_DATASPACE, MSG_DATATYPE};
 
-const ATTRIBUTE_FLAGS_ALL: u8 = 0x03;
+const TYPE_SHARED: u8 = 0x01;
+const DATASPACE_SHARED: u8 = 0x02;
+const ATTRIBUTE_FLAGS_ALL: u8 = TYPE_SHARED | DATASPACE_SHARED;
 
 /// Parsed Attribute message (type 0x000C).
 #[derive(Debug, Clone)]
@@ -19,131 +22,86 @@ pub struct AttributeMessage {
 
 impl AttributeMessage {
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        Self::decode_impl(raw)
-    }
-
-    fn decode_impl(raw: &[u8]) -> Result<Self> {
-        if raw.len() < 6 {
-            return Err(Error::InvalidFormat("attribute message too short".into()));
-        }
-
-        let version = raw[0];
-        match version {
-            1 => Self::decode_v1(raw),
-            2 => Self::decode_v2(raw),
-            3 => Self::decode_v3(raw),
-            _ => Err(Error::InvalidFormat(format!(
-                "attribute message version {version}"
-            ))),
-        }
-    }
-
-    fn decode_v1(raw: &[u8]) -> Result<Self> {
-        // v1: version(1) + reserved(1) + name_size(2) + datatype_size(2) + dataspace_size(2)
-        ensure_available(raw, 0, 8, "attribute v1 header")?;
-        let name_size = usize::from(read_u16_le_at(raw, 2, "attribute v1 name size")?);
-        let dt_size = usize::from(read_u16_le_at(raw, 4, "attribute v1 datatype size")?);
-        let ds_size = usize::from(read_u16_le_at(raw, 6, "attribute v1 dataspace size")?);
-        let mut pos = 8;
-
-        // Name (null-padded to 8-byte boundary)
-        let name = decode_attribute_name(raw, pos, name_size, "attribute v1 name")?;
-        let name_padded = align8(name_size, "attribute v1 name")?;
-        ensure_available(raw, pos, name_padded, "attribute v1 padded name")?;
-        advance_pos(&mut pos, name_padded, "attribute v1 padded name")?;
-
-        // Datatype (padded to 8-byte boundary)
-        let datatype = decode_datatype_message(raw, pos, dt_size, "attribute v1 datatype")?;
-        let dt_padded = align8(dt_size, "attribute v1 datatype")?;
-        ensure_available(raw, pos, dt_padded, "attribute v1 padded datatype")?;
-        advance_pos(&mut pos, dt_padded, "attribute v1 padded datatype")?;
-
-        // Dataspace (padded to 8-byte boundary)
-        let dataspace = decode_dataspace_message(raw, pos, ds_size, "attribute v1 dataspace")?;
-        let ds_padded = align8(ds_size, "attribute v1 dataspace")?;
-        ensure_available(raw, pos, ds_padded, "attribute v1 padded dataspace")?;
-        advance_pos(&mut pos, ds_padded, "attribute v1 padded dataspace")?;
-
-        // Data
-        let data = checked_attribute_data(raw, pos, &datatype, &dataspace, "attribute v1 data")?;
-
-        Ok(Self {
-            version: 1,
-            name,
-            char_encoding: 0,
-            datatype,
-            dataspace,
-            data: data.to_vec(),
+        Self::decode_with_shared(raw, 8, |_, _| {
+            Err(Error::Unsupported(
+                "shared attribute metadata requires a file context".into(),
+            ))
         })
     }
 
-    fn decode_v2(raw: &[u8]) -> Result<Self> {
-        // v2: version(1) + flags(1) + name_size(2) + datatype_size(2) + dataspace_size(2)
-        ensure_available(raw, 0, 8, "attribute v2 header")?;
-        validate_attribute_flags(raw[1])?;
-        let name_size = usize::from(read_u16_le_at(raw, 2, "attribute v2 name size")?);
-        let dt_size = usize::from(read_u16_le_at(raw, 4, "attribute v2 datatype size")?);
-        let ds_size = usize::from(read_u16_le_at(raw, 6, "attribute v2 dataspace size")?);
-        let mut pos = 8;
-
-        // Name (NOT padded in v2)
-        let name = decode_attribute_name(raw, pos, name_size, "attribute v2 name")?;
-        advance_pos(&mut pos, name_size, "attribute v2 name")?;
-
-        // Datatype (NOT padded in v2)
-        let datatype = decode_datatype_message(raw, pos, dt_size, "attribute v2 datatype")?;
-        advance_pos(&mut pos, dt_size, "attribute v2 datatype")?;
-
-        // Dataspace (NOT padded in v2)
-        let dataspace = decode_dataspace_message(raw, pos, ds_size, "attribute v2 dataspace")?;
-        advance_pos(&mut pos, ds_size, "attribute v2 dataspace")?;
-
-        let data = checked_attribute_data(raw, pos, &datatype, &dataspace, "attribute v2 data")?;
-
+    pub(crate) fn decode_with_shared(
+        raw: &[u8],
+        sizeof_size: u8,
+        mut resolve_shared: impl FnMut(u16, &[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let attr = EncodedAttribute::parse(raw)?;
+        let datatype = if attr.flags & TYPE_SHARED != 0 {
+            DatatypeMessage::decode(&resolve_shared(MSG_DATATYPE, attr.datatype)?)?
+        } else {
+            DatatypeMessage::decode(attr.datatype)?
+        };
+        let dataspace = if attr.flags & DATASPACE_SHARED != 0 {
+            let bytes = resolve_shared(MSG_DATASPACE, attr.dataspace)?;
+            DataspaceMessage::decode_with_size(&bytes, sizeof_size)?
+        } else {
+            DataspaceMessage::decode_with_size(attr.dataspace, sizeof_size)?
+        };
+        validate_attribute_data_length(&datatype, &dataspace, attr.data.len())?;
         Ok(Self {
-            version: 2,
-            name,
-            char_encoding: 0,
+            version: attr.version,
+            name: attr.name.to_string(),
+            char_encoding: attr.char_encoding,
             datatype,
             dataspace,
-            data: data.to_vec(),
+            data: attr.data.to_vec(),
         })
     }
 
-    fn decode_v3(raw: &[u8]) -> Result<Self> {
-        // v3: version(1) + flags(1) + name_size(2) + datatype_size(2) + dataspace_size(2) + encoding(1)
-        ensure_available(raw, 0, 9, "attribute v3 header")?;
-        validate_attribute_flags(raw[1])?;
-        let name_size = usize::from(read_u16_le_at(raw, 2, "attribute v3 name size")?);
-        let dt_size = usize::from(read_u16_le_at(raw, 4, "attribute v3 datatype size")?);
-        let ds_size = usize::from(read_u16_le_at(raw, 6, "attribute v3 dataspace size")?);
-        let encoding = raw[8]; // character encoding: 0=ASCII, 1=UTF-8
-        if encoding > 1 {
-            return Err(Error::InvalidFormat(format!(
-                "invalid attribute character encoding {encoding}"
-            )));
+    pub(crate) fn validate_encoding(
+        raw: &[u8],
+        sizeof_size: u8,
+        mut validate_shared: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let attr = EncodedAttribute::parse(raw)?;
+        let datatype = if attr.flags & TYPE_SHARED != 0 {
+            validate_shared(attr.datatype)?;
+            None
+        } else {
+            Some(DatatypeMessage::decode(attr.datatype)?)
+        };
+        let dataspace = if attr.flags & DATASPACE_SHARED != 0 {
+            validate_shared(attr.dataspace)?;
+            None
+        } else {
+            Some(DataspaceMessage::decode_with_size(
+                attr.dataspace,
+                sizeof_size,
+            )?)
+        };
+        if let (Some(datatype), Some(dataspace)) = (datatype, dataspace) {
+            validate_attribute_data_length(&datatype, &dataspace, attr.data.len())?;
         }
-        let mut pos = 9;
+        Ok(())
+    }
 
-        let name = decode_attribute_name(raw, pos, name_size, "attribute v3 name")?;
-        advance_pos(&mut pos, name_size, "attribute v3 name")?;
+    pub(crate) fn datatype_reference_for_deletion(raw: &[u8]) -> Result<Option<&[u8]>> {
+        let attr = EncodedAttribute::parse(raw)?;
+        if attr.flags & DATASPACE_SHARED != 0 {
+            return Err(Error::Unsupported(
+                "deleting an attribute with a shared dataspace is unsupported".into(),
+            ));
+        }
+        Ok((attr.flags & TYPE_SHARED != 0).then_some(attr.datatype))
+    }
 
-        let datatype = decode_datatype_message(raw, pos, dt_size, "attribute v3 datatype")?;
-        advance_pos(&mut pos, dt_size, "attribute v3 datatype")?;
-
-        let dataspace = decode_dataspace_message(raw, pos, ds_size, "attribute v3 dataspace")?;
-        advance_pos(&mut pos, ds_size, "attribute v3 dataspace")?;
-
-        let data = checked_attribute_data(raw, pos, &datatype, &dataspace, "attribute v3 data")?;
-
-        Ok(Self {
-            version: 3,
-            name,
-            char_encoding: encoding,
-            datatype,
-            dataspace,
-            data: data.to_vec(),
-        })
+    pub(crate) fn has_sohm_metadata(raw: &[u8]) -> Result<bool> {
+        let attr = EncodedAttribute::parse(raw)?;
+        // Version 3, type 1 is the shared message table's heap reference.
+        const SOHM: [u8; 2] = [3, 1];
+        Ok(
+            (attr.flags & TYPE_SHARED != 0 && attr.datatype.starts_with(&SOHM))
+                || (attr.flags & DATASPACE_SHARED != 0 && attr.dataspace.starts_with(&SOHM)),
+        )
     }
 
     /// Get total number of elements.
@@ -167,6 +125,93 @@ impl AttributeMessage {
         elements
             .checked_mul(datatype_size)
             .ok_or_else(|| Error::InvalidFormat("attribute data size overflow".into()))
+    }
+}
+
+struct EncodedAttribute<'a> {
+    version: u8,
+    flags: u8,
+    char_encoding: u8,
+    name: &'a str,
+    datatype: &'a [u8],
+    dataspace: &'a [u8],
+    data: &'a [u8],
+}
+
+impl<'a> EncodedAttribute<'a> {
+    fn parse(raw: &'a [u8]) -> Result<Self> {
+        if raw.len() < 6 {
+            return Err(Error::InvalidFormat("attribute message too short".into()));
+        }
+        let version = raw[0];
+        let (header_size, flags, char_encoding) = match version {
+            1 => {
+                ensure_available(raw, 0, 8, "attribute v1 header")?;
+                (8, 0, 0)
+            }
+            2 => {
+                ensure_available(raw, 0, 8, "attribute v2 header")?;
+                validate_attribute_flags(raw[1])?;
+                (8, raw[1], 0)
+            }
+            3 => {
+                ensure_available(raw, 0, 9, "attribute v3 header")?;
+                validate_attribute_flags(raw[1])?;
+                let encoding = raw[8];
+                if encoding > 1 {
+                    return Err(Error::InvalidFormat(format!(
+                        "invalid attribute character encoding {encoding}"
+                    )));
+                }
+                (9, raw[1], encoding)
+            }
+            _ => {
+                return Err(Error::InvalidFormat(format!(
+                    "attribute message version {version}"
+                )))
+            }
+        };
+        let name_size = usize::from(read_u16_le_at(raw, 2, "attribute name size")?);
+        let dtype_size = usize::from(read_u16_le_at(raw, 4, "attribute datatype size")?);
+        let dspace_size = usize::from(read_u16_le_at(raw, 6, "attribute dataspace size")?);
+
+        let name = decode_attribute_name(checked_window(
+            raw,
+            header_size,
+            name_size,
+            "attribute name",
+        )?)?;
+        let name_span = if version == 1 {
+            align8(name_size, "attribute v1 name")?
+        } else {
+            name_size
+        };
+        ensure_available(raw, header_size, name_span, "attribute name")?;
+        let mut pos = header_size;
+        advance_pos(&mut pos, name_span, "attribute name")?;
+
+        let mut next = |size: usize, context: &str| -> Result<&'a [u8]> {
+            let bytes = checked_window(raw, pos, size, context)?;
+            let span = if version == 1 {
+                align8(size, context)?
+            } else {
+                size
+            };
+            ensure_available(raw, pos, span, context)?;
+            advance_pos(&mut pos, span, context)?;
+            Ok(bytes)
+        };
+        let datatype = next(dtype_size, "attribute datatype")?;
+        let dataspace = next(dspace_size, "attribute dataspace")?;
+        Ok(Self {
+            version,
+            flags,
+            char_encoding,
+            name,
+            datatype,
+            dataspace,
+            data: &raw[pos..],
+        })
     }
 }
 
@@ -198,20 +243,6 @@ fn validate_attribute_data_length(
     Ok(())
 }
 
-fn checked_attribute_data<'a>(
-    raw: &'a [u8],
-    pos: usize,
-    datatype: &DatatypeMessage,
-    dataspace: &DataspaceMessage,
-    context: &str,
-) -> Result<&'a [u8]> {
-    let data = raw
-        .get(pos..)
-        .ok_or_else(|| Error::InvalidFormat(format!("{context} offset overflow")))?;
-    validate_attribute_data_length(datatype, dataspace, data.len())?;
-    Ok(data)
-}
-
 fn validate_attribute_flags(flags: u8) -> Result<()> {
     if flags & !ATTRIBUTE_FLAGS_ALL != 0 {
         return Err(Error::InvalidFormat(format!(
@@ -221,36 +252,13 @@ fn validate_attribute_flags(flags: u8) -> Result<()> {
     Ok(())
 }
 
-fn decode_datatype_message(
-    raw: &[u8],
-    pos: usize,
-    len: usize,
-    context: &str,
-) -> Result<DatatypeMessage> {
-    DatatypeMessage::decode(checked_window(raw, pos, len, context)?)
-}
-
-fn decode_dataspace_message(
-    raw: &[u8],
-    pos: usize,
-    len: usize,
-    context: &str,
-) -> Result<DataspaceMessage> {
-    DataspaceMessage::decode(checked_window(raw, pos, len, context)?)
-}
-
-fn decode_attribute_name(
-    raw: &[u8],
-    pos: usize,
-    name_size: usize,
-    context: &str,
-) -> Result<String> {
+fn decode_attribute_name(name_bytes: &[u8]) -> Result<&str> {
+    let name_size = name_bytes.len();
     if name_size <= 1 {
         return Err(Error::InvalidFormat(
             "attribute message name length is invalid".into(),
         ));
     }
-    let name_bytes = checked_window(raw, pos, name_size, context)?;
     let name_text = &name_bytes[..name_size - 1];
     if name_text.contains(&0) {
         return Err(Error::InvalidFormat(
@@ -263,7 +271,6 @@ fn decode_attribute_name(
         ));
     }
     std::str::from_utf8(name_text)
-        .map(str::to_string)
         .map_err(|_| Error::InvalidFormat("attribute name is not UTF-8".into()))
 }
 

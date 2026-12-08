@@ -7,6 +7,9 @@ use crate::format::messages::fill_value::FillValueMessage;
 use crate::format::messages::filter_pipeline::FilterPipelineMessage;
 use crate::format::object_header::{self, ObjectHeader, RawMessage};
 use crate::hl::group::{visit_attr_names_at, visit_attrs_at};
+use crate::io::reader::HdfReader;
+use std::borrow::Cow;
+use std::io::{Read, Seek};
 
 use super::{
     read_le_uint_at, read_u8_at, u64_from_usize, usize_from_u64, Dataset, DatasetAccess, VdsView,
@@ -164,18 +167,17 @@ impl Dataset {
     /// Parse the dataset's metadata from its object header.
     pub fn info(&self) -> Result<DatasetInfo> {
         let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let sizeof_size = guard.superblock.sizeof_size;
         let oh = ObjectHeader::read_at(&mut guard.reader, self.addr)?;
 
-        Self::parse_info(&oh.messages, sizeof_addr, sizeof_size)
+        Self::parse_info(&oh.messages, &mut guard.reader)
     }
 
-    pub(crate) fn parse_info(
+    pub(super) fn parse_info<R: Read + Seek>(
         messages: &[RawMessage],
-        sizeof_addr: u8,
-        sizeof_size: u8,
+        reader: &mut HdfReader<R>,
     ) -> Result<DatasetInfo> {
+        let sizeof_addr = reader.sizeof_addr();
+        let sizeof_size = reader.sizeof_size();
         let mut dataspace = None;
         let mut datatype = None;
         let mut layout = None;
@@ -185,32 +187,45 @@ impl Dataset {
         let mut external_file_list = None;
 
         for msg in messages {
+            let data = if msg.flags & object_header::MSG_FLAG_SHARED != 0
+                && matches!(
+                    msg.msg_type,
+                    object_header::MSG_DATASPACE
+                        | object_header::MSG_DATATYPE
+                        | object_header::MSG_FILL_VALUE
+                        | object_header::MSG_FILL_VALUE_OLD
+                        | object_header::MSG_FILTER_PIPELINE
+                ) {
+                Cow::Owned(object_header::resolve_shared_payload(
+                    reader,
+                    msg.msg_type,
+                    &msg.data,
+                )?)
+            } else {
+                Cow::Borrowed(msg.data.as_slice())
+            };
             match msg.msg_type {
                 object_header::MSG_DATASPACE => {
-                    dataspace = Some(DataspaceMessage::decode(&msg.data)?);
+                    dataspace = Some(DataspaceMessage::decode_with_size(&data, sizeof_size)?);
                 }
                 object_header::MSG_DATATYPE => {
-                    datatype = Some(DatatypeMessage::decode(&msg.data)?);
+                    datatype = Some(DatatypeMessage::decode(&data)?);
                 }
                 object_header::MSG_LAYOUT => {
-                    layout = Some(DataLayoutMessage::decode(
-                        &msg.data,
-                        sizeof_addr,
-                        sizeof_size,
-                    )?);
+                    layout = Some(DataLayoutMessage::decode(&data, sizeof_addr, sizeof_size)?);
                 }
                 object_header::MSG_FILTER_PIPELINE => {
-                    filter_pipeline = Some(FilterPipelineMessage::decode(&msg.data)?);
+                    filter_pipeline = Some(FilterPipelineMessage::decode(&data)?);
                 }
                 object_header::MSG_FILL_VALUE => {
-                    fill_value = Some(FillValueMessage::decode(&msg.data)?);
+                    fill_value = Some(FillValueMessage::decode(&data)?);
                 }
                 object_header::MSG_FILL_VALUE_OLD => {
-                    old_fill_value_raw = Some(msg.data.as_slice());
+                    old_fill_value_raw = Some(data);
                 }
                 object_header::MSG_EXTERNAL_FILE_LIST => {
                     external_file_list = Some(Self::decode_external_file_list(
-                        &msg.data,
+                        &data,
                         usize::from(sizeof_addr),
                         usize::from(sizeof_size),
                     )?);
@@ -222,7 +237,7 @@ impl Dataset {
         if fill_value.is_none() {
             if let (Some(raw), Some(datatype)) = (old_fill_value_raw, datatype.as_ref()) {
                 fill_value = Some(FillValueMessage::decode_old_with_datatype_size(
-                    raw,
+                    &raw,
                     Some(usize_from_u64(u64::from(datatype.size), "datatype size")?),
                 )?);
             }
@@ -422,10 +437,17 @@ impl Dataset {
         if info.layout.layout_class != LayoutClass::Contiguous {
             return Ok(None);
         }
-        Ok(info
+        let Some(addr) = info
             .layout
             .contiguous_addr
-            .filter(|&addr| !crate::io::reader::is_undef_addr(addr)))
+            .filter(|&addr| !crate::io::reader::is_undef_addr(addr))
+        else {
+            return Ok(None);
+        };
+        let base = self.inner.lock().reader.base_addr();
+        addr.checked_add(base)
+            .map(Some)
+            .ok_or_else(|| Error::InvalidFormat("contiguous data file offset overflow".into()))
     }
 
     /// Get the chunk dimensions (None if not chunked).
@@ -655,9 +677,13 @@ impl Dataset {
             .as_ref()
             .map(|pipeline| !pipeline.filters.is_empty())
             .unwrap_or(false);
-        let mut guard = self.inner.lock();
-        let sizeof_addr = usize::from(guard.reader.sizeof_addr());
-        let sizeof_size = usize::from(guard.reader.sizeof_size());
+        let (sizeof_addr, sizeof_size) = {
+            let guard = self.inner.lock();
+            (
+                usize::from(guard.reader.sizeof_addr()),
+                usize::from(guard.reader.sizeof_size()),
+            )
+        };
         match info
             .layout
             .chunk_index_type
@@ -677,8 +703,11 @@ impl Dataset {
                 )?;
             }
             Some(ChunkIndexType::BTreeV1) => {
-                let records =
-                    Self::collect_btree_v1_chunks(&mut guard.reader, idx_addr, data_dims.len())?;
+                let records = Self::collect_btree_v1_chunks(
+                    &mut self.inner.lock().reader,
+                    idx_addr,
+                    data_dims.len(),
+                )?;
                 for record in records {
                     if crate::io::reader::is_undef_addr(record.chunk_addr) {
                         continue;
@@ -702,7 +731,7 @@ impl Dataset {
                 };
                 let mut elements = Vec::new();
                 crate::format::fixed_array::read_fixed_array_chunks_into(
-                    &mut guard.reader,
+                    &mut self.inner.lock().reader,
                     idx_addr,
                     filtered,
                     chunk_size_len,
@@ -724,7 +753,7 @@ impl Dataset {
                 };
                 let mut elements = Vec::new();
                 crate::format::extensible_array::read_extensible_array_chunks_into(
-                    &mut guard.reader,
+                    &mut self.inner.lock().reader,
                     idx_addr,
                     filtered,
                     chunk_size_len,
@@ -746,7 +775,7 @@ impl Dataset {
                 };
                 let mut records = Vec::new();
                 crate::format::btree_v2::collect_all_records_into(
-                    &mut guard.reader,
+                    &mut self.inner.lock().reader,
                     idx_addr,
                     &mut records,
                 )?;
@@ -797,10 +826,12 @@ impl Dataset {
         F: FnMut(&[u64], u32, u64, u64) -> Result<()>,
     {
         let chunks_per_dim = Self::chunks_per_dim(&info.dataspace.dims, chunk_dims)?;
+        let stored_grid = Self::stored_chunk_grid(info, chunk_dims)?;
         let total_chunks = chunks_per_dim
             .iter()
             .try_fold(1usize, |acc, &value| acc.checked_mul(value))
             .ok_or_else(|| Error::InvalidFormat("chunk count overflow".into()))?;
+        let chunk_bytes = u64_from_usize(chunk_bytes, "implicit chunk size")?;
         let mut offset = Vec::new();
         for chunk_index in 0..total_chunks {
             Self::implicit_chunk_coords_into(
@@ -809,19 +840,9 @@ impl Dataset {
                 &chunks_per_dim,
                 &mut offset,
             )?;
-            let addr = idx_addr
-                .checked_add(
-                    u64_from_usize(chunk_index, "implicit chunk index")?
-                        .checked_mul(u64_from_usize(chunk_bytes, "implicit chunk byte size")?)
-                        .ok_or_else(|| Error::InvalidFormat("chunk address overflow".into()))?,
-                )
-                .ok_or_else(|| Error::InvalidFormat("chunk address overflow".into()))?;
-            f(
-                &offset,
-                0,
-                addr,
-                u64_from_usize(chunk_bytes, "implicit chunk size")?,
-            )?;
+            let stored_index = stored_grid.index(&offset)?;
+            let addr = Self::implicit_chunk_offset(idx_addr, stored_index, chunk_bytes)?;
+            f(&offset, 0, addr, chunk_bytes)?;
         }
         Ok(())
     }
@@ -837,18 +858,13 @@ impl Dataset {
     where
         F: FnMut(&[u64], u32, u64, u64) -> Result<()>,
     {
-        let chunks_per_dim = Self::chunks_per_dim(&info.dataspace.dims, chunk_dims)?;
+        let stored_grid = Self::stored_chunk_grid(info, chunk_dims)?;
         let mut offset = Vec::new();
         for (chunk_index, element) in elements.into_iter().enumerate() {
             if crate::io::reader::is_undef_addr(element.addr) {
                 continue;
             }
-            Self::implicit_chunk_coords_into(
-                chunk_index,
-                chunk_dims,
-                &chunks_per_dim,
-                &mut offset,
-            )?;
+            stored_grid.coords_into(chunk_index, &mut offset)?;
             f(
                 &offset,
                 element.filter_mask,

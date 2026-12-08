@@ -12,6 +12,72 @@ fn dataset_attr_names(ds: &Dataset) -> Result<Vec<String>> {
     Ok(names)
 }
 
+#[test]
+fn dense_attribute_writer_orders_equal_hashes_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense_attribute_names.h5");
+    // The first two names share an HDF5 name hash. Supply them in reverse order.
+    let names = [
+        "key087076",
+        "key076628",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "omega",
+        "tau",
+        "xi",
+    ];
+    let values = [29, 17, 1, 1, 1, 1, 1, 1, 1].map(i64::to_le_bytes);
+    let attrs: Vec<_> = names
+        .into_iter()
+        .zip(&values)
+        .map(|(name, data)| AttrSpec {
+            name,
+            shape: &[],
+            dtype: DtypeSpec::I64,
+            data,
+        })
+        .collect();
+    let mut writer = HdfFileWriter::new(fs::File::create(&path).unwrap());
+    writer.begin().unwrap();
+    writer.create_root_group().unwrap();
+    writer
+        .create_dataset_with_attrs(
+            "/",
+            &DatasetSpec {
+                name: "sample",
+                shape: &[1],
+                max_shape: None,
+                dtype: DtypeSpec::U8,
+                data: &[3],
+            },
+            &attrs,
+        )
+        .unwrap();
+    writer.finalize().unwrap();
+
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"import h5py, sys
+with h5py.File(sys.argv[1]) as f:
+    attrs = f["sample"].attrs
+    assert len(attrs) == 9
+    assert attrs["key076628"] == 17
+    assert attrs["key087076"] == 29
+"#,
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No module named 'h5py'") {
+        return;
+    }
+    assert!(output.status.success(), "{stderr}");
+}
+
 fn location_attr_names<L: Location>(location: &L) -> Result<Vec<String>> {
     let mut names = Vec::new();
     location.visit_attr_names(|name| {

@@ -20,9 +20,10 @@ use crate::io::reader::HdfReader;
 
 use super::chunk::reserve_continuation_range;
 use super::{
-    is_undefined_addr, read_le_uint, RawMessage, MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_BTREE_K,
-    MSG_DATASPACE, MSG_DATATYPE, MSG_DRIVER_INFO, MSG_EXTERNAL_FILE_LIST, MSG_FILE_SPACE_INFO,
-    MSG_FILL_VALUE, MSG_FILL_VALUE_OLD, MSG_FILTER_PIPELINE, MSG_FLAG_SHARED, MSG_GROUP_INFO,
+    decode_refcount_message, is_undefined_addr, read_le_uint, MessageLocationCollector, RawMessage,
+    MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_BOGUS, MSG_BTREE_K, MSG_DATASPACE, MSG_DATATYPE,
+    MSG_DRIVER_INFO, MSG_EXTERNAL_FILE_LIST, MSG_FILE_SPACE_INFO, MSG_FILL_VALUE,
+    MSG_FILL_VALUE_OLD, MSG_FILTER_PIPELINE, MSG_FLAG_SHARED, MSG_GROUP_INFO,
     MSG_HEADER_CONTINUATION, MSG_LAYOUT, MSG_LINK, MSG_LINK_INFO, MSG_MDCI, MSG_NIL,
     MSG_OBJ_REF_COUNT, MSG_SHARED_MSG_TABLE, MSG_SYMBOL_TABLE, SHARED_HEAP_ID_LEN,
     SHARED_MESSAGE_MAX_INDEXES, SHARED_MESSAGE_TABLE_VERSION, SHARED_REFERENCE_VERSION_1,
@@ -34,7 +35,8 @@ const MSG_FLAG_DONTSHARE: u8 = 0x04;
 const MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE: u8 = 0x08;
 const MSG_FLAG_MARK_IF_UNKNOWN: u8 = 0x10;
 const MSG_FLAG_WAS_UNKNOWN: u8 = 0x20;
-const MSG_KNOWN_FLAGS: u8 = 0x3f;
+const MSG_FLAG_SHAREABLE: u8 = 0x40;
+const MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS: u8 = 0x80;
 
 /// Decode the message stream of a v1 object header chunk. Walks the chunk
 /// between `[reader.position(), chunk_end)`, dispatches NIL padding and
@@ -50,6 +52,7 @@ pub(super) fn read_v1_messages<R: Read + Seek>(
     continuations: &mut Vec<(u64, u64)>,
     chunk_ranges: &mut Vec<(u64, u64)>,
     chunk_index: u16,
+    collector: &mut MessageLocationCollector,
 ) -> Result<()> {
     while reader.position()? < chunk_end {
         let pos = reader.position()?;
@@ -67,7 +70,7 @@ pub(super) fn read_v1_messages<R: Read + Seek>(
         let msg_type = reader.read_u16()?;
         let msg_size = u64::from(reader.read_u16()?);
         let msg_flags = reader.read_u8()?;
-        validate_message_flags(msg_flags)?;
+        validate_message_flags(msg_type, msg_flags)?;
         reader.skip(3)?;
 
         // Aligned message size (v1 messages are 8-byte aligned)
@@ -134,6 +137,7 @@ pub(super) fn read_v1_messages<R: Read + Seek>(
             reader.sizeof_size(),
         )?;
 
+        collector.record(msg_type, pos, data_start, None);
         messages.push(RawMessage {
             msg_type,
             flags: msg_flags,
@@ -159,15 +163,22 @@ pub(super) fn read_v2_messages<R: Read + Seek>(
     continuations: &mut Vec<(u64, u64)>,
     chunk_ranges: &mut Vec<(u64, u64)>,
     chunk_index: u16,
+    checksum: (u64, usize),
+    collector: &mut MessageLocationCollector,
 ) -> Result<()> {
+    let message_header_size = if has_crt_order { 6 } else { 4 };
+    let first_location = collector.locations.len();
     while reader.position()? < chunk_data_end {
         let pos = reader.position()?;
-        // Minimum message header size: 4 bytes (type:1, size:2, flags:1)
-        let header_end = checked_u64_add(pos, 4, "object header v2 message header")?;
+        let header_end =
+            checked_u64_add(pos, message_header_size, "object header v2 message header")?;
         if header_end > chunk_data_end {
             let remaining =
                 usize_from_u64(chunk_data_end - pos, "object header v2 message padding")?;
             if read_zero_padding(reader, remaining)? {
+                for location in &mut collector.locations[first_location..] {
+                    location.trailing_gap = remaining;
+                }
                 break;
             }
             return Err(Error::InvalidFormat(
@@ -178,19 +189,9 @@ pub(super) fn read_v2_messages<R: Read + Seek>(
         let msg_type = u16::from(reader.read_u8()?);
         let msg_size = u64::from(reader.read_u16()?);
         let msg_flags = reader.read_u8()?;
-        validate_message_flags(msg_flags)?;
+        validate_message_flags(msg_type, msg_flags)?;
 
         let creation_index = if has_crt_order {
-            let creation_order_end = checked_u64_add(
-                reader.position()?,
-                2,
-                "object header v2 message creation order",
-            )?;
-            if creation_order_end > chunk_data_end {
-                return Err(Error::InvalidFormat(
-                    "object header v2 message creation order is truncated".into(),
-                ));
-            }
             Some(reader.read_u16()?)
         } else {
             None
@@ -247,6 +248,7 @@ pub(super) fn read_v2_messages<R: Read + Seek>(
             reader.sizeof_size(),
         )?;
 
+        collector.record(msg_type, pos, data_start, Some(checksum));
         messages.push(RawMessage {
             msg_type,
             flags: msg_flags,
@@ -374,7 +376,7 @@ fn validate_message_payload(
     sizeof_size: u8,
 ) -> Result<()> {
     if msg_type == MSG_SHARED_MSG_TABLE {
-        validate_shared_message_table(data, sizeof_addr)?;
+        decode_shared_message_table_reference(data, sizeof_addr)?;
     }
     if msg_type == MSG_GROUP_INFO {
         validate_group_info_message(data)?;
@@ -384,7 +386,7 @@ fn validate_message_payload(
     }
     if msg_flags & MSG_FLAG_SHARED == 0 {
         if msg_type == MSG_DATASPACE {
-            DataspaceMessage::decode(data)?;
+            DataspaceMessage::decode_with_size(data, sizeof_size)?;
         }
         if msg_type == MSG_LINK_INFO {
             LinkInfoMessage::decode(data, sizeof_addr)?;
@@ -402,7 +404,9 @@ fn validate_message_payload(
             FilterPipelineMessage::decode(data)?;
         }
         if msg_type == MSG_ATTRIBUTE {
-            AttributeMessage::decode(data)?;
+            AttributeMessage::validate_encoding(data, sizeof_size, |reference| {
+                validate_shared_message_reference(reference, sizeof_addr, sizeof_size)
+            })?;
         }
         if msg_type == MSG_LINK {
             LinkMessage::decode(data, sizeof_addr)?;
@@ -430,7 +434,7 @@ fn validate_message_payload(
         }
     }
     if msg_type == MSG_OBJ_REF_COUNT {
-        validate_refcount_message(data)?;
+        decode_refcount_message(data)?;
     }
     if msg_flags & MSG_FLAG_SHARED != 0 {
         validate_shared_message_reference(data, sizeof_addr, sizeof_size)?;
@@ -483,16 +487,6 @@ fn validate_btree_k_message(data: &[u8]) -> Result<()> {
         return Err(Error::InvalidFormat(format!(
             "B-tree K values message version {version}"
         )));
-    }
-    Ok(())
-}
-
-/// Validate an Object Reference Count message (4-byte refcount value).
-fn validate_refcount_message(data: &[u8]) -> Result<()> {
-    if data.len() < 4 {
-        return Err(Error::InvalidFormat(
-            "object refcount message is truncated".into(),
-        ));
     }
     Ok(())
 }
@@ -678,15 +672,8 @@ fn validate_file_space_info_message(data: &[u8], sizeof_addr: u8, sizeof_size: u
     Ok(())
 }
 
-/// Reject message-header flag bytes that set reserved bits or contain
-/// mutually exclusive flag combinations (shared & do-not-share, was-unknown
-/// & fail-if-unknown-on-write, was-unknown without mark-if-unknown).
-fn validate_message_flags(msg_flags: u8) -> Result<()> {
-    if msg_flags & !MSG_KNOWN_FLAGS != 0 {
-        return Err(Error::InvalidFormat(format!(
-            "object header message flags contain reserved bits: {msg_flags:#04x}"
-        )));
-    }
+/// Validate message flags against their native object-header meaning.
+fn validate_message_flags(msg_type: u16, msg_flags: u8) -> Result<()> {
     if msg_flags & MSG_FLAG_SHARED != 0 && msg_flags & MSG_FLAG_DONTSHARE != 0 {
         return Err(Error::InvalidFormat(
             "object header message flags contain shared and do-not-share".into(),
@@ -704,12 +691,37 @@ fn validate_message_flags(msg_flags: u8) -> Result<()> {
             "object header message flags contain was-unknown without mark-if-unknown".into(),
         ));
     }
+    let known = msg_type <= MSG_MDCI && msg_type != MSG_BOGUS;
+    if !known && msg_flags & MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS != 0 {
+        return Err(Error::Unsupported(format!(
+            "unknown object header message {msg_type:#06x} requires support"
+        )));
+    }
+    if known
+        && msg_flags & (MSG_FLAG_SHARED | MSG_FLAG_SHAREABLE) != 0
+        && !matches!(
+            msg_type,
+            MSG_DATASPACE
+                | MSG_DATATYPE
+                | MSG_FILL_VALUE_OLD
+                | MSG_FILL_VALUE
+                | MSG_FILTER_PIPELINE
+                | MSG_ATTRIBUTE
+        )
+    {
+        return Err(Error::InvalidFormat(format!(
+            "object header message {msg_type:#06x} cannot be shared"
+        )));
+    }
     Ok(())
 }
 
 /// Validate a Shared Message Table message: supported version, defined
 /// table address, and an in-range index count.
-fn validate_shared_message_table(data: &[u8], sizeof_addr: u8) -> Result<()> {
+pub(super) fn decode_shared_message_table_reference(
+    data: &[u8],
+    sizeof_addr: u8,
+) -> Result<(u64, u8)> {
     let expected_len = 1usize
         .checked_add(usize::from(sizeof_addr))
         .and_then(|len| len.checked_add(1))
@@ -738,7 +750,7 @@ fn validate_shared_message_table(data: &[u8], sizeof_addr: u8) -> Result<()> {
             "shared message table index count is invalid".into(),
         ));
     }
-    Ok(())
+    Ok((table_addr, nindexes))
 }
 
 /// Validate a shared-message reference embedded in a message payload.
@@ -933,8 +945,13 @@ mod tests {
 
     #[test]
     fn object_header_messages_reject_bad_flag_combinations() {
-        let err = validate_message_flags(0x40).expect_err("reserved message flag should fail");
-        assert!(err.to_string().contains("reserved bits"));
+        assert!(validate_message_flags(MSG_DATATYPE, MSG_FLAG_SHAREABLE).is_ok());
+        assert!(validate_message_flags(MSG_LAYOUT, MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS).is_ok());
+        assert!(validate_message_flags(MSG_LAYOUT, MSG_FLAG_SHAREABLE).is_err());
+        assert!(matches!(
+            validate_message_flags(0x0100, MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS),
+            Err(Error::Unsupported(_))
+        ));
 
         let mut messages = Vec::new();
         let mut continuations = Vec::new();
@@ -953,6 +970,7 @@ mod tests {
             &mut continuations,
             &mut ranges,
             0,
+            &mut MessageLocationCollector::default(),
         )
         .expect_err("v1 message bad flag combination should fail");
         assert!(err.to_string().contains("shared and do-not-share"));
@@ -973,6 +991,8 @@ mod tests {
             &mut continuations,
             &mut ranges,
             0,
+            (0, 4),
+            &mut MessageLocationCollector::default(),
         )
         .expect_err("v2 message bad flag combination should fail");
         assert!(err

@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::format::checksum::checksum_metadata;
 use crate::io::reader::{HdfReader, UNDEF_ADDR};
 
-const MAX_EXTENSIBLE_ARRAY_ELEMENTS: usize = 1_000_000;
+pub(crate) const MAX_EXTENSIBLE_ARRAY_ELEMENTS: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedExtensibleArrayHeader {
@@ -62,6 +62,7 @@ pub(super) struct ExtensibleArrayHeader {
 pub(crate) struct SuperBlockInfo {
     pub(super) data_blocks: usize,
     pub(super) data_block_elements: usize,
+    pub(super) start_index: u64,
     pub(super) start_data_block: u64,
 }
 
@@ -479,6 +480,7 @@ fn build_super_block_info(
         infos.push(SuperBlockInfo {
             data_blocks,
             data_block_elements,
+            start_index,
             start_data_block,
         });
         let index_span = super::u64_from_usize(data_blocks, "extensible array data block count")?
@@ -541,13 +543,13 @@ mod tests {
     use crate::io::HdfReader;
 
     use super::{
-        build_super_block_info, cache_hdr_serialize_into, hdr_fuse_incr_checked, hdr_incr_checked,
-        read_header_core,
+        cache_hdr_serialize_into, hdr_fuse_incr_checked, hdr_incr_checked, read_header_core,
     };
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn build_super_block_info_rejects_start_index_product_overflow() {
-        let err = build_super_block_info(3, usize::MAX / 4 + 1).unwrap_err();
+        let err = super::build_super_block_info(3, usize::MAX / 4 + 1).unwrap_err();
         assert!(err.to_string().contains("start index overflow"));
     }
 

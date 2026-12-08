@@ -2,15 +2,16 @@ use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
 use crate::format::messages::data_layout::LayoutClass;
-use crate::format::messages::datatype::{CompoundFieldView, DatatypeMessage};
-use crate::hl::value::H5Value;
+use crate::format::messages::datatype::{CompoundFieldView, DatatypeClass, DatatypeMessage};
+use crate::hl::conversion::{read_integer_bits, IntegerValue, ReadConversion};
+use crate::hl::types::PrimitiveType;
+use crate::hl::value::{vlen_string_address_width, H5Value};
 use crate::io::reader::HdfReader;
 
-use super::{usize_from_u64, Dataset, DatasetAccess};
+use super::{usize_from_u64, Dataset, DatasetAccess, DatasetInfo};
 
 impl Dataset {
-    /// Read fixed-length strings from the dataset.
-    /// Each element is `element_size` bytes, null-padded or space-padded.
+    /// Read fixed-length or variable-length strings from the dataset.
     pub fn read_strings(&self) -> Result<Vec<String>> {
         let mut strings = Vec::new();
         self.read_strings_into(&mut strings)?;
@@ -45,147 +46,118 @@ impl Dataset {
     where
         F: FnMut(&str) -> Result<()>,
     {
-        let info = self.info()?;
-        if info.datatype.is_variable_length() {
-            return self.visit_vlen_strings_batched(info, f);
-        }
-
-        let elem_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
-        let padding = info.datatype.string_padding().unwrap_or(1);
-        let raw_len = raw_dataset_byte_len(&info)?;
-        if let Some(raw) = compact_dataset_data(&info, raw_len)? {
-            return visit_fixed_string_chunks(raw, elem_size, padding, &mut f);
-        }
-
-        let mut raw = vec![0u8; raw_len];
-        self.read_raw_into_with_info(&info, &DatasetAccess::new(), &mut raw)?;
-
-        visit_fixed_string_chunks(&raw, elem_size, padding, &mut f)
+        self.visit_strings_until(false, |value| {
+            f(value)?;
+            Ok(true)
+        })
     }
 
-    fn visit_vlen_strings_batched<F>(
-        &self,
-        info: crate::hl::dataset::DatasetInfo,
-        mut f: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&str) -> Result<()>,
-    {
-        let sizeof_addr = {
-            let guard = self.inner.lock();
-            usize::from(guard.superblock.sizeof_addr)
-        };
-        let ref_size = vlen_descriptor_size(sizeof_addr)?;
-        let mut raw = vec![0u8; raw_dataset_byte_len(&info)?];
-        self.read_raw_into_with_info(&info, &DatasetAccess::new(), &mut raw)?;
-
-        validate_record_aligned(raw.len(), ref_size, "variable-length string descriptors")?;
-
-        let mut guard = self.inner.lock();
-        let mut heap_cache = crate::format::global_heap::GlobalHeapObjectCache::new();
-
-        for chunk in raw.chunks_exact(ref_size) {
-            let (seq_len, addr, index) = decode_vlen_descriptor(chunk, sizeof_addr)?;
-
-            if seq_len == 0 && (addr == 0 || crate::io::reader::is_undef_addr(addr)) {
-                f("")?;
-                continue;
-            }
-
-            let gh_ref = crate::format::global_heap::GlobalHeapRef {
-                collection_addr: addr,
-                object_index: index,
-            };
-            heap_cache.visit_object(&mut guard.reader, &gh_ref, |data| {
-                if data.len() < seq_len {
-                    return Err(Error::InvalidFormat(format!(
-                        "variable-length string payload too short: expected {seq_len} bytes, got {}",
-                        data.len()
-                    )));
-                }
-                let data = &data[..seq_len];
-                trace_vlen_read(seq_len, data);
-                f(decode_utf8_string_slice(
-                    data,
-                    "variable-length string payload",
-                )?)
-            })?;
-        }
-
-        Ok(())
-    }
-
-    fn visit_strings_until<F>(&self, mut f: F) -> Result<()>
+    fn visit_strings_until<F>(&self, first_only: bool, mut f: F) -> Result<()>
     where
         F: FnMut(&str) -> Result<bool>,
     {
         let info = self.info()?;
 
-        if info.datatype.is_variable_length() {
-            // Variable-length data: each element is stored as:
-            // sequence_length(4) + global_heap_collection_addr(sizeof_addr) + heap_object_index(4)
-            let sizeof_addr = {
-                let guard = self.inner.lock();
-                usize::from(guard.superblock.sizeof_addr)
-            };
-            let ref_size = vlen_descriptor_size(sizeof_addr)?;
-            let mut raw = vec![0u8; raw_dataset_byte_len(&info)?];
-            self.read_raw_into_with_info(&info, &DatasetAccess::new(), &mut raw)?;
-            validate_record_aligned(raw.len(), ref_size, "variable-length string descriptors")?;
-            let mut guard = self.inner.lock();
-            let mut heap_cache = crate::format::global_heap::GlobalHeapObjectCache::new();
-
-            for chunk in raw.chunks_exact(ref_size) {
-                let (seq_len, addr, index) = decode_vlen_descriptor(chunk, sizeof_addr)?;
-
-                if seq_len == 0 && (addr == 0 || crate::io::reader::is_undef_addr(addr)) {
-                    if !f("")? {
-                        return Ok(());
-                    }
-                } else {
-                    if addr == 0 || crate::io::reader::is_undef_addr(addr) {
-                        return Err(Error::InvalidFormat(
-                            "variable-length string descriptor has length but no heap address"
-                                .into(),
-                        ));
-                    }
-                    let gh_ref = crate::format::global_heap::GlobalHeapRef {
-                        collection_addr: addr,
-                        object_index: index,
-                    };
-                    let keep_going = heap_cache.visit_object(&mut guard.reader, &gh_ref, |data| {
-                        if data.len() < seq_len {
-                            return Err(Error::InvalidFormat(format!(
-                                "variable-length string payload too short: expected {seq_len} bytes, got {}",
-                                data.len()
-                            )));
-                        }
-                        let data = &data[..seq_len];
-                        trace_vlen_read(seq_len, data);
-                        f(decode_utf8_string_slice(
-                            data,
-                            "variable-length string payload",
-                        )?)
-                    })?;
-                    if !keep_going {
-                        return Ok(());
+        if info.datatype.is_variable_string() {
+            let access = DatasetAccess::new();
+            if info.layout.layout_class == LayoutClass::Virtual {
+                for value in self.read_virtual_strings(&info, &access, first_only)? {
+                    if !f(&value)? {
+                        break;
                     }
                 }
+                return Ok(());
             }
-            return Ok(());
+            let raw = self.read_value_raw_with_info(&info, &access)?;
+            return self.visit_vlen_string_descriptors(&info, &raw, &mut f);
         }
 
-        // Fixed-length strings
+        if info.datatype.class != DatatypeClass::String {
+            return Err(Error::Unsupported(format!(
+                "dataset '{}' is not a string dataset",
+                self.name()
+            )));
+        }
+
         let elem_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
         let padding = info.datatype.string_padding().unwrap_or(1);
-        let raw_len = raw_dataset_byte_len(&info)?;
-        if let Some(raw) = compact_dataset_data(&info, raw_len)? {
+        if info.layout.layout_class == LayoutClass::Compact {
+            let raw_len = raw_dataset_byte_len(&info)?;
+            let raw = compact_dataset_data(&info, raw_len)?;
             return visit_fixed_string_chunks_until(raw, elem_size, padding, &mut f);
         }
 
-        let mut raw = vec![0u8; raw_len];
-        self.read_raw_into_with_info(&info, &DatasetAccess::new(), &mut raw)?;
+        let access = DatasetAccess::new();
+        let raw = if first_only && info.layout.layout_class == LayoutClass::Virtual {
+            self.read_virtual_first_raw(&info, &access)?
+        } else {
+            self.read_value_raw_with_info(&info, &access)?
+        };
         visit_fixed_string_chunks_until(&raw, elem_size, padding, &mut f)
+    }
+
+    fn read_value_raw_with_info(
+        &self,
+        info: &DatasetInfo,
+        access: &DatasetAccess,
+    ) -> Result<Vec<u8>> {
+        if info.layout.layout_class == LayoutClass::Virtual {
+            return self.read_virtual_raw_with_info(info, access);
+        }
+        let mut raw = Self::allocate_raw_read_buffer(raw_dataset_byte_len(info)?)?;
+        self.read_raw_into_with_info(info, access, &mut raw)?;
+        Ok(raw)
+    }
+
+    pub(super) fn visit_vlen_string_descriptors(
+        &self,
+        info: &DatasetInfo,
+        raw: &[u8],
+        mut visit: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<()> {
+        let file_addr_width = {
+            let guard = self.inner.lock();
+            usize::from(guard.superblock.sizeof_addr)
+        };
+        let sizeof_addr = vlen_string_address_width(
+            file_addr_width,
+            usize_from_u64(u64::from(info.datatype.size), "datatype size")?,
+        )?;
+        let ref_size = vlen_descriptor_size(sizeof_addr)?;
+        validate_record_aligned(raw.len(), ref_size, "variable-length string descriptors")?;
+        let mut heap_cache = crate::format::global_heap::GlobalHeapObjectCache::new();
+        for chunk in raw.chunks_exact(ref_size) {
+            let (seq_len, addr, index) = decode_vlen_descriptor(chunk, sizeof_addr)?;
+            let value = if addr == 0 || crate::io::reader::is_undef_addr(addr) {
+                if seq_len != 0 {
+                    return Err(Error::InvalidFormat(
+                        "variable-length string descriptor has length but no heap address".into(),
+                    ));
+                }
+                ""
+            } else {
+                let gh_ref = crate::format::global_heap::GlobalHeapRef {
+                    collection_addr: addr,
+                    object_index: index,
+                };
+                let data = {
+                    let mut guard = self.inner.lock();
+                    heap_cache.read_object_bytes(&mut guard.reader, &gh_ref)?
+                };
+                let data = data.get(..seq_len).ok_or_else(|| {
+                    Error::InvalidFormat(format!(
+                        "variable-length string payload too short: expected {seq_len} bytes, got {}",
+                        data.len()
+                    ))
+                })?;
+                trace_vlen_read(seq_len, data);
+                decode_utf8_string_slice(data, "variable-length string payload")?
+            };
+            if !visit(value)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Read a single string (for scalar string datasets/attributes).
@@ -199,7 +171,7 @@ impl Dataset {
     pub fn read_string_into(&self, out: &mut String) -> Result<()> {
         let mut found = false;
         let mut next = String::new();
-        self.visit_strings_until(|value| {
+        self.visit_strings_until(true, |value| {
             if !found {
                 next.try_reserve_exact(value.len()).map_err(|err| {
                     Error::InvalidFormat(format!("string output allocation failed: {err}"))
@@ -272,25 +244,15 @@ impl Dataset {
         F: FnOnce(&crate::hl::dataset::DatasetInfo, CompoundFieldView<'_>) -> Result<R>,
     {
         let info = self.info()?;
-        let mut f = Some(f);
-        let mut result = None;
         for field in info.datatype.compound_fields_iter()? {
             let field = field?;
             if field.name == field_name {
-                let f = f.take().ok_or_else(|| {
-                    Error::InvalidFormat(
-                        "compound field callback was consumed more than once".into(),
-                    )
-                })?;
-                result = Some(f(&info, field));
-                break;
+                return f(&info, field);
             }
         }
-        result.unwrap_or_else(|| {
-            Err(Error::InvalidFormat(format!(
-                "field '{field_name}' not found"
-            )))
-        })
+        Err(Error::InvalidFormat(format!(
+            "field '{field_name}' not found"
+        )))
     }
 
     /// Read a single field from a compound dataset as typed values.
@@ -311,7 +273,9 @@ impl Dataset {
         F: FnMut(T) -> Result<()>,
     {
         self.with_compound_field(field_name, |info, field| {
-            if field.size != T::type_size() {
+            let enum_target =
+                field.class == DatatypeClass::Enum && T::enum_base_type().is_some();
+            if field.size != T::type_size() && !enum_target {
                 return Err(Error::InvalidFormat(format!(
                     "field '{}' has size {} but requested type has size {}",
                     field_name,
@@ -321,7 +285,6 @@ impl Dataset {
             }
 
             let record_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
-            let n_records = Self::value_read_dataset_element_count(info)?;
             if record_size == 0 {
                 return Err(Error::InvalidFormat("zero-sized compound record".into()));
             }
@@ -333,16 +296,61 @@ impl Dataset {
                 )));
             }
 
-            let total_bytes = n_records
-                .checked_mul(record_size)
-                .ok_or_else(|| Error::InvalidFormat("compound dataset size overflow".into()))?;
-            let mut raw = vec![0u8; total_bytes];
-            self.read_raw_into_with_info(info, &DatasetAccess::new(), &mut raw)?;
-            maybe_byte_swap_field_view(&mut raw, record_size, &field)?;
-
+            let mut raw = self.read_value_raw_with_info(info, &DatasetAccess::new())?;
             let elem_size = field.size;
+            let packed_integer = elem_size <= size_of::<u128>()
+                && matches!(
+                    field.class,
+                    DatatypeClass::FixedPoint | DatatypeClass::BitField
+                )
+                && (field
+                    .datatype
+                    .bit_offset()
+                    .is_some_and(|offset| offset != 0)
+                    || field
+                        .datatype
+                        .precision()
+                        .is_some_and(|precision| usize::from(precision) != elem_size * 8));
+            let field_conversion = if matches!(field.class, DatatypeClass::Array | DatatypeClass::Compound)
+                || enum_target
+                || (field.class == DatatypeClass::Enum && T::primitive_type().is_some())
+            {
+                Some(ReadConversion::for_dataset::<T>(&field.datatype)?)
+            } else if field.class == DatatypeClass::FloatingPoint
+                && matches!(elem_size, 4 | 8)
+                && matches!(T::primitive_type(), Some(PrimitiveType::Float { size }) if size == elem_size)
+            {
+                let conversion = ReadConversion::for_dataset::<T>(&field.datatype)?;
+                (!conversion.is_same_size_bytes()).then_some(conversion)
+            } else {
+                None
+            };
+            if !packed_integer && field_conversion.is_none() {
+                maybe_byte_swap_field_view(&mut raw, record_size, &field)?;
+            }
+
             for record in raw.chunks_exact(record_size) {
                 let bytes = &record[field.byte_offset..field_end];
+                if let Some(conversion) = &field_conversion {
+                    f(conversion.bytes_to_scalar_from_slice(bytes)?)?;
+                    continue;
+                }
+                let native;
+                let bytes = if packed_integer {
+                    // Keep the existing same-size typed-field contract. Sign
+                    // extend a packed signed value before exposing native bytes.
+                    native = match read_integer_bits(bytes, &field.datatype)? {
+                        IntegerValue::Signed(value) => (value as u128).to_ne_bytes(),
+                        IntegerValue::Unsigned(value) => value.to_ne_bytes(),
+                    };
+                    if cfg!(target_endian = "little") {
+                        &native[..elem_size]
+                    } else {
+                        &native[native.len() - elem_size..]
+                    }
+                } else {
+                    bytes
+                };
                 T::validate_bytes(bytes)?;
                 // Copy to aligned buffer
                 let val = unsafe {
@@ -387,7 +395,6 @@ impl Dataset {
     {
         self.with_compound_field(field_name, |info, field| {
             let record_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
-            let n_records = Self::value_read_dataset_element_count(info)?;
             if record_size == 0 {
                 return Err(Error::InvalidFormat("zero-sized compound record".into()));
             }
@@ -399,11 +406,7 @@ impl Dataset {
                 )));
             }
 
-            let total_bytes = n_records
-                .checked_mul(record_size)
-                .ok_or_else(|| Error::InvalidFormat("compound dataset size overflow".into()))?;
-            let mut raw = vec![0u8; total_bytes];
-            self.read_raw_into_with_info(info, &DatasetAccess::new(), &mut raw)?;
+            let raw = self.read_value_raw_with_info(info, &DatasetAccess::new())?;
 
             for record in raw.chunks_exact(record_size) {
                 f(&record[field.byte_offset..field_end])?;
@@ -483,6 +486,15 @@ impl Dataset {
         F: FnMut(H5Value) -> Result<()>,
     {
         self.with_compound_field(field_name, |info, field| {
+            if info.layout.layout_class == LayoutClass::Virtual
+                && uses_global_heap(&field.datatype)?
+            {
+                for value in self.read_virtual_field_values(info, &field, &DatasetAccess::new())? {
+                    f(value)?;
+                }
+                return Ok(());
+            }
+
             let record_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
             let field_end = compound_field_end(field.byte_offset, field.size)?;
             if record_size == 0 || field_end > record_size {
@@ -491,26 +503,45 @@ impl Dataset {
                 )));
             }
 
-            let mut raw = vec![0u8; raw_dataset_byte_len(&info)?];
-            self.read_raw_into_with_info(info, &DatasetAccess::new(), &mut raw)?;
+            let raw = self.read_value_raw_with_info(info, &DatasetAccess::new())?;
+            self.visit_raw_compound_values(info, &field, &raw, &mut f)
+        })
+    }
 
-            let mut guard = self.inner.lock();
-            let mut cache = crate::format::global_heap::GlobalHeapObjectCache::new();
-            let sizeof_addr = usize::from(guard.superblock.sizeof_addr);
+    pub(super) fn visit_raw_compound_values(
+        &self,
+        info: &DatasetInfo,
+        field: &CompoundFieldView<'_>,
+        raw: &[u8],
+        mut visit: impl FnMut(H5Value) -> Result<()>,
+    ) -> Result<()> {
+        let record_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
+        let field_end = compound_field_end(field.byte_offset, field.size)?;
+        if record_size == 0 || field_end > record_size {
+            return Err(Error::InvalidFormat(format!(
+                "compound field '{}' exceeds record bounds",
+                field.name
+            )));
+        }
+        validate_record_aligned(raw.len(), record_size, "compound field data")?;
+        let mut cache = crate::format::global_heap::GlobalHeapObjectCache::new();
+        let sizeof_addr = usize::from(self.inner.lock().superblock.sizeof_addr);
 
-            for record in raw.chunks_exact(record_size) {
-                let bytes = &record[field.byte_offset..field_end];
-                f(Self::decode_value_with_heap_cache(
+        for record in raw.chunks_exact(record_size) {
+            let bytes = &record[field.byte_offset..field_end];
+            let value = {
+                let mut guard = self.inner.lock();
+                Self::decode_value_with_heap_cache(
                     &field.datatype,
                     bytes,
                     sizeof_addr,
                     &mut guard.reader,
                     &mut cache,
-                )?)?;
-            }
-
-            Ok(())
-        })
+                )?
+            };
+            visit(value)?;
+        }
+        Ok(())
     }
 
     fn decode_value_with_heap_cache<R: Read + Seek>(
@@ -523,6 +554,14 @@ impl Dataset {
         use crate::format::messages::datatype::{ByteOrder, DatatypeClass};
 
         match dtype.class {
+            DatatypeClass::FixedPoint | DatatypeClass::BitField
+                if bytes.len() <= size_of::<u128>() =>
+            {
+                Ok(match read_integer_bits(bytes, dtype)? {
+                    IntegerValue::Signed(value) => H5Value::Int(value),
+                    IntegerValue::Unsigned(value) => H5Value::UInt(value),
+                })
+            }
             DatatypeClass::FixedPoint | DatatypeClass::BitField => {
                 let le = matches!(dtype.byte_order(), Some(ByteOrder::LittleEndian) | None);
                 if dtype.is_signed().unwrap_or(false) {
@@ -531,18 +570,17 @@ impl Dataset {
                     Ok(H5Value::UInt(read_unsigned_int(bytes, le)))
                 }
             }
-            DatatypeClass::FloatingPoint => match dtype.size {
-                4 => {
-                    let arr = endian_array::<4>(bytes, dtype.byte_order())?;
-                    Ok(H5Value::Float(f32::from_le_bytes(arr) as f64))
-                }
-                8 => {
-                    let arr = endian_array::<8>(bytes, dtype.byte_order())?;
-                    Ok(H5Value::Float(f64::from_le_bytes(arr)))
-                }
-                _ => Ok(H5Value::Raw(bytes.to_vec())),
-            },
-            DatatypeClass::String => Ok(H5Value::String(decode_fixed_string(bytes)?)),
+            DatatypeClass::FloatingPoint if (1..=16).contains(&dtype.size) => {
+                let conversion = ReadConversion::for_dataset::<f64>(dtype)?;
+                Ok(H5Value::Float(
+                    conversion.bytes_to_scalar_from_slice(bytes)?,
+                ))
+            }
+            DatatypeClass::FloatingPoint => Ok(H5Value::Raw(bytes.to_vec())),
+            DatatypeClass::String => Ok(H5Value::String(decode_fixed_string_with_padding(
+                bytes,
+                dtype.string_padding().unwrap_or(1),
+            )?)),
             DatatypeClass::Compound => {
                 let fields = dtype.compound_fields_iter()?;
                 let mut values = Vec::with_capacity(fields.len());
@@ -598,8 +636,15 @@ impl Dataset {
             }
             DatatypeClass::VarLen => {
                 let base = dtype.vlen_base()?;
+                let is_string = dtype.is_variable_string();
+                let sizeof_addr = if is_string {
+                    vlen_string_address_width(sizeof_addr, bytes.len())?
+                } else {
+                    sizeof_addr
+                };
                 Self::decode_vlen_value_with_heap_cache(
                     base.as_ref(),
+                    is_string,
                     bytes,
                     sizeof_addr,
                     reader,
@@ -623,16 +668,25 @@ impl Dataset {
     #[cfg(test)]
     pub(super) fn decode_vlen_value<R: Read + Seek>(
         base: Option<&DatatypeMessage>,
+        is_string: bool,
         bytes: &[u8],
         sizeof_addr: usize,
         reader: &mut HdfReader<R>,
     ) -> Result<H5Value> {
         let mut heap_cache = crate::format::global_heap::GlobalHeapObjectCache::new();
-        Self::decode_vlen_value_with_heap_cache(base, bytes, sizeof_addr, reader, &mut heap_cache)
+        Self::decode_vlen_value_with_heap_cache(
+            base,
+            is_string,
+            bytes,
+            sizeof_addr,
+            reader,
+            &mut heap_cache,
+        )
     }
 
     fn decode_vlen_value_with_heap_cache<R: Read + Seek>(
         base: Option<&DatatypeMessage>,
+        is_string: bool,
         bytes: &[u8],
         sizeof_addr: usize,
         reader: &mut HdfReader<R>,
@@ -641,22 +695,20 @@ impl Dataset {
         let (seq_len, addr, index) = decode_vlen_descriptor(bytes, sizeof_addr)?;
 
         if seq_len == 0 || addr == 0 || crate::io::reader::is_undef_addr(addr) {
-            return Ok(H5Value::VarLen(Vec::new()));
+            return Ok(if is_string {
+                H5Value::String(String::new())
+            } else {
+                H5Value::VarLen(Vec::new())
+            });
         }
 
         let gh_ref = crate::format::global_heap::GlobalHeapRef {
             collection_addr: addr,
             object_index: index,
         };
-        let Some(base) = base else {
-            return heap_cache.visit_object(reader, &gh_ref, |data| {
-                let data = &data[..data.len().min(seq_len)];
-                trace_vlen_read(seq_len, data);
-                Ok(H5Value::Raw(data.to_vec()))
-            });
-        };
-
-        if base.class == crate::format::messages::datatype::DatatypeClass::String {
+        // The parent descriptor, not the base datatype, determines whether
+        // its length is a string byte count or a sequence element count.
+        if is_string {
             return heap_cache.visit_object(reader, &gh_ref, |data| {
                 if data.len() < seq_len {
                     return Err(Error::InvalidFormat(format!(
@@ -672,6 +724,14 @@ impl Dataset {
                 )?))
             });
         }
+
+        let Some(base) = base else {
+            return heap_cache.visit_object(reader, &gh_ref, |data| {
+                let data = &data[..data.len().min(seq_len)];
+                trace_vlen_read(seq_len, data);
+                Ok(H5Value::Raw(data.to_vec()))
+            });
+        };
 
         let elem_size = usize_from_u64(u64::from(base.size), "vlen base datatype size")?;
         if elem_size == 0 {
@@ -708,9 +768,21 @@ impl Dataset {
 
         Ok(H5Value::VarLen(values))
     }
+}
 
-    fn value_read_dataset_element_count(info: &crate::hl::dataset::DatasetInfo) -> Result<usize> {
-        dataset_element_count(info)
+fn uses_global_heap(datatype: &DatatypeMessage) -> Result<bool> {
+    match datatype.class {
+        DatatypeClass::VarLen => Ok(true),
+        DatatypeClass::Array => uses_global_heap(&datatype.array_base()?),
+        DatatypeClass::Compound => {
+            for field in datatype.compound_fields_iter()? {
+                if uses_global_heap(&field?.datatype)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -782,10 +854,7 @@ fn raw_dataset_byte_len(info: &crate::hl::dataset::DatasetInfo) -> Result<usize>
 fn compact_dataset_data(
     info: &crate::hl::dataset::DatasetInfo,
     total_bytes: usize,
-) -> Result<Option<&[u8]>> {
-    if info.layout.layout_class != LayoutClass::Compact {
-        return Ok(None);
-    }
+) -> Result<&[u8]> {
     let data = info
         .layout
         .compact_data
@@ -797,21 +866,10 @@ fn compact_dataset_data(
             data.len()
         )));
     }
-    Ok(Some(&data[..total_bytes]))
+    Ok(&data[..total_bytes])
 }
 
-fn visit_fixed_string_chunks<F>(raw: &[u8], elem_size: usize, padding: u8, f: &mut F) -> Result<()>
-where
-    F: FnMut(&str) -> Result<()>,
-{
-    validate_record_aligned(raw.len(), elem_size, "fixed-length string data")?;
-    for chunk in raw.chunks_exact(elem_size) {
-        f(decode_fixed_string_slice_with_padding(chunk, padding)?)?;
-    }
-    Ok(())
-}
-
-fn visit_fixed_string_chunks_until<F>(
+pub(super) fn visit_fixed_string_chunks_until<F>(
     raw: &[u8],
     elem_size: usize,
     padding: u8,
@@ -1009,46 +1067,12 @@ mod tests {
     }
 }
 
-fn endian_array<const N: usize>(
-    bytes: &[u8],
-    order: Option<crate::format::messages::datatype::ByteOrder>,
-) -> Result<[u8; N]> {
-    if bytes.len() < N {
-        return Err(Error::InvalidFormat(
-            "floating point payload too short".into(),
-        ));
-    }
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(&bytes[..N]);
-    match order {
-        Some(crate::format::messages::datatype::ByteOrder::BigEndian) => {
-            if cfg!(target_endian = "little") {
-                arr.reverse();
-            }
-        }
-        Some(crate::format::messages::datatype::ByteOrder::LittleEndian) | None => {
-            if cfg!(target_endian = "big") {
-                arr.reverse();
-            }
-        }
-    }
-    Ok(arr)
-}
-
-fn decode_fixed_string(bytes: &[u8]) -> Result<String> {
-    decode_fixed_string_with_padding(bytes, 1)
-}
-
 fn decode_fixed_string_with_padding(bytes: &[u8], padding: u8) -> Result<String> {
     Ok(decode_fixed_string_slice_with_padding(bytes, padding)?.to_string())
 }
 
 fn decode_fixed_string_slice_with_padding(bytes: &[u8], padding: u8) -> Result<&str> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let bytes = &bytes[..end];
-    let s = std::str::from_utf8(bytes)
-        .map_err(|_| Error::InvalidFormat("fixed-length string payload is not UTF-8".into()))?;
-    Ok(if padding == 2 { s.trim_end() } else { s })
+    crate::hl::value::decode_fixed_string(bytes, padding, "fixed-length string payload")
 }
 
 fn decode_utf8_string(bytes: &[u8], context: &str) -> Result<String> {

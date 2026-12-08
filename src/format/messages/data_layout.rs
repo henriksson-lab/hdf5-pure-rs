@@ -1,6 +1,10 @@
 use crate::error::{Error, Result};
+use crate::format::chunk_grid::DONT_FILTER_PARTIAL_BOUND_CHUNKS;
 
 const MAX_LAYOUT_RANK: usize = 32;
+pub(crate) const CHUNK_SINGLE_INDEX_WITH_FILTER: u8 = 0x02;
+pub(crate) const V4_CHUNK_FLAGS: u8 =
+    DONT_FILTER_PARTIAL_BOUND_CHUNKS | CHUNK_SINGLE_INDEX_WITH_FILTER;
 
 /// Storage layout type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +126,7 @@ impl DataLayoutMessage {
         let layout_class = decode_layout_class(data[2], false)?;
         let mut pos = 8;
         let data_addr = if layout_class != LayoutClass::Compact {
-            Some(read_le_u64(
+            Some(read_addr(
                 data,
                 &mut pos,
                 sizeof_addr,
@@ -254,7 +258,7 @@ impl DataLayoutMessage {
         sizeof_size: usize,
         result: &mut Self,
     ) -> Result<()> {
-        let addr = read_le_u64(
+        let addr = read_addr(
             data,
             pos,
             sizeof_addr,
@@ -307,7 +311,7 @@ impl DataLayoutMessage {
                 "data layout virtual layout requires version 4".into(),
             ));
         }
-        let addr = read_le_u64(
+        let addr = read_addr(
             data,
             pos,
             sizeof_addr,
@@ -348,7 +352,7 @@ impl DataLayoutMessage {
                 "data layout v3 chunk rank {ndims} exceeds supported maximum {MAX_LAYOUT_RANK}"
             )));
         }
-        let addr = read_le_u64(data, pos, sizeof_addr, "data layout v3 chunk index address")?;
+        let addr = read_addr(data, pos, sizeof_addr, "data layout v3 chunk index address")?;
 
         let (chunk_dims, element_size) = read_u32_chunk_dims_and_element_size(
             data,
@@ -415,7 +419,7 @@ impl DataLayoutMessage {
 
     fn decode_v4_chunked_prelude(data: &[u8], pos: &mut usize) -> Result<DecodedV4ChunkPrelude> {
         let flags = read_u8(data, pos, "data layout v4 chunk flags")?;
-        if flags != 0 && flags != 0x02 {
+        if flags & !V4_CHUNK_FLAGS != 0 {
             return Err(Error::InvalidFormat(format!(
                 "data layout v4 chunk flags {flags:#x} are invalid"
             )));
@@ -478,7 +482,7 @@ impl DataLayoutMessage {
         flags: u8,
         result: &mut Self,
     ) -> Result<()> {
-        if flags & 0x02 != 0 {
+        if flags & CHUNK_SINGLE_INDEX_WITH_FILTER != 0 {
             let filtered_size = read_le_u64(
                 data,
                 pos,
@@ -489,7 +493,7 @@ impl DataLayoutMessage {
             result.single_chunk_filtered_size = Some(filtered_size);
             result.single_chunk_filter_mask = Some(filter_mask);
         }
-        let addr = read_le_u64(
+        let addr = read_addr(
             data,
             pos,
             sizeof_addr,
@@ -506,7 +510,7 @@ impl DataLayoutMessage {
         sizeof_addr: usize,
         result: &mut Self,
     ) -> Result<()> {
-        let addr = read_le_u64(data, pos, sizeof_addr, "data layout v4 implicit address")?;
+        let addr = read_addr(data, pos, sizeof_addr, "data layout v4 implicit address")?;
         result.chunk_index_addr = Some(addr);
         result.data_addr = Some(addr);
         Ok(())
@@ -524,7 +528,7 @@ impl DataLayoutMessage {
                 "data layout v4 fixed array page bits must be positive".into(),
             ));
         }
-        let addr = read_le_u64(data, pos, sizeof_addr, "data layout v4 fixed array address")?;
+        let addr = read_addr(data, pos, sizeof_addr, "data layout v4 fixed array address")?;
         result.chunk_index_addr = Some(addr);
         result.data_addr = Some(addr);
         Ok(())
@@ -547,7 +551,7 @@ impl DataLayoutMessage {
                 return Err(Error::InvalidFormat(format!("{context} must be positive")));
             }
         }
-        let addr = read_le_u64(
+        let addr = read_addr(
             data,
             pos,
             sizeof_addr,
@@ -582,7 +586,7 @@ impl DataLayoutMessage {
                 "data layout v4 btree2 merge percent {merge_percent} must be in 1..=100"
             )));
         }
-        let addr = read_le_u64(data, pos, sizeof_addr, "data layout v4 btree2 address")?;
+        let addr = read_addr(data, pos, sizeof_addr, "data layout v4 btree2 address")?;
         result.chunk_index_addr = Some(addr);
         result.data_addr = Some(addr);
         Ok(())
@@ -698,6 +702,15 @@ fn read_le_u64(data: &[u8], pos: &mut usize, size: usize, context: &str) -> Resu
     }
     advance_pos(pos, size, context)?;
     Ok(val)
+}
+
+fn read_addr(data: &[u8], pos: &mut usize, size: usize, context: &str) -> Result<u64> {
+    let addr = read_le_u64(data, pos, size, context)?;
+    if addr == u64::MAX >> (64 - 8 * size) {
+        Ok(crate::io::reader::UNDEF_ADDR)
+    } else {
+        Ok(addr)
+    }
 }
 
 #[cfg(feature = "tracehash")]

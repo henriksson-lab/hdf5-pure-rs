@@ -110,11 +110,50 @@ pub(crate) struct FileInner<R: Read + Seek> {
     pub reader: HdfReader<R>,
     pub superblock: Superblock,
     pub path: Option<PathBuf>,
+    pub origins: FileOrigins,
     pub intent: FileIntent,
     pub access_plist: crate::hl::plist::file_access::FileAccess,
     pub dset_no_attrs_hint: bool,
     pub open_objects: HashMap<u64, OpenObjectKind>,
     pub next_object_id: u64,
+}
+
+impl<R: Read + Seek> FileInner<R> {
+    pub(crate) fn anchored_path(&self) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        Some(
+            self.origins
+                .open_dir
+                .as_ref()
+                .zip(path.file_name())
+                .map_or_else(|| path.clone(), |(dir, name)| dir.join(name)),
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FileOrigins {
+    pub open_dir: Option<PathBuf>,
+    resolved_dir: Option<PathBuf>,
+}
+
+impl FileOrigins {
+    pub(crate) fn for_open_path(path: &Path) -> Self {
+        let open_dir = std::path::absolute(path)
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let resolved_dir = if path.is_symlink() {
+            path.canonicalize()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        } else {
+            None
+        };
+        Self {
+            open_dir,
+            resolved_dir,
+        }
+    }
 }
 
 /// An open HDF5 file.
@@ -412,6 +451,7 @@ impl File {
             reader,
             superblock: superblock.clone(),
             path: Some(path_ref.to_path_buf()),
+            origins: FileOrigins::for_open_path(path_ref),
             intent,
             access_plist: crate::hl::plist::file_access::FileAccess::default(),
             dset_no_attrs_hint: false,
@@ -596,12 +636,9 @@ impl File {
         object_header::ObjectHeader::read_at(&mut guard.reader, addr)
     }
 
-    pub(crate) fn read_at(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn shared_message_indexes(&self) -> Result<Vec<object_header::SharedMessageIndex>> {
         let mut guard = self.inner.lock();
-        guard.reader.seek(addr)?;
-        let mut bytes = vec![0; len];
-        guard.reader.read_bytes_into(&mut bytes)?;
-        Ok(bytes)
+        Ok(object_header::read_shared_message_indexes(&mut guard.reader)?.to_vec())
     }
 
     /// Replace the file's stored access-property state.
@@ -1051,7 +1088,59 @@ impl File {
         Ok(self.resolve_path(path)?.object_type)
     }
 
+    pub(crate) fn resolve_hard_link_target(&self, path: &str) -> Result<(String, u64)> {
+        let target = self.resolve_path(path)?;
+        if !Arc::ptr_eq(&self.inner, &target.inner) && !self.same_physical_file(&target.inner)? {
+            return Err(Error::Unsupported(
+                "hard-link targets must be in the same file".into(),
+            ));
+        }
+        Ok((target.path, target.addr))
+    }
+
+    pub(crate) fn resolve_relink_parent(&self, path: &str) -> Result<(String, u64)> {
+        let target = self.resolve_path_inner(path, false)?;
+        if target.object_type != ObjectType::Group {
+            return Err(Error::InvalidFormat(format!("'{path}' is not a group")));
+        }
+        if !Arc::ptr_eq(&self.inner, &target.inner) && !self.same_physical_file(&target.inner)? {
+            return Err(Error::Unsupported(
+                "relink parents must be in the same file".into(),
+            ));
+        }
+        Ok((target.path, target.addr))
+    }
+
+    fn same_physical_file(&self, target: &Mutex<FileInner<BufReader<fs::File>>>) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let source = self.inner.lock().reader.get_ref().get_ref().metadata()?;
+            let target = target.lock().reader.get_ref().get_ref().metadata()?;
+            Ok((source.dev(), source.ino()) == (target.dev(), target.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let target = target.lock().path.clone();
+            match (self.path(), target) {
+                (Some(source), Some(target)) => {
+                    Ok(fs::canonicalize(source)? == fs::canonicalize(target)?)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+
     fn resolve_path(&self, path: &str) -> Result<ResolvedObject> {
+        self.resolve_path_inner(path, true)
+    }
+
+    fn resolve_path_inner(
+        &self,
+        path: &str,
+        allow_parent_fallback: bool,
+    ) -> Result<ResolvedObject> {
         let mut path = absolute_path(path);
         let mut traversals = 0usize;
         let mut seen_paths = HashSet::new();
@@ -1069,17 +1158,20 @@ impl File {
 
             let parts = Self::path_components(&path)?;
             if parts.is_empty() {
-                return Ok(self.root_resolved_object(canonical_path(&path)));
+                return Ok(self.root_resolved_object("/".into()));
             }
             let mut current = self.root_group()?;
             let mut current_path = String::from("/");
 
             for (idx, part) in parts.iter().enumerate() {
-                if *part == ".." {
-                    path = canonical_path(&append_path_parts(
-                        parent_absolute_path(&current_path),
-                        &parts[idx + 1..],
-                    ));
+                // HDF5 allows a link named "..". Keep parent navigation as a
+                // compatibility fallback when there is no such link.
+                if *part == ".." && !current.link_exists(part)? {
+                    if !allow_parent_fallback {
+                        return Err(Error::InvalidFormat("link '..' not found".into()));
+                    }
+                    path =
+                        append_path_parts(parent_absolute_path(&current_path), &parts[idx + 1..]);
                     continue 'resolve;
                 }
                 let is_last = idx + 1 == parts.len();
@@ -1092,6 +1184,7 @@ impl File {
                     &parts[idx + 1..],
                     link,
                     &mut traversals,
+                    allow_parent_fallback,
                 )? {
                     PathStep::Resolved(resolved) => return Ok(resolved),
                     PathStep::Descend(next_group, next_path) => {
@@ -1148,6 +1241,7 @@ impl File {
         remaining_parts: &[&str],
         link: ResolvedLink,
         traversals: &mut usize,
+        allow_parent_fallback: bool,
     ) -> Result<PathStep> {
         match link {
             ResolvedLink::Hard { addr } => {
@@ -1172,11 +1266,12 @@ impl File {
                 filename,
                 object_path,
             } => {
-                let target_path = append_path_parts(canonical_path(&object_path), remaining_parts);
+                let target_path =
+                    append_path_parts(normalized_resolution_path(&object_path), remaining_parts);
                 let file_path = self.resolve_external_file_path(&filename)?;
                 let external_file = File::open(file_path)?;
                 Ok(PathStep::Resolved(
-                    external_file.resolve_path(&target_path)?,
+                    external_file.resolve_path_inner(&target_path, allow_parent_fallback)?,
                 ))
             }
             ResolvedLink::UserDefined(kind) => Err(Error::Unsupported(format!(
@@ -1218,20 +1313,55 @@ impl File {
     }
 
     fn resolve_external_file_path(&self, filename: &str) -> Result<PathBuf> {
-        let path = PathBuf::from(filename);
-        if path.is_absolute() {
-            return Ok(path);
+        let path = Path::new(filename);
+        let relative = if path.is_absolute() {
+            if path.is_file() {
+                return Ok(path.to_path_buf());
+            }
+            let Some(name) = path.file_name() else {
+                return Ok(path.to_path_buf());
+            };
+            Path::new(name)
+        } else {
+            path
+        };
+        if let Some(prefixes) = std::env::var_os("HDF5_EXT_PREFIX") {
+            for prefix in std::env::split_paths(&prefixes) {
+                if prefix.as_os_str().is_empty() {
+                    continue;
+                }
+                let candidate = prefix.join(relative);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
         }
-        let base = self
-            .inner
-            .lock()
-            .path
-            .as_ref()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            .ok_or_else(|| {
-                Error::InvalidFormat("relative external link has no base file path".into())
-            })?;
-        Ok(base.join(path))
+
+        let origins = self.inner.lock().origins.clone();
+        let beside_source = origins.open_dir.as_deref().map(|dir| dir.join(relative));
+        if let Some(candidate) = &beside_source {
+            if candidate.is_file() {
+                return Ok(candidate.clone());
+            }
+        }
+        if relative.is_file() {
+            return Ok(relative.to_path_buf());
+        }
+        // The directory of the symlink is tried before the working directory.
+        // The directory of its resolved target is the final search location.
+        if let Some(resolved) = origins.resolved_dir {
+            let candidate = resolved.join(relative);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+
+        if path.is_absolute() {
+            return Ok(path.to_path_buf());
+        }
+        beside_source.ok_or_else(|| {
+            Error::InvalidFormat("relative external link has no base file path".into())
+        })
     }
 }
 
@@ -1327,24 +1457,6 @@ enum PathStep {
     Resolved(ResolvedObject),
     Descend(Group, String),
     Restart(String),
-}
-
-fn canonical_path(path: &str) -> String {
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
 }
 
 fn normalized_resolution_path(path: &str) -> String {

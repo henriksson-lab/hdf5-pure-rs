@@ -1,23 +1,22 @@
 use std::io::{Seek, SeekFrom, Write};
 
+use crate::engine::object_api::{SharedMessageReference, H5O_SHARED_DECODE_WITH_CONTEXT};
 use crate::error::{Error, Result};
 use crate::format::btree_v2::BTreeV2Header;
 use crate::format::checksum::checksum_metadata;
 use crate::format::fractal_heap::FractalHeapHeader;
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::attribute_info::AttributeInfoMessage;
-use crate::format::object_header::{
-    self, HDR_ATTR_STORE_PHASE_CHANGE, HDR_CHUNK0_SIZE_MASK, HDR_STORE_TIMES, HDR_V2_KNOWN_FLAGS,
-};
+use crate::format::object_header::{self, ObjectHeader, ObjectHeaderMessageLocation};
+use crate::hl::attribute::decode_attribute_in_file;
 
-use super::MutableFile;
+use super::{group_mutation::ObjectRefcountDecrement, MutableFile};
+
+const MSG_FLAG_SHAREABLE: u8 = 0x40;
 
 #[derive(Debug)]
 struct CompactAttributeMessageLocation {
-    msg_type_offset: u64,
-    msg_data_offset: u64,
-    oh_start: u64,
-    oh_check_len: usize,
+    message: ObjectHeaderMessageLocation,
     raw_data: Vec<u8>,
 }
 
@@ -27,6 +26,7 @@ struct DenseAttributeLocation {
     heap: FractalHeapHeader,
     btree: BTreeV2Header,
     leaf_records: Vec<u8>,
+    record_names: Vec<String>,
     record_index: usize,
     direct_block_addr: u64,
     direct_block_size: u64,
@@ -35,22 +35,21 @@ struct DenseAttributeLocation {
 }
 
 impl MutableFile {
-    /// Delete a compact root attribute by name.
+    /// Delete a root attribute by name.
     ///
-    /// This is an in-place object-header edit for compact attributes. Dense
-    /// attribute storage requires fractal-heap/B-tree mutation and is rejected
-    /// explicitly for now.
+    /// Supports compact attributes in v1 and v2 object headers,
+    /// and dense attributes with a single name-index leaf and no creation-order index.
     pub fn delete_root_attr(&mut self, name: &str) -> Result<()> {
         self.delete_attr_at(self.superblock.root_addr, name)
     }
 
-    /// Delete a compact group attribute by group path and attribute name.
+    /// Delete a group attribute by group path and attribute name.
     pub fn delete_group_attr(&mut self, group_path: &str, name: &str) -> Result<()> {
         let group = self.group(group_path)?;
         self.delete_attr_at(group.addr(), name)
     }
 
-    /// Delete a compact dataset attribute by dataset path and attribute name.
+    /// Delete a dataset attribute by dataset path and attribute name.
     pub fn delete_dataset_attr(&mut self, dataset_path: &str, name: &str) -> Result<()> {
         let dataset = self.dataset(dataset_path)?;
         self.delete_attr_at(dataset.addr(), name)
@@ -87,23 +86,59 @@ impl MutableFile {
     }
 
     fn delete_attr_at(&mut self, object_addr: u64, name: &str) -> Result<()> {
-        match self.find_compact_attribute_message_in_oh(object_addr, name) {
+        let refcount_update = match self.find_compact_attribute_in_oh(object_addr, name, None) {
             Ok(location) => {
-                self.write_handle
-                    .seek(SeekFrom::Start(location.msg_type_offset))?;
-                self.write_handle
-                    .write_all(&[object_header::MSG_NIL as u8])?;
-                self.rewrite_oh_checksum(location.oh_start, location.oh_check_len)?;
+                let update = self.plan_attribute_refcount_decrement(&location.raw_data)?;
+                let null_len = Self::encoded_object_header_nil_size(
+                    &location.message,
+                    location.raw_data.len(),
+                )?;
+                self.remove_object_header_message(&location.message, null_len)?;
+                update
             }
             Err(Error::Unsupported(message)) if message.contains("dense attributes") => {
                 let location = self.find_dense_attribute_location(object_addr, name, None)?;
+                let update = self.plan_attribute_refcount_decrement(&location.raw_data)?;
                 self.delete_dense_attribute(location)?;
+                update
             }
             Err(err) => return Err(err),
+        };
+        if let Some(update) = refcount_update {
+            self.apply_object_refcount_decrement(update)?;
         }
         self.write_handle.flush()?;
         self.reopen_reader()?;
         Ok(())
+    }
+
+    fn plan_attribute_refcount_decrement(
+        &self,
+        raw: &[u8],
+    ) -> Result<Option<ObjectRefcountDecrement>> {
+        let Some(datatype_ref) = AttributeMessage::datatype_reference_for_deletion(raw)? else {
+            return Ok(None);
+        };
+        let addr = match H5O_SHARED_DECODE_WITH_CONTEXT(
+            datatype_ref,
+            self.superblock.sizeof_addr,
+            self.superblock.sizeof_size,
+        )? {
+            SharedMessageReference::V1 { addr, .. }
+            | SharedMessageReference::V2 { addr, .. }
+            | SharedMessageReference::V3Committed { addr } => addr,
+            SharedMessageReference::V3Sohm { .. } => {
+                return Err(Error::Unsupported(
+                    "mutating attributes tracked by the shared message table is unsupported".into(),
+                ));
+            }
+        };
+        let update = self.plan_object_refcount_decrement(addr)?.ok_or_else(|| {
+            Error::Unsupported(
+                "deleting an attribute requires an editable committed datatype refcount".into(),
+            )
+        })?;
+        Ok(Some(update))
     }
 
     fn rename_attr_at(&mut self, object_addr: u64, old_name: &str, new_name: &str) -> Result<()> {
@@ -115,7 +150,7 @@ impl MutableFile {
         if old_name == new_name {
             return Ok(());
         }
-        match self.find_compact_attribute_rename_location(object_addr, old_name, new_name) {
+        match self.find_compact_attribute_in_oh(object_addr, old_name, Some(new_name)) {
             Ok(mut location) => {
                 let (name_offset, name_size) =
                     Self::compact_attribute_name_field(&location.raw_data)?;
@@ -126,10 +161,12 @@ impl MutableFile {
                     ));
                 }
                 let name_offset_u64 = Self::usize_to_u64(name_offset, "attribute name offset")?;
-                let file_name_offset = location
-                    .msg_data_offset
+                let name_addr = location
+                    .message
+                    .data_offset
                     .checked_add(name_offset_u64)
                     .ok_or_else(|| Error::InvalidFormat("attribute name offset overflow".into()))?;
+                let name_pos = self.physical_addr(name_addr, "attribute name")?;
 
                 let encoded_name = encode_attribute_name_in_place(
                     &mut location.raw_data,
@@ -137,9 +174,11 @@ impl MutableFile {
                     name_size,
                     new_name,
                 )?;
-                self.write_handle.seek(SeekFrom::Start(file_name_offset))?;
+                self.write_handle.seek(SeekFrom::Start(name_pos))?;
                 self.write_handle.write_all(encoded_name)?;
-                self.rewrite_oh_checksum(location.oh_start, location.oh_check_len)?;
+                if let Some((chunk_start, check_len)) = location.message.checksum {
+                    self.rewrite_oh_checksum(chunk_start, check_len)?;
+                }
             }
             Err(Error::Unsupported(message)) if message.contains("dense attributes") => {
                 let location =
@@ -185,23 +224,6 @@ impl MutableFile {
         Ok((offset, name_size))
     }
 
-    fn find_compact_attribute_message_in_oh(
-        &self,
-        oh_addr: u64,
-        name: &str,
-    ) -> Result<CompactAttributeMessageLocation> {
-        self.find_compact_attribute_in_oh(oh_addr, name, None)
-    }
-
-    fn find_compact_attribute_rename_location(
-        &self,
-        oh_addr: u64,
-        old_name: &str,
-        new_name: &str,
-    ) -> Result<CompactAttributeMessageLocation> {
-        self.find_compact_attribute_in_oh(oh_addr, old_name, Some(new_name))
-    }
-
     fn find_compact_attribute_in_oh(
         &self,
         oh_addr: u64,
@@ -210,112 +232,51 @@ impl MutableFile {
     ) -> Result<CompactAttributeMessageLocation> {
         let mut guard = self.inner.lock();
         let reader = &mut guard.reader;
-        reader.seek(oh_addr)?;
-
-        let mut first_bytes = [0u8; 4];
-        reader.read_bytes_into(&mut first_bytes)?;
-        if first_bytes != [b'O', b'H', b'D', b'R'] {
-            return Err(Error::Unsupported(
-                "attribute mutation currently supports only v2 object headers".into(),
-            ));
-        }
-
-        let version = reader.read_u8()?;
-        if version != 2 {
-            return Err(Error::Unsupported(
-                "attribute mutation currently supports only v2 object headers".into(),
-            ));
-        }
-
-        let flags = reader.read_u8()?;
-        if flags & !HDR_V2_KNOWN_FLAGS != 0 {
-            return Err(Error::InvalidFormat(format!(
-                "object header v2 flags contain reserved bits: {flags:#04x}"
-            )));
-        }
-        if flags & HDR_STORE_TIMES != 0 {
-            reader.skip(16)?;
-        }
-        if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
-            reader.skip(4)?;
-        }
-
-        let chunk0_size_bytes = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
-        let chunk0_data_size = reader.read_uint(chunk0_size_bytes)?;
-        let chunk0_data_start = reader.position()?;
-        let chunk0_data_end = chunk0_data_start
-            .checked_add(chunk0_data_size)
-            .ok_or_else(|| Error::InvalidFormat("object-header chunk range overflow".into()))?;
-        let oh_check_len = usize::try_from(chunk0_data_end - oh_addr)
-            .map_err(|_| Error::InvalidFormat("object-header checksum range overflow".into()))?;
-
-        let mut has_dense_attrs = false;
+        let (header, locations) = ObjectHeader::read_with_message_locations(
+            reader,
+            oh_addr,
+            object_header::MSG_ATTRIBUTE,
+        )?;
+        let has_dense_attrs = header
+            .messages
+            .iter()
+            .any(|message| message.msg_type == object_header::MSG_ATTR_INFO);
+        let attributes = header
+            .messages
+            .into_iter()
+            .filter(|message| message.msg_type == object_header::MSG_ATTRIBUTE);
         let mut found = None;
-        while reader.position()? < chunk0_data_end {
-            let msg_header_pos = reader.position()?;
-            if msg_header_pos
-                .checked_add(4)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                break;
-            }
-
-            let msg_type = u16::from(reader.read_u8()?);
-            let msg_size = usize::from(reader.read_u16()?);
-            let _msg_flags = reader.read_u8()?;
-            if flags & object_header::HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-                reader.skip(2)?;
-            }
-
-            let msg_data_offset = reader.position()?;
-            let msg_size_u64 = Self::usize_to_u64(msg_size, "object-header message size")?;
-            if msg_data_offset
-                .checked_add(msg_size_u64)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                return Err(Error::InvalidFormat(
-                    "object-header message payload exceeds chunk".into(),
+        for (attribute, message) in attributes.zip(locations) {
+            if attribute.flags & object_header::MSG_FLAG_SHARED != 0 {
+                return Err(Error::Unsupported(
+                    "mutating shared compact attribute messages is unsupported".into(),
                 ));
             }
-
-            if msg_type == object_header::MSG_ATTRIBUTE {
-                let mut data = vec![0u8; msg_size];
-                reader.read_bytes_into(&mut data)?;
-                let attr = AttributeMessage::decode(&data)?;
-                if reject_duplicate_name.is_some_and(|name| attr.name == name) {
-                    return Err(Error::InvalidFormat(format!(
-                        "attribute '{}' already exists",
-                        attr.name
-                    )));
+            let decoded = decode_attribute_in_file(reader, &attribute.data)?;
+            if reject_duplicate_name.is_some_and(|name| decoded.name == name) {
+                return Err(Error::InvalidFormat(format!(
+                    "attribute '{}' already exists",
+                    decoded.name
+                )));
+            }
+            if decoded.name == target_name {
+                Self::validate_attribute_sharing_for_mutation(&attribute.data, attribute.flags)?;
+                let location = CompactAttributeMessageLocation {
+                    message,
+                    raw_data: attribute.data,
+                };
+                if reject_duplicate_name.is_none() {
+                    return Ok(location);
                 }
-                if attr.name == target_name {
-                    let location = CompactAttributeMessageLocation {
-                        msg_type_offset: msg_header_pos,
-                        msg_data_offset,
-                        oh_start: oh_addr,
-                        oh_check_len,
-                        raw_data: data,
-                    };
-                    if reject_duplicate_name.is_none() {
-                        return Ok(location);
-                    }
-                    found = Some(location);
-                }
-            } else {
-                if msg_type == object_header::MSG_ATTR_INFO {
-                    has_dense_attrs = true;
-                }
-                reader.skip(msg_size_u64)?;
+                found = Some(location);
             }
         }
 
         if let Some(location) = found {
-            return Ok(location);
-        }
-
-        if has_dense_attrs {
+            Ok(location)
+        } else if has_dense_attrs {
             Err(Error::Unsupported(
-                "mutating dense attributes is not implemented".into(),
+                "attribute may be stored in dense attributes".into(),
             ))
         } else {
             Err(Error::InvalidFormat(format!(
@@ -362,10 +323,19 @@ impl MutableFile {
         let heap_id_len = usize::from(heap.heap_id_len);
         let mut found = None;
         let record_size = usize::from(btree.record_size);
+        let mut record_names = Vec::new();
         for (idx, record) in leaf_records.chunks_exact(record_size).enumerate() {
             let heap_id = checked_window(record, 0, heap_id_len, "dense attribute heap ID")?;
+            let flags = record.get(heap_id_len).copied().ok_or_else(|| {
+                Error::InvalidFormat("dense attribute record is missing flags".into())
+            })?;
+            if flags & object_header::MSG_FLAG_SHARED != 0 {
+                return Err(Error::Unsupported(
+                    "mutating shared dense attribute messages is unsupported".into(),
+                ));
+            }
             let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
-            let attr = AttributeMessage::decode(&raw_data)?;
+            let attr = decode_attribute_in_file(&mut guard.reader, &raw_data)?;
             if reject_duplicate_name.is_some_and(|name| attr.name == name) {
                 return Err(Error::InvalidFormat(format!(
                     "attribute '{}' already exists",
@@ -373,8 +343,12 @@ impl MutableFile {
                 )));
             }
             if attr.name == target_name {
+                Self::validate_attribute_sharing_for_mutation(&raw_data, flags)?;
                 let object_location = heap.managed_object_location(&mut guard.reader, heap_id)?;
                 found = Some((idx, object_location, raw_data));
+            }
+            if reject_duplicate_name.is_some() {
+                record_names.push(attr.name);
             }
         }
 
@@ -385,12 +359,22 @@ impl MutableFile {
             heap,
             btree,
             leaf_records,
+            record_names,
             record_index,
             direct_block_addr: object_location.block_addr,
             direct_block_size: object_location.block_size,
             object_offset: object_location.object_offset,
             raw_data,
         })
+    }
+
+    fn validate_attribute_sharing_for_mutation(raw: &[u8], flags: u8) -> Result<()> {
+        if flags & MSG_FLAG_SHAREABLE != 0 || AttributeMessage::has_sohm_metadata(raw)? {
+            return Err(Error::Unsupported(
+                "mutating attributes tracked by the shared message table is unsupported".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn delete_dense_attribute(&mut self, mut location: DenseAttributeLocation) -> Result<()> {
@@ -428,21 +412,18 @@ impl MutableFile {
         }
 
         let name_offset_u64 = Self::usize_to_u64(name_offset, "dense attribute name offset")?;
-        let file_name_offset = location
+        let name_addr = location
             .direct_block_addr
             .checked_add(location.object_offset)
             .and_then(|offset| offset.checked_add(name_offset_u64))
             .ok_or_else(|| Error::InvalidFormat("dense attribute name offset overflow".into()))?;
-        self.write_handle.seek(SeekFrom::Start(file_name_offset))?;
-        {
-            let encoded_name = encode_attribute_name_in_place(
-                &mut location.raw_data,
-                name_offset,
-                name_size,
-                new_name,
-            )?;
-            self.write_handle.write_all(encoded_name)?;
-        }
+        let name_pos = self.physical_addr(name_addr, "dense attribute name")?;
+        let encoded_name = encode_attribute_name_in_place(
+            &mut location.raw_data,
+            name_offset,
+            name_size,
+            new_name,
+        )?;
 
         let record_size = usize::from(location.btree.record_size);
         let record_start = location
@@ -468,19 +449,17 @@ impl MutableFile {
             &mut location.leaf_records,
             location.record_index,
             record_size,
+            &location.record_names,
+            new_name,
         )?;
 
-        let encoded_name = checked_window(
-            &location.raw_data,
-            name_offset,
-            name_size,
-            "dense attribute encoded name",
-        )?;
+        self.write_handle.seek(SeekFrom::Start(name_pos))?;
+        self.write_handle.write_all(encoded_name)?;
         self.rewrite_dense_attribute_direct_block_checksum(
             &location.heap,
             location.direct_block_addr,
             location.direct_block_size,
-            file_name_offset,
+            name_addr,
             encoded_name,
         )?;
         self.rewrite_dense_attribute_name_index(&location)
@@ -512,9 +491,6 @@ impl MutableFile {
         leaf.extend_from_slice(&location.leaf_records);
         let checksum = checksum_metadata(&leaf);
         leaf.extend_from_slice(&checksum.to_le_bytes());
-        self.write_handle
-            .seek(SeekFrom::Start(location.btree.root_addr))?;
-        self.write_handle.write_all(&leaf)?;
 
         let sa = usize::from(self.superblock.sizeof_addr);
         let ss = usize::from(self.superblock.sizeof_size);
@@ -549,8 +525,13 @@ impl MutableFile {
         )?);
         let checksum = checksum_metadata(&header);
         header.extend_from_slice(&checksum.to_le_bytes());
-        self.write_handle
-            .seek(SeekFrom::Start(location.attr_info_addr))?;
+        let leaf_pos =
+            self.physical_addr(location.btree.root_addr, "dense attribute B-tree leaf")?;
+        let header_pos =
+            self.physical_addr(location.attr_info_addr, "dense attribute B-tree header")?;
+        self.write_handle.seek(SeekFrom::Start(leaf_pos))?;
+        self.write_handle.write_all(&leaf)?;
+        self.write_handle.seek(SeekFrom::Start(header_pos))?;
         self.write_handle.write_all(&header)?;
         Ok(())
     }
@@ -560,81 +541,18 @@ impl MutableFile {
         oh_addr: u64,
         target_name: &str,
     ) -> Result<AttributeInfoMessage> {
-        reader.seek(oh_addr)?;
-
-        let mut first_bytes = [0u8; 4];
-        reader.read_bytes_into(&mut first_bytes)?;
-        if first_bytes != [b'O', b'H', b'D', b'R'] {
+        let header = ObjectHeader::read_at(reader, oh_addr)?;
+        if header.version != 2 {
             return Err(Error::Unsupported(
                 "attribute mutation currently supports only v2 object headers".into(),
             ));
         }
-
-        let version = reader.read_u8()?;
-        if version != 2 {
-            return Err(Error::Unsupported(
-                "attribute mutation currently supports only v2 object headers".into(),
-            ));
-        }
-
-        let flags = reader.read_u8()?;
-        if flags & !HDR_V2_KNOWN_FLAGS != 0 {
-            return Err(Error::InvalidFormat(format!(
-                "object header v2 flags contain reserved bits: {flags:#04x}"
-            )));
-        }
-        if flags & HDR_STORE_TIMES != 0 {
-            reader.skip(16)?;
-        }
-        if flags & HDR_ATTR_STORE_PHASE_CHANGE != 0 {
-            reader.skip(4)?;
-        }
-
-        let chunk0_size_bytes = 1u8 << (flags & HDR_CHUNK0_SIZE_MASK);
-        let chunk0_data_size = reader.read_uint(chunk0_size_bytes)?;
-        let chunk0_data_start = reader.position()?;
-        let chunk0_data_end = chunk0_data_start
-            .checked_add(chunk0_data_size)
-            .ok_or_else(|| Error::InvalidFormat("object-header chunk range overflow".into()))?;
-
-        while reader.position()? < chunk0_data_end {
-            let msg_header_pos = reader.position()?;
-            if msg_header_pos
-                .checked_add(4)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                break;
-            }
-
-            let msg_type = u16::from(reader.read_u8()?);
-            let msg_size = usize::from(reader.read_u16()?);
-            let _msg_flags = reader.read_u8()?;
-            if flags & object_header::HDR_ATTR_CRT_ORDER_TRACKED != 0 {
-                reader.skip(2)?;
-            }
-
-            let msg_data_offset = reader.position()?;
-            let msg_size_u64 = Self::usize_to_u64(msg_size, "object-header message size")?;
-            if msg_data_offset
-                .checked_add(msg_size_u64)
-                .is_none_or(|end| end > chunk0_data_end)
-            {
-                return Err(Error::InvalidFormat(
-                    "object-header message payload exceeds chunk".into(),
-                ));
-            }
-
-            if msg_type == object_header::MSG_ATTR_INFO {
-                let mut data = vec![0u8; msg_size];
-                reader.read_bytes_into(&mut data)?;
-                return AttributeInfoMessage::decode(&data, reader.sizeof_addr());
-            }
-            reader.skip(msg_size_u64)?;
-        }
-
-        Err(Error::InvalidFormat(format!(
-            "attribute '{target_name}' not found"
-        )))
+        let message = header
+            .messages
+            .iter()
+            .find(|message| message.msg_type == object_header::MSG_ATTR_INFO)
+            .ok_or_else(|| Error::InvalidFormat(format!("attribute '{target_name}' not found")))?;
+        AttributeInfoMessage::decode(&message.data, reader.sizeof_addr())
     }
 
     fn read_dense_attribute_leaf_records_into<R: std::io::Read + Seek>(
@@ -685,6 +603,8 @@ impl MutableFile {
         records: &mut [u8],
         record_index: usize,
         record_size: usize,
+        record_names: &[String],
+        new_name: &str,
     ) -> Result<()> {
         if record_size == 0 || !records.len().is_multiple_of(record_size) {
             return Err(Error::InvalidFormat(
@@ -692,7 +612,7 @@ impl MutableFile {
             ));
         }
         let record_count = records.len() / record_size;
-        if record_index >= record_count {
+        if record_index >= record_count || record_names.len() != record_count {
             return Err(Error::InvalidFormat(
                 "dense attribute record index is invalid".into(),
             ));
@@ -717,7 +637,7 @@ impl MutableFile {
             }
             let hash_pos = dense_attribute_record_hash_pos(heap, record)?;
             let hash = read_u32_le_at(record, hash_pos, "dense attribute record hash")?;
-            if changed_hash < hash {
+            if (changed_hash, new_name) < (hash, record_names[idx].as_str()) {
                 insert_index = logical_idx;
                 break;
             }
@@ -781,11 +701,11 @@ impl MutableFile {
         checksum_window.fill(0);
         let checksum = checksum_metadata(&block);
         let checksum_pos_u64 = Self::usize_to_u64(checksum_pos, "direct block checksum position")?;
-        self.write_handle.seek(SeekFrom::Start(
-            block_addr.checked_add(checksum_pos_u64).ok_or_else(|| {
-                Error::InvalidFormat("direct block checksum address overflow".into())
-            })?,
-        ))?;
+        let checksum_addr = block_addr
+            .checked_add(checksum_pos_u64)
+            .ok_or_else(|| Error::InvalidFormat("direct block checksum address overflow".into()))?;
+        let checksum_pos = self.physical_addr(checksum_addr, "direct block checksum")?;
+        self.write_handle.seek(SeekFrom::Start(checksum_pos))?;
         self.write_handle.write_all(&checksum.to_le_bytes())?;
         Ok(())
     }

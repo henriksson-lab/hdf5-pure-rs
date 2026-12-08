@@ -1,3 +1,4 @@
+use hdf5_pure_rust::engine::writer::HdfFileWriter;
 use hdf5_pure_rust::format::messages::link::LinkType;
 use hdf5_pure_rust::{File, Group, Result};
 
@@ -45,6 +46,50 @@ fn group_has_link(group: &Group, expected: &str, expected_type: LinkType) -> Res
         Ok(())
     })?;
     Ok(found)
+}
+
+#[test]
+fn dense_link_writer_orders_equal_hashes_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense_link_names.h5");
+    let mut writer = HdfFileWriter::new(std::fs::File::create(&path).unwrap());
+    writer.begin().unwrap();
+    writer.create_root_group().unwrap();
+    // The first two names share an HDF5 name hash. Supply them in reverse order.
+    for name in [
+        "key087076",
+        "key076628",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "omega",
+        "tau",
+        "xi",
+    ] {
+        writer.create_group("/", name).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"import h5py, sys
+with h5py.File(sys.argv[1]) as f:
+    assert len(f) == 9
+    assert len(f["alpha"]) == 0
+    assert f["key076628"].name == "/key076628"
+    assert f["key087076"].name == "/key087076"
+"#,
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No module named 'h5py'") {
+        return;
+    }
+    assert!(output.status.success(), "{stderr}");
 }
 
 #[test]

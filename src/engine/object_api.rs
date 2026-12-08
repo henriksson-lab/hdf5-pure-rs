@@ -5,7 +5,9 @@ use crate::error::{Error, Result};
 use crate::format::checksum::checksum_metadata;
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::attribute_info::AttributeInfoMessage;
-use crate::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage, LayoutClass};
+use crate::format::messages::data_layout::{
+    ChunkIndexType, DataLayoutMessage, LayoutClass, CHUNK_SINGLE_INDEX_WITH_FILTER, V4_CHUNK_FLAGS,
+};
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{DatatypeMessage, DATATYPE_MESSAGE_VERSION_LATEST};
 use crate::format::messages::fill_value::FillValueMessage;
@@ -1568,7 +1570,7 @@ pub fn H5O__layout_decode(bytes: &[u8]) -> Result<LayoutObjectMessage> {
                 let flags = *bytes.get(pos).ok_or_else(|| {
                     Error::InvalidFormat("data layout v4 chunk flags are truncated".into())
                 })?;
-                if flags != 0 && flags != 0x02 {
+                if flags & !V4_CHUNK_FLAGS != 0 {
                     return Err(Error::InvalidFormat(
                         "data layout v4 chunk flags are invalid".into(),
                     ));
@@ -1787,7 +1789,9 @@ pub fn H5O__layout_encode(layout: &LayoutObjectMessage) -> Result<Vec<u8>> {
                 ChunkIndexType::BTreeV2 => 5,
             });
             let size_width = usize::from(layout.sizeof_size);
-            if idx_type == ChunkIndexType::SingleChunk && flags & 0x02 != 0 {
+            if idx_type == ChunkIndexType::SingleChunk
+                && flags & CHUNK_SINGLE_INDEX_WITH_FILTER != 0
+            {
                 let filtered_size = layout.message.single_chunk_filtered_size.ok_or_else(|| {
                     Error::InvalidFormat("single chunk filtered size is missing".into())
                 })?;
