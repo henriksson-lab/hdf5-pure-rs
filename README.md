@@ -6,6 +6,7 @@ Based on HDF5 C library commit [`62701c4`](https://github.com/HDFGroup/hdf5/comm
 
 **Available as early release for testers. Due to the risk of data corruption, be especially vigilant if you use this crate.**
 
+* 2026-12-09: Large audit, many small fixes (at least one error in reading). update strongly advised
 * 2026-08-01: CI added
 * 2026-06-29: Added LZ4 support; fixed RSS divergence
 * 2026-05-28: Audits seems to have converged, but more testing needed
