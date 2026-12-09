@@ -1,4 +1,5 @@
 pub mod attribute;
+pub mod chunk_stream;
 pub mod context;
 pub(crate) mod conversion;
 pub mod dataset;

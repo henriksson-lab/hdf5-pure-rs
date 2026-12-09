@@ -319,6 +319,64 @@ impl WritableFile {
         })
     }
 
+    /// Add a string attribute stored as a one-dimensional array of
+    /// single-byte, null-terminated ASCII strings (`H5T_C_S1`, size 1,
+    /// `H5T_STR_NULLTERM`), one element per byte, with no terminator stored.
+    /// This is how Imaris and other HDF5 1.6-era writers store text
+    /// attributes. The value must be non-empty ASCII.
+    pub fn add_char_array_attr(&mut self, name: &str, value: &str) -> Result<()> {
+        let (dtype, data, shape) = char_array_attr(value)?;
+        self.writer.add_root_attr(&AttrSpec {
+            name,
+            shape: &shape,
+            dtype,
+            data: &data,
+        })
+    }
+
+    /// A handle on a group created earlier (by absolute path, such as
+    /// `/a/b`), for adding attributes, datasets or subgroups to it later.
+    pub fn group(&mut self, path: &str) -> Result<WritableGroup<'_>> {
+        if !self.writer.has_group(path) {
+            return Err(Error::InvalidFormat(format!(
+                "no group was created at {path:?}"
+            )));
+        }
+        let trimmed = path.trim_matches('/');
+        Ok(WritableGroup {
+            writer: &mut self.writer,
+            path: if trimmed.is_empty() {
+                String::from("/")
+            } else {
+                format!("/{trimmed}")
+            },
+        })
+    }
+
+    /// Create every missing group along an absolute path (like `mkdir -p`)
+    /// and return a handle on the last one.
+    pub fn create_groups(&mut self, path: &str) -> Result<WritableGroup<'_>> {
+        let mut current = String::from("/");
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            let next = if current == "/" {
+                format!("/{part}")
+            } else {
+                format!("{current}/{part}")
+            };
+            if !self.writer.has_group(&next) {
+                self.writer.create_group(&current, part)?;
+            }
+            current = next;
+        }
+        self.group(&current)
+    }
+
+    /// Mutable access to the low-level writer, for the streamed chunk API
+    /// ([`crate::hl::chunk_stream::ChunkedDatasetStream`]).
+    pub(crate) fn engine(&mut self) -> &mut HdfFileWriter<fs::File> {
+        &mut self.writer
+    }
+
     /// Create a soft link in the root group.
     pub fn link_soft(&mut self, name: &str, target_path: &str) -> Result<()> {
         self.writer.create_soft_link("/", name, target_path)
@@ -476,6 +534,26 @@ impl<'a> WritableGroup<'a> {
         )
     }
 
+    /// Add a string attribute stored as a character array; see
+    /// [`WritableFile::add_char_array_attr`].
+    pub fn add_char_array_attr(&mut self, name: &str, value: &str) -> Result<()> {
+        let (dtype, data, shape) = char_array_attr(value)?;
+        self.writer.add_group_attr(
+            &self.path,
+            &AttrSpec {
+                name,
+                shape: &shape,
+                dtype,
+                data: &data,
+            },
+        )
+    }
+
+    /// This group's absolute path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     /// Create a soft link in this group.
     pub fn link_soft(&mut self, name: &str, target_path: &str) -> Result<()> {
         self.writer.create_soft_link(&self.path, name, target_path)
@@ -528,6 +606,26 @@ fn fixed_string_attr(
         slot[..bytes.len()].copy_from_slice(bytes);
     }
     Ok((dtype, data))
+}
+
+/// `(datatype, payload, shape)` of a character-array string attribute.
+fn char_array_attr(value: &str) -> Result<(crate::engine::writer::DtypeSpec, Vec<u8>, [u64; 1])> {
+    if value.is_empty() {
+        return Err(Error::InvalidFormat(
+            "a character-array attribute cannot be empty".into(),
+        ));
+    }
+    if !value.is_ascii() {
+        return Err(Error::InvalidFormat(
+            "a character-array attribute must be ASCII".into(),
+        ));
+    }
+    let dtype = crate::engine::writer::DtypeSpec::FixedAsciiString {
+        len: 1,
+        padding: 0, // H5T_STR_NULLTERM
+    };
+    let shape = [usize_to_u64(value.len(), "attribute element count")?];
+    Ok((dtype, value.as_bytes().to_vec(), shape))
 }
 
 fn usize_to_u64(value: usize, context: &str) -> Result<u64> {

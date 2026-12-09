@@ -133,6 +133,55 @@ pub struct ChunkWriteSpec<'a> {
     pub data: &'a [u8],
 }
 
+/// Which chunk index a chunked dataset written from streamed chunks gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkIndexChoice {
+    /// What libhdf5 1.10+ picks with the latest format bounds: a single-chunk
+    /// or fixed-array index (layout message v4) for fixed-size datasets.
+    #[default]
+    Auto,
+    /// A version-1 B-tree chunk index with a version-3 layout message: the
+    /// only chunk index HDF5 1.8 readers understand, and what libhdf5 writes
+    /// under `H5Pset_libver_bounds(V18, V18)`.
+    BTreeV1,
+}
+
+/// A chunk payload that is already in the file: where it is, how many
+/// (filtered) bytes it has, and which chunk of the dataset it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenChunk {
+    /// Element offset of the chunk's first element, one value per dataset
+    /// dimension, aligned to the chunk dimensions.
+    pub coords: Vec<u64>,
+    /// File address of the (filtered) payload.
+    pub addr: u64,
+    /// Size of the (filtered) payload in bytes.
+    pub size: u32,
+    /// Filters skipped for this chunk (bit i set = filter i not applied).
+    pub filter_mask: u32,
+}
+
+/// Run the chunk filter pipeline (shuffle, deflate, Fletcher32, in that
+/// order) over one full chunk of raw element bytes, as
+/// [`HdfFileWriter::create_chunked_dataset_from_chunks_with_attrs_and_fill`]
+/// does. A pure function, so callers can encode chunks on several threads and
+/// hand the payloads to [`HdfFileWriter::append_raw_chunk`] in any order.
+pub fn encode_chunk_filters(
+    data: &[u8],
+    element_size: usize,
+    compression_level: Option<u32>,
+    shuffle: bool,
+    fletcher32: bool,
+) -> Result<Vec<u8>> {
+    validate_deflate_level(compression_level)?;
+    encode_chunk_payload(data, element_size, compression_level, shuffle, fletcher32)
+}
+
+/// Entries per v1 chunk B-tree node: `2 * K` with libhdf5's default chunk
+/// B-tree K of 32 (`HDF5_BTREE_CHUNK_IK_DEF`). A v2/v3 superblock does not
+/// record K, so readers assume exactly this value.
+const BTREE_V1_CHUNK_NODE_ENTRIES: usize = 64;
+
 #[derive(Debug, Clone)]
 struct ChunkBTreeEntry {
     coords: Vec<u64>,
@@ -1030,6 +1079,33 @@ fn encode_contiguous_layout_into(
 
     append_encoded_size(buf, data_size, sizeof_size)?;
 
+    Ok(())
+}
+
+/// Append a data layout message (v3, chunked, v1 B-tree chunk index).
+///
+/// Dimensionality is the dataset rank plus one; the trailing dimension is the
+/// element size in bytes. Every dimension is a 4-byte value.
+fn encode_btree_v1_chunk_layout_v3_into(
+    buf: &mut Vec<u8>,
+    btree_addr: u64,
+    chunk_dims: &[u64],
+    element_size: u32,
+    sizeof_addr: u8,
+) -> Result<()> {
+    let ndims = u8::try_from(chunk_dims.len() + 1)
+        .map_err(|_| Error::InvalidFormat("chunked layout rank exceeds u8".into()))?;
+    buf.push(3); // version 3
+    buf.push(2); // layout class = chunked
+    buf.push(ndims);
+    append_encoded_addr(buf, btree_addr, sizeof_addr)?;
+    for &dim in chunk_dims {
+        let dim = u32::try_from(dim).map_err(|_| {
+            Error::InvalidFormat("v3 chunk dimension does not fit in 4 bytes".into())
+        })?;
+        buf.extend_from_slice(&dim.to_le_bytes());
+    }
+    buf.extend_from_slice(&element_size.to_le_bytes());
     Ok(())
 }
 
@@ -2900,6 +2976,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         Ok(())
     }
 
+    /// True if a group was created at `path` (absolute, `/`-separated).
+    pub fn has_group(&self, path: &str) -> bool {
+        self.groups.contains_key(&normalize_object_path(path))
+    }
+
     /// True if `parent` already has a link, hard-link, or special-link named `name`.
     fn child_name_exists(&self, parent: &str, name: &str) -> bool {
         let path = child_path(parent, name);
@@ -4457,17 +4538,17 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             );
         }
 
+        // Validate everything the index and header need before any chunk
+        // payload is written.
         self.ensure_child_name_available(parent, spec.name)?;
         validate_unique_attr_names(attrs)?;
-        let mut dtype_bytes = Vec::new();
-        spec.dtype.encode_into(&mut dtype_bytes)?;
-        let mut ds_bytes = Vec::new();
-        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
+        spec.dtype.encode_into(&mut Vec::new())?;
+        encode_dataspace_for_spec_into(&mut Vec::new(), spec, self.sizeof_size)?;
         let element_size = usize::try_from(spec.dtype.size())
             .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
         validate_deflate_level(compression_level)?;
         let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
-        let (n_chunks_per_dim, total_chunks) = chunk_grid_counts(spec.shape, chunk_dims)?;
+        chunk_grid_counts(spec.shape, chunk_dims)?;
 
         let mut seen = HashSet::with_capacity(chunks.len());
         let mut chunk_entries = Vec::with_capacity(chunks.len());
@@ -4511,6 +4592,242 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             });
         }
 
+        self.finish_chunked_dataset_from_entries(
+            parent,
+            spec,
+            chunk_dims,
+            chunk_entries,
+            compression_level,
+            shuffle,
+            fletcher32,
+            fill,
+            attrs,
+            ChunkIndexChoice::Auto,
+        )
+    }
+
+    /// Append one already-filtered chunk payload (see [`encode_chunk_filters`])
+    /// to the file and return its address.
+    ///
+    /// The payload is written immediately; nothing about it is kept in
+    /// memory. Record the address in a [`WrittenChunk`] and pass the chunks to
+    /// [`Self::finish_streamed_chunked_dataset`] once all are written.
+    pub fn append_raw_chunk(&mut self, filtered: &[u8]) -> Result<u64> {
+        u32::try_from(filtered.len())
+            .map_err(|_| Error::InvalidFormat("compressed chunk size exceeds u32".into()))?;
+        let len = u64::try_from(filtered.len())
+            .map_err(|_| Error::InvalidFormat("compressed chunk size exceeds u64".into()))?;
+        let addr = self.allocator.allocate(len, 1);
+        self.write_at(addr, filtered)?;
+        Ok(addr)
+    }
+
+    /// Create a chunked dataset over chunk payloads written earlier with
+    /// [`Self::append_raw_chunk`]: writes the chunk index, the object header
+    /// and the link. Chunks not listed read as the fill value. The filter
+    /// settings must be the ones the payloads were encoded with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_streamed_chunked_dataset(
+        &mut self,
+        parent: &str,
+        spec: &DatasetSpec,
+        chunk_dims: &[u64],
+        chunks: Vec<WrittenChunk>,
+        compression_level: Option<u32>,
+        shuffle: bool,
+        fletcher32: bool,
+        fill: Option<FillValueSpec<'_>>,
+        attrs: &[AttrSpec],
+        index: ChunkIndexChoice,
+    ) -> Result<u64> {
+        if chunks.is_empty() && index == ChunkIndexChoice::Auto {
+            return self.create_sparse_chunked_dataset_with_attrs_and_fill(
+                parent,
+                spec,
+                chunk_dims,
+                compression_level,
+                shuffle,
+                fletcher32,
+                fill,
+                attrs,
+            );
+        }
+        let mut seen = HashSet::with_capacity(chunks.len());
+        let mut entries = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            validate_chunk_write_coords(spec.shape, chunk_dims, &chunk.coords)?;
+            if !seen.insert(chunk.coords.clone()) {
+                return Err(Error::InvalidFormat(format!(
+                    "duplicate chunk coordinates {:?}",
+                    chunk.coords
+                )));
+            }
+            entries.push(ChunkBTreeEntry {
+                coords: chunk.coords,
+                chunk_size: chunk.size,
+                filter_mask: chunk.filter_mask,
+                child_addr: chunk.addr,
+            });
+        }
+        self.finish_chunked_dataset_from_entries(
+            parent,
+            spec,
+            chunk_dims,
+            entries,
+            compression_level,
+            shuffle,
+            fletcher32,
+            fill,
+            attrs,
+            index,
+        )
+    }
+
+    /// Write a version-1 B-tree chunk index over `entries` (sorted by
+    /// coordinates) and return the root node's address.
+    ///
+    /// Nodes are built bottom-up, all leaves on level 0, at most
+    /// [`BTREE_V1_CHUNK_NODE_ENTRIES`] children per node, every node
+    /// allocated at its full `2K` size. Keys are element offsets plus a
+    /// trailing zero; a node's last key is the upper bound of its last chunk
+    /// (offset + chunk size on every dimension, element size on the trailing
+    /// one), as libhdf5 writes it. Sibling addresses are linked on every
+    /// level, because HDF5 1.8 walks leaves through them.
+    fn write_btree_v1_chunk_index(
+        &mut self,
+        entries: &[ChunkBTreeEntry],
+        chunk_dims: &[u64],
+        element_size: u32,
+    ) -> Result<u64> {
+        // One node record as seen from its parent: first key, upper bound.
+        struct NodeRef {
+            first: ChunkBTreeEntry,
+            upper: Vec<u64>,
+        }
+        let upper_of = |entry: &ChunkBTreeEntry| -> Result<Vec<u64>> {
+            entry
+                .coords
+                .iter()
+                .zip(chunk_dims)
+                .map(|(&coord, &dim)| {
+                    coord.checked_add(dim).ok_or_else(|| {
+                        Error::InvalidFormat("chunk B-tree upper key overflow".into())
+                    })
+                })
+                .collect()
+        };
+        let ndims = chunk_dims.len();
+        let sizeof_addr = usize::from(self.sizeof_addr);
+        let key_size = 8 + 8 * (ndims + 1);
+        let node_size = 8
+            + 2 * sizeof_addr
+            + (BTREE_V1_CHUNK_NODE_ENTRIES + 1) * key_size
+            + BTREE_V1_CHUNK_NODE_ENTRIES * sizeof_addr;
+
+        let mut children: Vec<NodeRef> = entries
+            .iter()
+            .map(|entry| {
+                Ok(NodeRef {
+                    first: entry.clone(),
+                    upper: upper_of(entry)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut level: u8 = 0;
+        let mut buf = Vec::with_capacity(node_size);
+        loop {
+            let node_count = children.len().div_ceil(BTREE_V1_CHUNK_NODE_ENTRIES).max(1);
+            let base = children.len() / node_count;
+            let extra = children.len() % node_count;
+            let addrs: Vec<u64> = (0..node_count)
+                .map(|_| self.allocator.allocate(node_size as u64, 8))
+                .collect();
+            let mut parents = Vec::with_capacity(node_count);
+            let mut start = 0;
+            for (node, &addr) in addrs.iter().enumerate() {
+                let end = start + base + usize::from(node < extra);
+                let members = &children[start..end];
+                buf.clear();
+                buf.extend_from_slice(b"TREE");
+                buf.push(1); // node type: raw data chunks
+                buf.push(level);
+                buf.extend_from_slice(&(members.len() as u16).to_le_bytes());
+                let left = if node == 0 {
+                    UNDEF_ADDR
+                } else {
+                    addrs[node - 1]
+                };
+                let right = addrs.get(node + 1).copied().unwrap_or(UNDEF_ADDR);
+                append_encoded_addr(&mut buf, left, self.sizeof_addr)?;
+                append_encoded_addr(&mut buf, right, self.sizeof_addr)?;
+                for member in members {
+                    buf.extend_from_slice(&member.first.chunk_size.to_le_bytes());
+                    buf.extend_from_slice(&member.first.filter_mask.to_le_bytes());
+                    for &coord in &member.first.coords {
+                        buf.extend_from_slice(&coord.to_le_bytes());
+                    }
+                    buf.extend_from_slice(&0u64.to_le_bytes());
+                    append_encoded_addr(&mut buf, member.first.child_addr, self.sizeof_addr)?;
+                }
+                let last = members.last().ok_or_else(|| {
+                    Error::InvalidFormat("cannot write an empty chunk B-tree node".into())
+                })?;
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                for &coord in &last.upper {
+                    buf.extend_from_slice(&coord.to_le_bytes());
+                }
+                buf.extend_from_slice(&u64::from(element_size).to_le_bytes());
+                debug_assert!(buf.len() <= node_size);
+                buf.resize(node_size, 0);
+                self.write_at(addr, &buf)?;
+                parents.push(NodeRef {
+                    first: ChunkBTreeEntry {
+                        child_addr: addr,
+                        ..members[0].first.clone()
+                    },
+                    upper: last.upper.clone(),
+                });
+                start = end;
+            }
+            if parents.len() == 1 {
+                return Ok(addrs[0]);
+            }
+            children = parents;
+            level = level
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidFormat("chunk B-tree too deep".into()))?;
+        }
+    }
+
+    /// Write the chunk index, the dataset object header and the parent link
+    /// for a chunked dataset whose chunk payloads are already in the file.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_chunked_dataset_from_entries(
+        &mut self,
+        parent: &str,
+        spec: &DatasetSpec,
+        chunk_dims: &[u64],
+        mut chunk_entries: Vec<ChunkBTreeEntry>,
+        compression_level: Option<u32>,
+        shuffle: bool,
+        fletcher32: bool,
+        fill: Option<FillValueSpec<'_>>,
+        attrs: &[AttrSpec],
+        index: ChunkIndexChoice,
+    ) -> Result<u64> {
+        self.ensure_child_name_available(parent, spec.name)?;
+        validate_unique_attr_names(attrs)?;
+        let mut dtype_bytes = Vec::new();
+        spec.dtype.encode_into(&mut dtype_bytes)?;
+        let mut ds_bytes = Vec::new();
+        encode_dataspace_for_spec_into(&mut ds_bytes, spec, self.sizeof_size)?;
+        let element_size = usize::try_from(spec.dtype.size())
+            .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
+        validate_deflate_level(compression_level)?;
+        let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
+        let (n_chunks_per_dim, total_chunks) = chunk_grid_counts(spec.shape, chunk_dims)?;
+
         chunk_entries.sort_by(|left, right| left.coords.cmp(&right.coords));
 
         let element_size_u32 = u32::try_from(element_size)
@@ -4521,7 +4838,22 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let chunk_index_type =
             h5d_chunk_idx_type_for_writer(spec.shape, spec.max_shape, total_chunks)?;
 
-        if chunk_index_type != WriterChunkIndexType::BTreeV2 {
+        if index == ChunkIndexChoice::BTreeV1 {
+            if chunk_entries.is_empty() {
+                return Err(Error::InvalidFormat(
+                    "a v1 B-tree chunk index needs at least one written chunk".into(),
+                ));
+            }
+            let btree_addr =
+                self.write_btree_v1_chunk_index(&chunk_entries, chunk_dims, element_size_u32)?;
+            encode_btree_v1_chunk_layout_v3_into(
+                &mut layout_bytes,
+                btree_addr,
+                chunk_dims,
+                element_size_u32,
+                self.sizeof_addr,
+            )?;
+        } else if chunk_index_type != WriterChunkIndexType::BTreeV2 {
             let extensible_grid = if chunk_index_type == WriterChunkIndexType::ExtensibleArray {
                 let max_shape = spec.max_shape.unwrap_or(spec.shape);
                 Some(crate::format::chunk_grid::ChunkGrid::new(

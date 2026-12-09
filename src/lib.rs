@@ -27,9 +27,11 @@ pub mod format;
 pub mod hl;
 pub mod io;
 
+pub use engine::writer::ChunkIndexChoice;
 pub use error::{Error, Result};
 pub use format::messages::dataspace::DataspaceType;
 pub use hl::attribute::{Attribute, AttributeInfo};
+pub use hl::chunk_stream::ChunkedDatasetStream;
 pub use hl::context::{
     ApiContext, BackgroundBufferType, IoTransferMode, MpioCollectiveOpt, SelectionIoMode,
 };

@@ -117,6 +117,8 @@ remain for compatibility with public `hdf5-metno`-style entry points.
 - Groups with v1 symbol tables, v2 link messages, public link iteration, and tracked creation-order link iteration
 - Dense link/attribute storage (fractal heap + v2 B-tree)
 - Hard, soft, and external links
+- Streamed chunked datasets (`ChunkedDatasetStream`): chunks are compressed on any thread and written as they arrive, so datasets larger than memory can be written; optional HDF5 1.8-compatible v1 B-tree chunk index (`ChunkIndexChoice::BTreeV1`, layout message v3)
+- Character-array string attributes (1-D arrays of 1-byte NULLTERM strings, as Imaris writes them) and reopening created groups (`WritableFile::group`, `create_groups`)
 - File inspection with `File::file_size()` and `File::path()`
 - Hyperslab selections: `ds.read_slice::<f64>(10..20)`
 - ndarray integration: `ds.read_1d()`, `ds.read_2d()`
