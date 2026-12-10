@@ -18,7 +18,13 @@ const FIXED_ARRAY_CHUNK_PAGE_BITS: u8 = 10;
 const BTREE_V2_CHUNK_NODE_SIZE: usize = 512;
 const BTREE_V2_CHUNK_SPLIT_PERCENT: u8 = 100;
 const BTREE_V2_CHUNK_MERGE_PERCENT: u8 = 40;
-const EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT: usize = u8::MAX as usize;
+/// libhdf5's extensible-array creation parameters for chunk indexes
+/// (H5D__chunk_construct, H5Dchunk.c:977-982; values H5Dpkg.h:57-61).
+const EA_MAX_NELMTS_BITS: u8 = 32;
+const EA_IDX_BLK_ELMTS: u8 = 4;
+const EA_SUP_BLK_MIN_DATA_PTRS: u8 = 4;
+const EA_DATA_BLK_MIN_ELMTS: u8 = 16;
+const EA_MAX_DBLK_PAGE_NELMTS_BITS: u8 = 10;
 const SHARED_MESSAGE_MAX_LIST_SIZE: u32 = 5000;
 const SHARED_MESSAGE_TYPE_FLAGS: u32 = (1 << MSG_DATASPACE)
     | (1 << MSG_DATATYPE)
@@ -279,10 +285,6 @@ impl<'a> ChunkIndexEntries<'a> {
             Self::Reordered { order, .. } => order.len(),
             Self::Sequential { count, .. } => *count,
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     fn entry_at(&self, index: usize) -> Result<(u64, u32, u32)> {
@@ -925,16 +927,6 @@ fn filtered_chunk_size_len_v4(unfiltered_chunk_bytes: usize) -> usize {
     ((bits + 15) / 8).clamp(2, 8)
 }
 
-fn extensible_array_max_elements_bits(elements: usize) -> Result<u8> {
-    if elements == 0 {
-        return Err(Error::InvalidFormat(
-            "extensible-array element count must be positive".into(),
-        ));
-    }
-    u8::try_from(usize::BITS - elements.leading_zeros())
-        .map_err(|_| Error::InvalidFormat("extensible-array element count bits exceed u8".into()))
-}
-
 /// Append a dataspace message.
 fn encode_dataspace_into(out: &mut Vec<u8>, shape: &[u64], sizeof_size: u8) -> Result<()> {
     if shape.len() > MAX_DATASPACE_RANK {
@@ -1331,6 +1323,30 @@ fn encode_implicit_chunk_layout_v4_into(
 
 /// Append a data layout message (v4, extensible-array chunk index).
 #[allow(clippy::too_many_arguments)]
+/// The extensible-array layout message with libhdf5's fixed creation
+/// parameters (H5Dchunk.c:977-982), encoded as H5O__layout_encode
+/// (H5Olayout.c:703-707).
+fn encode_extensible_array_default_layout_v4_into(
+    buf: &mut Vec<u8>,
+    extensible_array_addr: u64,
+    chunk_dims: &[u64],
+    element_size: u32,
+    sizeof_addr: u8,
+) -> Result<()> {
+    encode_extensible_array_chunk_layout_v4_into(
+        buf,
+        extensible_array_addr,
+        chunk_dims,
+        element_size,
+        EA_MAX_NELMTS_BITS,
+        EA_IDX_BLK_ELMTS,
+        EA_SUP_BLK_MIN_DATA_PTRS,
+        EA_DATA_BLK_MIN_ELMTS,
+        EA_MAX_DBLK_PAGE_NELMTS_BITS,
+        sizeof_addr,
+    )
+}
+
 fn encode_extensible_array_chunk_layout_v4_into(
     buf: &mut Vec<u8>,
     extensible_array_addr: u64,
@@ -4730,30 +4746,16 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 }
                 None => chunk_index_entries,
             };
-            let total_chunks = chunk_index_entries.len();
-            let index_block_elements =
-                u8::try_from(total_chunks.min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT))
-                    .map_err(|_| {
-                        Error::InvalidFormat("extensible-array chunk count exceeds u8".into())
-                    })?;
-            let max_elements_bits = extensible_array_max_elements_bits(total_chunks)?;
             let extensible_array_addr = self.write_extensible_array_chunk_index(
                 chunk_index_entries,
-                index_block_elements,
                 has_filters,
                 chunk_raw_bytes,
-                max_elements_bits,
             )?;
-            encode_extensible_array_chunk_layout_v4_into(
+            encode_extensible_array_default_layout_v4_into(
                 &mut layout_bytes,
                 extensible_array_addr,
                 chunk_dims,
                 element_size,
-                max_elements_bits,
-                index_block_elements,
-                1,
-                1,
-                max_elements_bits.max(1),
                 self.sizeof_addr,
             )?;
         } else if chunk_index_type == WriterChunkIndexType::BTreeV2 {
@@ -5287,32 +5289,16 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 )?;
             } else {
                 debug_assert_eq!(chunk_index_type, WriterChunkIndexType::ExtensibleArray);
-                let index_block_elements = u8::try_from(
-                    linear_slots
-                        .len()
-                        .min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT),
-                )
-                .map_err(|_| {
-                    Error::InvalidFormat("extensible-array chunk count exceeds u8".into())
-                })?;
-                let max_elements_bits = extensible_array_max_elements_bits(linear_slots.len())?;
                 let extensible_array_addr = self.write_extensible_array_chunk_index(
                     &linear_entries,
-                    index_block_elements,
                     has_filters,
                     chunk_raw_bytes,
-                    max_elements_bits,
                 )?;
-                encode_extensible_array_chunk_layout_v4_into(
+                encode_extensible_array_default_layout_v4_into(
                     &mut layout_bytes,
                     extensible_array_addr,
                     chunk_dims,
                     element_size_u32,
-                    max_elements_bits,
-                    index_block_elements,
-                    1,
-                    1,
-                    max_elements_bits.max(1),
                     self.sizeof_addr,
                 )?;
             }
@@ -5422,7 +5408,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
         validate_deflate_level(compression_level)?;
         validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
-        let (_n_chunks_per_dim, total_chunks) = chunk_grid_counts(spec.shape, chunk_dims)?;
+        chunk_grid_counts(spec.shape, chunk_dims)?;
 
         let element_size_u32 = u32::try_from(element_size)
             .map_err(|_| Error::InvalidFormat("chunk element size exceeds u32".into()))?;
@@ -5481,23 +5467,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 )?;
             }
             WriterChunkIndexType::ExtensibleArray => {
-                let index_elements = total_chunks.max(1);
-                let index_block_elements =
-                    index_elements.min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT);
-                let index_block_elements = u8::try_from(index_block_elements).map_err(|_| {
-                    Error::InvalidFormat("extensible-array chunk count exceeds u8".into())
-                })?;
-                let max_elements_bits = extensible_array_max_elements_bits(index_elements)?;
-                encode_extensible_array_chunk_layout_v4_into(
+                encode_extensible_array_default_layout_v4_into(
                     &mut layout_bytes,
                     UNDEF_ADDR,
                     chunk_dims,
                     element_size_u32,
-                    max_elements_bits,
-                    index_block_elements,
-                    1,
-                    1,
-                    max_elements_bits.max(1),
                     self.sizeof_addr,
                 )?;
             }
@@ -5920,330 +5894,283 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         Ok(())
     }
 
-    /// Write a v4 extensible-array chunk index, including super/data block spillover.
+    /// Write a v4 extensible-array chunk index with libhdf5's fixed creation
+    /// parameters (H5D__chunk_construct, H5Dchunk.c:977-982; H5Dpkg.h:56-61)
+    /// and its block geometry: H5EA__hdr_init (H5EAhdr.c) for the super
+    /// block table, H5EA__iblock_alloc (H5EAiblock.c) for the index block,
+    /// and H5EA__lookup_elmt (H5EA.c) for which blocks and pages setting an
+    /// element creates. Element `i` of `entries` is array index `i`; entries
+    /// with an undefined address are not set. Blocks are serialized as in
+    /// H5EAcache.c, statistics kept as in H5EA__iblock_create,
+    /// H5EA__sblock_create and H5EA__dblock_create.
     fn write_extensible_array_chunk_index(
         &mut self,
         entries: &ChunkIndexEntries<'_>,
-        index_block_elements: u8,
         filtered: bool,
         unfiltered_chunk_bytes: usize,
-        max_elements_bits: u8,
     ) -> Result<u64> {
         let sa = usize::from(self.sizeof_addr);
-        let ss = usize::from(self.sizeof_size);
-        if entries.is_empty() {
+        let entry_count = entries.len();
+        let mut set = Vec::new();
+        for i in 0..entry_count {
+            if entries.entry_at(i)?.0 != UNDEF_ADDR {
+                set.push(i);
+            }
+        }
+        let Some(&last_set) = set.last() else {
             return Err(Error::InvalidFormat(
                 "cannot write empty extensible-array chunk index".into(),
             ));
-        }
-        let entry_count = entries.len();
-        if usize::from(index_block_elements) > entry_count {
-            return Err(Error::InvalidFormat(
-                "extensible-array index block has more elements than the chunk grid".into(),
-            ));
-        }
+        };
         let chunk_size_len = if filtered {
             filtered_chunk_size_len_v4(unfiltered_chunk_bytes)
         } else {
             0
         };
-        let raw_element_size = if filtered {
-            checked_usize_sum_writer(
-                &[sa, chunk_size_len, 4],
-                "extensible-array chunk raw element size",
-            )?
+        let raw = if filtered {
+            sa + chunk_size_len + 4
         } else {
             sa
         };
-        let raw_element_size_u8 = u8::try_from(raw_element_size).map_err(|_| {
+        let raw_u8 = u8::try_from(raw).map_err(|_| {
             Error::InvalidFormat("extensible-array raw element size exceeds u8".into())
         })?;
-        let class_id = if filtered { 1 } else { 0 };
-        let array_offset_size = usize::from(max_elements_bits.div_ceil(8));
-        let super_block_addr_count =
-            usize::from(max_elements_bits)
-                .checked_add(1)
-                .ok_or_else(|| {
-                    Error::InvalidFormat("extensible-array super block count overflow".into())
-                })?;
-        let data_block_min_elements = 1usize;
-        let mut super_block_info = Vec::with_capacity(super_block_addr_count);
-        let mut start_index = 0usize;
-        for block_index in 0..super_block_addr_count {
-            let data_blocks = 1usize
-                .checked_shl(u32::try_from(block_index / 2).map_err(|_| {
-                    Error::InvalidFormat("extensible-array data block shift overflow".into())
-                })?)
-                .ok_or_else(|| {
-                    Error::InvalidFormat("extensible-array data block count overflow".into())
-                })?;
-            let data_block_elements = data_block_min_elements
-                .checked_mul(
-                    1usize
-                        .checked_shl(u32::try_from(block_index.div_ceil(2)).map_err(|_| {
-                            Error::InvalidFormat(
-                                "extensible-array data block element shift overflow".into(),
-                            )
-                        })?)
-                        .ok_or_else(|| {
-                            Error::InvalidFormat(
-                                "extensible-array data block element count overflow".into(),
-                            )
-                        })?,
-                )
-                .ok_or_else(|| {
-                    Error::InvalidFormat("extensible-array data block size overflow".into())
-                })?;
-            super_block_info.push((start_index, data_blocks, data_block_elements));
-            let span = data_blocks
-                .checked_mul(data_block_elements)
-                .ok_or_else(|| {
-                    Error::InvalidFormat("extensible-array super block span overflow".into())
-                })?;
-            start_index = start_index.checked_add(span).ok_or_else(|| {
-                Error::InvalidFormat("extensible-array super block start overflow".into())
-            })?;
-        }
+        let class_id = u8::from(filtered);
 
-        let header_len =
-            checked_usize_sum_writer(&[4, 8, ss * 6, sa, 4], "extensible-array chunk header size")?;
-        let inline_count = usize::from(index_block_elements);
-        let inline_bytes = inline_count.checked_mul(raw_element_size).ok_or_else(|| {
-            Error::InvalidFormat("extensible-array inline element bytes overflow".into())
-        })?;
-        let super_block_addr_bytes = super_block_addr_count.checked_mul(sa).ok_or_else(|| {
-            Error::InvalidFormat("extensible-array super block address bytes overflow".into())
-        })?;
-        let index_block_len = checked_usize_sum_writer(
-            &[4, 1, 1, sa, inline_bytes, super_block_addr_bytes, 4],
-            "extensible-array chunk index block size",
-        )?;
-        let max_data_block_page_elements_bits = max_elements_bits.max(1);
+        let idx_blk_elmts = usize::from(EA_IDX_BLK_ELMTS);
+        let data_blk_min = usize::from(EA_DATA_BLK_MIN_ELMTS);
+        let sup_blk_min_ptrs = usize::from(EA_SUP_BLK_MIN_DATA_PTRS);
+        let page_nelmts = 1usize << EA_MAX_DBLK_PAGE_NELMTS_BITS;
+        // H5EA__hdr_init.
+        let nsblks = 1 + (usize::from(EA_MAX_NELMTS_BITS) - data_blk_min.trailing_zeros() as usize);
+        let arr_off_size = usize::from(EA_MAX_NELMTS_BITS).div_ceil(8);
+        // (ndblks, dblk_nelmts, start_idx, start_dblk) per super block.
+        let mut sblk_info = Vec::with_capacity(nsblks);
+        let (mut start_idx, mut start_dblk) = (0usize, 0usize);
+        for u in 0..nsblks {
+            let ndblks = 1usize << (u / 2);
+            let dblk_nelmts = (1usize << u.div_ceil(2).min(63)) * data_blk_min;
+            sblk_info.push((ndblks, dblk_nelmts, start_idx, start_dblk));
+            start_idx = start_idx.saturating_add(ndblks.saturating_mul(dblk_nelmts));
+            start_dblk = start_dblk.saturating_add(ndblks);
+        }
+        // H5EA__iblock_alloc.
+        let iblock_nsblks = 2 * sup_blk_min_ptrs.trailing_zeros() as usize;
+        let ndblk_addrs = 2 * (sup_blk_min_ptrs - 1);
+        let nsblk_addrs = nsblks - iblock_nsblks;
+        // H5EA_METADATA_PREFIX_SIZE(true) + owner address (+ block offset).
+        let metadata_prefix = 4 + 1 + 1 + 4;
+        let dblock_prefix = metadata_prefix + sa + arr_off_size;
+        let page_size = page_nelmts * raw + 4;
 
         let header_addr = self.allocator.allocate(
-            u64_from_usize_writer(header_len, "extensible-array chunk header size")?,
+            u64_from_usize_writer(
+                metadata_prefix + 6 + 6 * usize::from(self.sizeof_size) + sa,
+                "extensible-array header size",
+            )?,
             8,
         );
-        let index_block_addr = self.allocator.allocate(
-            u64_from_usize_writer(index_block_len, "extensible-array chunk index block size")?,
-            8,
-        );
+        let mut stats_nsuper = 0u64;
+        let mut stats_super_size = 0u64;
+        let mut stats_ndata = 0u64;
+        let mut stats_data_size = 0u64;
+        let mut stats_nelmts = u64::from(EA_IDX_BLK_ELMTS);
 
-        let mut super_block_addrs = vec![UNDEF_ADDR; super_block_addr_count];
-        let mut super_block_count = 0usize;
-        let mut super_block_size_total = 0usize;
-        let mut data_block_count = 0usize;
-        let mut data_block_size_total = 0usize;
-        let spillover_base = inline_count;
-        for (super_index, &(super_start, data_blocks, data_block_elements)) in
-            super_block_info.iter().enumerate()
-        {
-            let super_global_start = spillover_base.checked_add(super_start).ok_or_else(|| {
-                Error::InvalidFormat("extensible-array super block start overflow".into())
-            })?;
-            if super_global_start >= entry_count {
-                break;
+        let sizeof_addr = self.sizeof_addr;
+        let encode_element = |out: &mut Vec<u8>, i: usize| -> Result<()> {
+            if i < entry_count {
+                Self::append_extensible_array_chunk_element(
+                    out,
+                    entries,
+                    i,
+                    filtered,
+                    chunk_size_len,
+                    sizeof_addr,
+                )
+            } else {
+                // H5D__earray_fill / H5D__earray_filt_fill.
+                append_encoded_addr(out, UNDEF_ADDR, sizeof_addr)?;
+                out.resize(out.len() + raw - sa, 0);
+                Ok(())
             }
-            let data_block_payload = data_block_elements
-                .checked_mul(raw_element_size)
-                .ok_or_else(|| {
-                    Error::InvalidFormat("extensible-array data block payload overflow".into())
-                })?;
-            let data_block_len = checked_usize_sum_writer(
-                &[4, 1, 1, sa, array_offset_size, data_block_payload, 4],
-                "extensible-array data block size",
-            )?;
-            let mut data_block_addrs = Vec::with_capacity(data_blocks);
-            for local_data_block in 0..data_blocks {
-                let data_global_start = super_global_start
-                    .checked_add(
-                        local_data_block
-                            .checked_mul(data_block_elements)
-                            .ok_or_else(|| {
-                                Error::InvalidFormat(
-                                    "extensible-array data block start overflow".into(),
-                                )
-                            })?,
-                    )
-                    .ok_or_else(|| {
-                        Error::InvalidFormat("extensible-array data block start overflow".into())
-                    })?;
-                if data_global_start >= entry_count {
-                    data_block_addrs.push(UNDEF_ADDR);
-                    continue;
-                }
-                let data_block_addr = self.allocator.allocate(
-                    u64_from_usize_writer(data_block_len, "extensible-array data block size")?,
-                    8,
-                );
-                let mut data_block = Vec::with_capacity(data_block_len);
-                data_block.extend_from_slice(b"EADB");
-                data_block.push(0); // version
-                data_block.push(class_id);
-                append_encoded_addr(&mut data_block, header_addr, self.sizeof_addr)?;
-                append_encoded_uint(
-                    &mut data_block,
-                    u64_from_usize_writer(data_global_start, "extensible-array data block offset")?,
-                    array_offset_size,
-                    "extensible-array data block offset",
-                )?;
-                for element_index in 0..data_block_elements {
-                    let entry_index =
-                        data_global_start
-                            .checked_add(element_index)
-                            .ok_or_else(|| {
-                                Error::InvalidFormat(
-                                    "extensible-array element index overflow".into(),
-                                )
-                            })?;
-                    if entry_index < entry_count {
-                        Self::append_extensible_array_chunk_element(
-                            &mut data_block,
-                            entries,
-                            entry_index,
-                            filtered,
-                            chunk_size_len,
-                            self.sizeof_addr,
-                        )?;
-                    } else {
-                        append_encoded_addr(&mut data_block, UNDEF_ADDR, self.sizeof_addr)?;
-                        if filtered {
-                            data_block.resize(data_block.len() + chunk_size_len + 4, 0);
-                        }
-                    }
-                }
-                let data_checksum = checksum_metadata(&data_block);
-                data_block.extend_from_slice(&data_checksum.to_le_bytes());
-                self.write_at(data_block_addr, &data_block)?;
-                data_block_addrs.push(data_block_addr);
-                data_block_count += 1;
-                data_block_size_total = data_block_size_total
-                    .checked_add(data_block_len)
-                    .ok_or_else(|| {
-                        Error::InvalidFormat(
-                            "extensible-array data block total size overflow".into(),
-                        )
-                    })?;
-            }
+        };
 
-            let page_init_size = 0usize;
-            let page_init_len = data_blocks.checked_mul(page_init_size).ok_or_else(|| {
-                Error::InvalidFormat("extensible-array super block page-init overflow".into())
-            })?;
-            let super_block_addr_bytes = data_blocks.checked_mul(sa).ok_or_else(|| {
-                Error::InvalidFormat("extensible-array super block address bytes overflow".into())
-            })?;
-            let super_block_len = checked_usize_sum_writer(
-                &[
-                    4,
-                    1,
-                    1,
-                    sa,
-                    array_offset_size,
-                    page_init_len,
-                    super_block_addr_bytes,
-                    4,
-                ],
-                "extensible-array super block size",
-            )?;
-            let super_block_addr = self.allocator.allocate(
-                u64_from_usize_writer(super_block_len, "extensible-array super block size")?,
+        // Which data blocks (and pages) setting the elements creates,
+        // grouped by super block: (sblk, local dblk) -> set pages.
+        let mut needed: std::collections::BTreeMap<
+            (usize, usize),
+            std::collections::BTreeSet<usize>,
+        > = std::collections::BTreeMap::new();
+        for &i in &set {
+            if i < idx_blk_elmts {
+                continue;
+            }
+            let e = i - idx_blk_elmts;
+            // H5EA__dblock_sblk_idx: log2((e / data_blk_min) + 1).
+            let u = (usize::BITS - 1 - ((e / data_blk_min) + 1).leading_zeros()) as usize;
+            let (_, dblk_nelmts, sstart, _) = sblk_info[u];
+            let local = (e - sstart) / dblk_nelmts;
+            let page = ((e - sstart) % dblk_nelmts) / page_nelmts;
+            needed.entry((u, local)).or_default().insert(page);
+        }
+
+        let mut iblock_dblk_addrs = vec![UNDEF_ADDR; ndblk_addrs];
+        let mut iblock_sblk_addrs = vec![UNDEF_ADDR; nsblk_addrs];
+        let mut sblocks: std::collections::BTreeMap<usize, (Vec<u64>, Vec<u8>)> =
+            std::collections::BTreeMap::new();
+        for (&(u, local), pages) in &needed {
+            let (ndblks, dblk_nelmts, sstart, sdblk) = sblk_info[u];
+            let in_iblock = u < iblock_nsblks;
+            // Block offset as H5EA__lookup_elmt computes it: in the index
+            // block branch with the global data block index.
+            let dblk_off = if in_iblock {
+                sstart + (sdblk + local) * dblk_nelmts
+            } else {
+                sstart + local * dblk_nelmts
+            };
+            let first = idx_blk_elmts + sstart + local * dblk_nelmts;
+            let npages = if dblk_nelmts > page_nelmts {
+                dblk_nelmts / page_nelmts
+            } else {
+                0
+            };
+            let dblock_size = dblock_prefix + dblk_nelmts * raw + npages * 4;
+            let dblock_addr = self.allocator.allocate(
+                u64_from_usize_writer(dblock_size, "extensible-array data block size")?,
                 8,
             );
-            let mut super_block = Vec::with_capacity(super_block_len);
-            super_block.extend_from_slice(b"EASB");
-            super_block.push(0); // version
-            super_block.push(class_id);
-            append_encoded_addr(&mut super_block, header_addr, self.sizeof_addr)?;
+            let mut prefix = Vec::with_capacity(dblock_prefix + dblk_nelmts * raw);
+            prefix.extend_from_slice(b"EADB");
+            prefix.push(0);
+            prefix.push(class_id);
+            append_encoded_addr(&mut prefix, header_addr, self.sizeof_addr)?;
             append_encoded_uint(
-                &mut super_block,
-                u64_from_usize_writer(super_global_start, "extensible-array super block offset")?,
-                array_offset_size,
+                &mut prefix,
+                dblk_off as u64,
+                arr_off_size,
+                "extensible-array data block offset",
+            )?;
+            if npages == 0 {
+                for i in first..first + dblk_nelmts {
+                    encode_element(&mut prefix, i)?;
+                }
+            }
+            let checksum = checksum_metadata(&prefix);
+            prefix.extend_from_slice(&checksum.to_le_bytes());
+            self.write_at(dblock_addr, &prefix)?;
+            let mut page_bits = Vec::new();
+            if npages > 0 {
+                // H5EA__dblk_page_create for each page holding a set element.
+                for &p in pages {
+                    let mut page = Vec::with_capacity(page_size);
+                    let page_first = first + p * page_nelmts;
+                    for i in page_first..page_first + page_nelmts {
+                        encode_element(&mut page, i)?;
+                    }
+                    let checksum = checksum_metadata(&page);
+                    page.extend_from_slice(&checksum.to_le_bytes());
+                    let page_addr = dblock_addr + (dblock_prefix + p * page_size) as u64;
+                    self.write_at(page_addr, &page)?;
+                    page_bits.push(p);
+                }
+            }
+            stats_ndata += 1;
+            stats_data_size += dblock_size as u64;
+            stats_nelmts += dblk_nelmts as u64;
+            if in_iblock {
+                iblock_dblk_addrs[sdblk + local] = dblock_addr;
+            } else {
+                let init_size = if npages > 0 { npages.div_ceil(8) } else { 0 };
+                let entry = sblocks
+                    .entry(u)
+                    .or_insert_with(|| (vec![UNDEF_ADDR; ndblks], vec![0u8; ndblks * init_size]));
+                entry.0[local] = dblock_addr;
+                // One bit array over all the super block's data blocks:
+                // bit dblk_idx * npages + page_idx (H5EA.c, page_init_idx;
+                // H5VM_bit_set, most significant bit first).
+                for p in page_bits {
+                    let bit = local * npages + p;
+                    entry.1[bit / 8] |= 0x80 >> (bit % 8);
+                }
+            }
+        }
+        for (u, (dblk_addrs, page_init)) in sblocks {
+            let (ndblks, _, sstart, _) = sblk_info[u];
+            let sblock_size = metadata_prefix + sa + arr_off_size + page_init.len() + ndblks * sa;
+            let sblock_addr = self.allocator.allocate(
+                u64_from_usize_writer(sblock_size, "extensible-array super block size")?,
+                8,
+            );
+            let mut sblock = Vec::with_capacity(sblock_size);
+            sblock.extend_from_slice(b"EASB");
+            sblock.push(0);
+            sblock.push(class_id);
+            append_encoded_addr(&mut sblock, header_addr, self.sizeof_addr)?;
+            append_encoded_uint(
+                &mut sblock,
+                sstart as u64,
+                arr_off_size,
                 "extensible-array super block offset",
             )?;
-            super_block.resize(super_block.len() + page_init_len, 0);
-            for addr in data_block_addrs {
-                append_encoded_addr(&mut super_block, addr, self.sizeof_addr)?;
+            sblock.extend_from_slice(&page_init);
+            for addr in dblk_addrs {
+                append_encoded_addr(&mut sblock, addr, self.sizeof_addr)?;
             }
-            let super_checksum = checksum_metadata(&super_block);
-            super_block.extend_from_slice(&super_checksum.to_le_bytes());
-            self.write_at(super_block_addr, &super_block)?;
-            super_block_addrs[super_index] = super_block_addr;
-            super_block_count += 1;
-            super_block_size_total = super_block_size_total
-                .checked_add(super_block_len)
-                .ok_or_else(|| {
-                    Error::InvalidFormat("extensible-array super block total size overflow".into())
-                })?;
+            let checksum = checksum_metadata(&sblock);
+            sblock.extend_from_slice(&checksum.to_le_bytes());
+            self.write_at(sblock_addr, &sblock)?;
+            iblock_sblk_addrs[u - iblock_nsblks] = sblock_addr;
+            stats_nsuper += 1;
+            stats_super_size += sblock_size as u64;
         }
 
-        let mut index = Vec::with_capacity(index_block_len);
-        index.extend_from_slice(b"EAIB");
-        index.push(0); // version
-        index.push(class_id);
-        append_encoded_addr(&mut index, header_addr, self.sizeof_addr)?;
-        for entry_index in 0..inline_count {
-            Self::append_extensible_array_chunk_element(
-                &mut index,
-                entries,
-                entry_index,
-                filtered,
-                chunk_size_len,
-                self.sizeof_addr,
-            )?;
+        // Index block (H5EA__cache_iblock_serialize).
+        let iblock_size =
+            metadata_prefix + sa + idx_blk_elmts * raw + (ndblk_addrs + nsblk_addrs) * sa;
+        let iblock_addr = self.allocator.allocate(
+            u64_from_usize_writer(iblock_size, "extensible-array index block size")?,
+            8,
+        );
+        let mut iblock = Vec::with_capacity(iblock_size);
+        iblock.extend_from_slice(b"EAIB");
+        iblock.push(0);
+        iblock.push(class_id);
+        append_encoded_addr(&mut iblock, header_addr, self.sizeof_addr)?;
+        for i in 0..idx_blk_elmts {
+            encode_element(&mut iblock, i)?;
         }
-        for addr in super_block_addrs {
-            append_encoded_addr(&mut index, addr, self.sizeof_addr)?;
+        for addr in iblock_dblk_addrs.into_iter().chain(iblock_sblk_addrs) {
+            append_encoded_addr(&mut iblock, addr, self.sizeof_addr)?;
         }
-        let index_checksum = checksum_metadata(&index);
-        index.extend_from_slice(&index_checksum.to_le_bytes());
-        self.write_at(index_block_addr, &index)?;
+        let checksum = checksum_metadata(&iblock);
+        iblock.extend_from_slice(&checksum.to_le_bytes());
+        self.write_at(iblock_addr, &iblock)?;
 
-        let mut header = Vec::with_capacity(header_len);
+        // Header (H5EA__cache_hdr_serialize).
+        let mut header = Vec::new();
         header.extend_from_slice(b"EAHD");
-        header.push(0); // version
+        header.push(0);
         header.push(class_id);
-        header.push(raw_element_size_u8);
-        header.push(max_elements_bits);
-        header.push(index_block_elements);
-        header.push(1); // data block min elements
-        header.push(1); // super block min data pointers
-        header.push(max_data_block_page_elements_bits);
-        append_encoded_size(
-            &mut header,
-            u64_from_usize_writer(super_block_count, "extensible-array super block count")?,
-            self.sizeof_size,
-        )?;
-        append_encoded_size(
-            &mut header,
-            u64_from_usize_writer(super_block_size_total, "extensible-array super block size")?,
-            self.sizeof_size,
-        )?;
-        append_encoded_size(
-            &mut header,
-            u64_from_usize_writer(data_block_count, "extensible-array data block count")?,
-            self.sizeof_size,
-        )?;
-        append_encoded_size(
-            &mut header,
-            u64_from_usize_writer(data_block_size_total, "extensible-array data block size")?,
-            self.sizeof_size,
-        )?;
-        append_encoded_size(
-            &mut header,
-            u64_from_usize_writer(entry_count, "extensible-array max index set")?,
-            self.sizeof_size,
-        )?;
-        append_encoded_size(
-            &mut header,
-            u64_from_usize_writer(entry_count, "extensible-array realized elements")?,
-            self.sizeof_size,
-        )?;
-        append_encoded_addr(&mut header, index_block_addr, self.sizeof_addr)?;
-        let header_checksum = checksum_metadata(&header);
-        header.extend_from_slice(&header_checksum.to_le_bytes());
+        header.push(raw_u8);
+        header.push(EA_MAX_NELMTS_BITS);
+        header.push(EA_IDX_BLK_ELMTS);
+        header.push(EA_DATA_BLK_MIN_ELMTS);
+        header.push(EA_SUP_BLK_MIN_DATA_PTRS);
+        header.push(EA_MAX_DBLK_PAGE_NELMTS_BITS);
+        for value in [
+            stats_nsuper,
+            stats_super_size,
+            stats_ndata,
+            stats_data_size,
+            (last_set + 1) as u64,
+            stats_nelmts,
+        ] {
+            append_encoded_size(&mut header, value, self.sizeof_size)?;
+        }
+        append_encoded_addr(&mut header, iblock_addr, self.sizeof_addr)?;
+        let checksum = checksum_metadata(&header);
+        header.extend_from_slice(&checksum.to_le_bytes());
         self.write_at(header_addr, &header)?;
-
         Ok(header_addr)
     }
 

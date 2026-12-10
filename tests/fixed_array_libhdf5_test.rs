@@ -383,3 +383,137 @@ print('OK')\n"
         assert_eq!(x, y, "h5dump -H -p differs");
     }
 }
+
+/// (name, shape, max shape (u64::MAX = unlimited), chunk, gzip)
+type EaCase = (
+    &'static str,
+    &'static [u64],
+    &'static [u64],
+    &'static [u64],
+    Option<u32>,
+);
+
+const EA_CASES: &[EaCase] = &[
+    // Elements in the index block only.
+    ("ea_tiny", &[3], &[U], &[1], None),
+    // Index-block data blocks and super blocks.
+    ("ea_mid", &[700], &[U], &[1], None),
+    ("ea_mid_gz", &[700], &[U], &[1], Some(4)),
+    // Past 131,060 elements: super blocks with paged data blocks.
+    ("ea_paged", &[140_000], &[U], &[1], None),
+    ("ea_paged_gz", &[140_000], &[U], &[1], Some(4)),
+    // Unlimited dimension not first, and a growable fixed dimension
+    // (swizzled maximum grid).
+    ("ea_2d", &[6, 40], &[9, U], &[2, 3], None),
+];
+
+/// Creation parameters and statistics of an extensible-array header
+/// (H5EA__cache_hdr_serialize): everything but the index block address.
+fn ea_header_fields(path: &Path, addr: u64) -> Vec<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).unwrap();
+    f.seek(SeekFrom::Start(addr)).unwrap();
+    let mut buf = [0u8; 12 + 6 * 8];
+    f.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf[..4], b"EAHD");
+    let mut out: Vec<u64> = buf[4..12].iter().map(|&b| u64::from(b)).collect();
+    for i in 0..6 {
+        out.push(u64::from_le_bytes(
+            buf[12 + 8 * i..20 + 8 * i].try_into().unwrap(),
+        ));
+    }
+    out
+}
+
+#[test]
+fn extensible_arrays_match_libhdf5() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = dir.path().join("libhdf5_ea.h5");
+    let ours = dir.path().join("ours_ea.h5");
+    let mut cases = String::from("CASES = [\n");
+    for (name, shape, max, chunk, gzip) in EA_CASES {
+        let max_py: Vec<String> = max
+            .iter()
+            .map(|&m| if m == U { "None".into() } else { m.to_string() })
+            .collect();
+        cases.push_str(&format!(
+            "    ('{name}', {}, ({},), {}, {}),\n",
+            py_tuple(shape),
+            max_py.join(", "),
+            py_tuple(chunk),
+            gzip.map_or("None".to_string(), |g| g.to_string())
+        ));
+    }
+    cases.push_str("]\n");
+    let script = format!(
+        "{PY_PRELUDE}{cases}\
+f = h5py.File(sys.argv[1], 'w', libver=('v110', 'latest'))\n\
+for name, shape, maxshape, chunks, gzip in CASES:\n    \
+kw = dict(compression='gzip', compression_opts=gzip) if gzip else {{}}\n    \
+d = f.create_dataset(name, shape=shape, maxshape=maxshape, chunks=chunks, dtype='<i4', fillvalue=-7, **kw)\n    \
+d[...] = values(shape)\n\
+f.close()\n\
+print('OK')\n"
+    );
+    let Some(_) = python(&script, &[&theirs]) else {
+        return;
+    };
+    {
+        let mut f = WritableFile::create(&ours).unwrap();
+        for (name, shape, max, chunk, gzip) in EA_CASES {
+            let mut builder = f
+                .new_dataset_builder(name)
+                .shape(shape)
+                .max_shape(max)
+                .chunk(chunk)
+                .fill_value(-7_i32);
+            if let Some(level) = gzip {
+                builder = builder.deflate(*level);
+            }
+            builder.write(&values(shape)).unwrap();
+        }
+        f.flush().unwrap();
+    }
+    let a = File::open(&theirs).unwrap();
+    let b = File::open(&ours).unwrap();
+    for (name, shape, _, _, _) in EA_CASES {
+        let (da, db) = (a.dataset(name).unwrap(), b.dataset(name).unwrap());
+        let (ia, ib) = (da.info().unwrap(), db.info().unwrap());
+        assert_eq!(
+            ia.layout.chunk_index_type,
+            Some(ChunkIndexType::ExtensibleArray),
+            "{name}"
+        );
+        assert_eq!(
+            ib.layout.chunk_index_type,
+            Some(ChunkIndexType::ExtensibleArray),
+            "{name}"
+        );
+        assert_eq!(
+            da.read::<i32>().unwrap(),
+            values(shape),
+            "{name} (libhdf5's file)"
+        );
+        assert_eq!(db.read::<i32>().unwrap(), values(shape), "{name} (ours)");
+        // Creation parameters (H5Dchunk.c:977-982) and statistics:
+        // the same blocks and pages exist in both files.
+        let fa = ea_header_fields(&theirs, ia.layout.chunk_index_addr.unwrap());
+        let fb = ea_header_fields(&ours, ib.layout.chunk_index_addr.unwrap());
+        assert_eq!(
+            fa, fb,
+            "{name}: extensible-array header (cparams, stats) differs"
+        );
+    }
+    let check = format!(
+        "{PY_PRELUDE}{cases}\
+f = h5py.File(sys.argv[1], 'r')\n\
+for name, shape, maxshape, chunks, gzip in CASES:\n    \
+assert f[name][...].tobytes() == values(shape).tobytes(), name\n\
+f.close()\n\
+print('OK')\n"
+    );
+    python(&check, &[&ours]).unwrap();
+    if let (Some(x), Some(y)) = (h5dump_header(&theirs), h5dump_header(&ours)) {
+        assert_eq!(x, y, "h5dump -H -p differs");
+    }
+}
