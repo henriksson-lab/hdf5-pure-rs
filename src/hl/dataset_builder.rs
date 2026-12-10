@@ -80,7 +80,9 @@ impl<'a> DatasetBuilder<'a> {
             fill_value: None,
             vlen_utf8_fill_value: None,
             pending_error: None,
-            alloc_time: 1,
+            // H5D_ALLOC_TIME_DEFAULT: resolved by layout when the dataset is
+            // created (H5Pdcpl.c:3428-3446), not early for every layout.
+            alloc_time: 0,
             fill_time: 2,
             attrs: Vec::new(),
         }
@@ -818,7 +820,7 @@ impl<'a> DatasetBuilder<'a> {
             Ok(Some(FillValueSpec::with_value(
                 alloc_time, fill_time, value,
             )))
-        } else if alloc_time != 1 || fill_time != 2 {
+        } else if alloc_time != 0 || fill_time != 2 {
             Ok(Some(FillValueSpec::undefined(alloc_time, fill_time)))
         } else {
             Ok(None)

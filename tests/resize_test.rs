@@ -496,9 +496,9 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
     {
         // As in libhdf5, a dataset created without a maximum stores maximum =
         // current dimensions (H5S_set_extent_simple, H5S.c:1290-1298) and
-        // cannot grow, so the room to grow is an explicit fixed maximum. This
-        // writer indexes a growable fixed maximum with a v2 B-tree (libhdf5
-        // would use a fixed array, H5Dchunk.c:1033-1038; a known difference).
+        // cannot grow, so the room to grow is an explicit fixed maximum, which
+        // gets a fixed-array index sized by the maximum (H5Dchunk.c:1033-1038,
+        // H5Dfarray.c:851).
         let mut wf = WritableFile::create(&path).unwrap();
         wf.new_dataset_builder("data")
             .shape(&[10])
@@ -514,7 +514,7 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
         let ds = f.dataset("data").unwrap();
         assert_eq!(
             ds.info().unwrap().layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
     }
 
@@ -536,7 +536,7 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
         let ds = f.dataset("data").unwrap();
         assert_eq!(
             ds.info().unwrap().layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         let mut vals = vec![0; ds.size().unwrap() as usize];
         dataset_read_into(&ds, &mut vals).unwrap();
@@ -593,7 +593,7 @@ fn test_resize_shrink_hides_removed_chunks() {
 }
 
 #[test]
-fn test_resize_btree_v2_shrink_then_grow_does_not_reexpose_pruned_chunks() {
+fn test_resize_fixed_max_shrink_then_grow_does_not_reexpose_pruned_chunks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("resize_btree_v2_shrink_grow.h5");
 
@@ -619,7 +619,10 @@ fn test_resize_btree_v2_shrink_then_grow_does_not_reexpose_pruned_chunks() {
         let f = File::open(&path).unwrap();
         let ds = f.dataset("data").unwrap();
         let info = ds.info().unwrap();
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         let mut vals = vec![0; ds.size().unwrap() as usize];
         dataset_read_into(&ds, &mut vals).unwrap();
         assert_eq!(
@@ -642,7 +645,7 @@ fn test_resize_btree_v2_shrink_then_grow_does_not_reexpose_pruned_chunks() {
 }
 
 #[test]
-fn test_resize_btree_v2_partial_shrink_then_grow_scrubs_boundary_chunk_tail() {
+fn test_resize_fixed_max_partial_shrink_then_grow_scrubs_boundary_chunk_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("resize_btree_v2_partial_shrink_grow.h5");
 
@@ -669,7 +672,7 @@ fn test_resize_btree_v2_partial_shrink_then_grow_scrubs_boundary_chunk_tail() {
         let ds = f.dataset("data").unwrap();
         assert_eq!(
             ds.info().unwrap().layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         let mut vals = vec![0; ds.size().unwrap() as usize];
         dataset_read_into(&ds, &mut vals).unwrap();
@@ -1665,8 +1668,7 @@ fn test_fixed_max_shape_shrinks_and_regrows_trailing_dimension() {
     let path = dir.path().join("resize_fixed_array_fixed_max.h5");
     {
         // libhdf5 always stores maximum dimensions (equal to the dimensions
-        // when none are given), so growing past 6 needs an explicit maximum;
-        // this writer indexes it with a v2 B-tree (see above).
+        // when none are given), so growing past 6 needs an explicit maximum.
         let mut file = WritableFile::create(&path).unwrap();
         file.new_dataset_builder("data")
             .shape(&[4, 6])
@@ -1682,7 +1684,10 @@ fn test_fixed_max_shape_shrinks_and_regrows_trailing_dimension() {
     {
         let mut file = MutableFile::open_rw(&path).unwrap();
         let info = file.dataset("data").unwrap().info().unwrap();
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         assert_eq!(info.dataspace.max_dims, Some(vec![4, 8]));
         file.resize_dataset("data", &[4, 4]).unwrap();
         assert_eq!(

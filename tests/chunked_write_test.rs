@@ -143,7 +143,10 @@ fn test_write_single_chunk_uses_v4_single_chunk_index() {
                 dtype: DtypeSpec::I32,
                 data: &data_bytes,
             },
-            &[16],
+            // libhdf5 refuses a chunk larger than a fixed maximum
+            // (H5Dchunk.c:1076-1084) and uses the single-chunk index when
+            // dims == max == chunk (H5Dchunk.c:962-964, 1012-1016).
+            &[12],
             None,
             false,
         )
@@ -170,7 +173,7 @@ fn test_write_single_chunk_uses_v4_single_chunk_index() {
         &path,
         "d = f['single']\n\
          assert d.shape == (12,)\n\
-         assert d.chunks == (16,)\n\
+         assert d.chunks == (12,)\n\
          assert d.compression is None\n\
          assert d[:].tolist() == list(range(12))",
         "single-chunk writer fixture",
@@ -845,7 +848,7 @@ fn test_write_chunked_large_max_shape_uses_extensible_array_index() {
 }
 
 #[test]
-fn test_write_chunked_finite_max_shape_uses_btree_v2_index() {
+fn test_write_chunked_finite_max_shape_uses_fixed_array_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -882,7 +885,10 @@ fn test_write_chunked_finite_max_shape_uses_btree_v2_index() {
     let ds = f.dataset("finite_max_shape").unwrap();
     let info = ds.info().unwrap();
     assert_eq!(info.layout.version, 4);
-    assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+    assert_eq!(
+        info.layout.chunk_index_type,
+        Some(ChunkIndexType::FixedArray)
+    );
 
     let mut values = vec![0i32; ds.size().unwrap() as usize];
     read_dataset_into(&ds, &mut values).unwrap();
@@ -907,7 +913,7 @@ fn test_write_chunked_finite_max_shape_uses_btree_v2_index() {
 }
 
 #[test]
-fn test_write_sparse_fill_only_max_shape_uses_btree_v2_undefined_index() {
+fn test_write_sparse_early_fill_only_max_shape_uses_implicit_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -945,8 +951,10 @@ fn test_write_sparse_fill_only_max_shape_uses_btree_v2_undefined_index() {
     let ds = f.dataset("fill_only_btree_v2").unwrap();
     let info = ds.info().unwrap();
     assert_eq!(info.layout.version, 4);
-    assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
-    assert_eq!(info.layout.chunk_index_addr, Some(UNDEF_ADDR));
+    // Early allocation without filters: libhdf5 uses the implicit index
+    // (H5Dchunk.c:1024-1030) and allocates and fills every chunk.
+    assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::Implicit));
+    assert_ne!(info.layout.chunk_index_addr, Some(UNDEF_ADDR));
 
     let mut values = vec![0i16; ds.size().unwrap() as usize];
     read_dataset_into(&ds, &mut values).unwrap();

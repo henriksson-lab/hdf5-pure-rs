@@ -12,12 +12,13 @@ use crate::io::reader::UNDEF_ADDR;
 const MAX_DATASPACE_RANK: usize = 32;
 const OBJECT_HEADER_CHUNK_DATA_LIMIT: usize = 128 * 1024;
 const DATASET_REFCOUNT_MESSAGE_LEN: usize = 9;
-const FIXED_ARRAY_CHUNK_PAGE_BITS: u8 = 12;
+/// H5D_FARRAY_MAX_DBLK_PAGE_NELMTS_BITS (H5Dpkg.h:53): 1024 elements per
+/// fixed-array data block page.
+const FIXED_ARRAY_CHUNK_PAGE_BITS: u8 = 10;
 const BTREE_V2_CHUNK_NODE_SIZE: usize = 512;
 const BTREE_V2_CHUNK_SPLIT_PERCENT: u8 = 100;
 const BTREE_V2_CHUNK_MERGE_PERCENT: u8 = 40;
 const EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT: usize = u8::MAX as usize;
-const EXTENSIBLE_ARRAY_MAX_WRITER_ELEMENTS: usize = 1_000_000;
 const SHARED_MESSAGE_MAX_LIST_SIZE: u32 = 5000;
 const SHARED_MESSAGE_TYPE_FLAGS: u32 = (1 << MSG_DATASPACE)
     | (1 << MSG_DATATYPE)
@@ -207,9 +208,64 @@ enum ChunkIndexEntries<'a> {
     },
 }
 
+/// A [`ChunkIndexEntries::Reordered`] slot with no chunk (address undefined).
+const NO_CHUNK: usize = usize::MAX;
+
+/// Index-array slot order for chunks written in the current extent's
+/// row-major order. A fixed array holds one element per chunk of the
+/// *maximum* dimensions (H5D__farray_idx_create, H5Dfarray.c:851, nelmts =
+/// max_nchunks) and a chunk's element is its row-major index in that grid
+/// (H5D__farray_idx_get_addr, H5Dfarray.c:1108-1109, max_down_chunks from
+/// H5D__chunk_set_info_real, H5Dchunk.c:744-765). An extensible array uses
+/// the same grid with the unlimited dimension moved first
+/// (H5D__earray_idx_get_addr, swizzled_max_down_chunks; [`ChunkGrid`]) and
+/// holds elements up to the highest one set. For each slot, the index of the
+/// chunk in current row-major order, or [`NO_CHUNK`]; `None` when the two
+/// orders coincide.
+///
+/// [`ChunkGrid`]: crate::format::chunk_grid::ChunkGrid
+fn chunk_slot_order(
+    max_shape: &[u64],
+    chunk_dims: &[u64],
+    n_chunks_per_dim: &[usize],
+    fixed_array: bool,
+) -> Result<Option<Vec<usize>>> {
+    let grid = crate::format::chunk_grid::ChunkGrid::new(max_shape, chunk_dims)?;
+    let total: usize = n_chunks_per_dim.iter().product();
+    let slots = (0..total)
+        .map(|i| {
+            let coords = chunk_coords_from_linear_index(n_chunks_per_dim, chunk_dims, i)?;
+            grid.index(&coords)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let len = if fixed_array {
+        usize::try_from(
+            max_shape
+                .iter()
+                .zip(chunk_dims)
+                .map(|(&m, &c)| m.div_ceil(c))
+                .product::<u64>(),
+        )
+        .map_err(|_| Error::InvalidFormat("fixed-array element count exceeds usize".into()))?
+    } else {
+        slots.iter().max().map_or(0, |&m| m + 1)
+    };
+    if len == total && slots.iter().enumerate().all(|(i, &slot)| i == slot) {
+        return Ok(None);
+    }
+    let mut order = vec![NO_CHUNK; len];
+    for (i, slot) in slots.into_iter().enumerate() {
+        *order
+            .get_mut(slot)
+            .ok_or_else(|| Error::InvalidFormat("chunk slot exceeds index size".into()))? = i;
+    }
+    Ok(Some(order))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriterChunkIndexType {
     SingleChunk,
+    Implicit,
     FixedArray,
     ExtensibleArray,
     BTreeV2,
@@ -248,6 +304,9 @@ impl<'a> ChunkIndexEntries<'a> {
                 let source = order.get(index).ok_or_else(|| {
                     Error::InvalidFormat("reordered chunk index slot out of bounds".into())
                 })?;
+                if *source == NO_CHUNK {
+                    return Ok((UNDEF_ADDR, 0, 0));
+                }
                 entries.entry_at(*source)
             }
             Self::Sequential {
@@ -1241,6 +1300,35 @@ fn encode_fixed_array_chunk_layout_v4_into(
     Ok(())
 }
 
+/// Append a data layout message (v4, implicit ("none") chunk index): the
+/// chunks of the maximum extent lie contiguously at `chunks_addr`, in
+/// row-major order of the maximum chunk grid (H5Dnone.c).
+fn encode_implicit_chunk_layout_v4_into(
+    buf: &mut Vec<u8>,
+    chunks_addr: u64,
+    chunk_dims: &[u64],
+    element_size: u32,
+    sizeof_addr: u8,
+) -> Result<()> {
+    // Same prefix as the fixed-array layout, then index type 2 and no
+    // index parameters (H5O__layout_encode, H5Olayout.c).
+    let mut tmp = Vec::new();
+    encode_fixed_array_chunk_layout_v4_into(
+        &mut tmp,
+        chunks_addr,
+        chunk_dims,
+        element_size,
+        1,
+        sizeof_addr,
+    )?;
+    let addr_len = usize::from(sizeof_addr);
+    let index_pos = tmp.len() - addr_len - 2;
+    buf.extend_from_slice(&tmp[..index_pos]);
+    buf.push(2); // chunk index type = implicit
+    buf.extend_from_slice(&tmp[tmp.len() - addr_len..]);
+    Ok(())
+}
+
 /// Append a data layout message (v4, extensible-array chunk index).
 #[allow(clippy::too_many_arguments)]
 fn encode_extensible_array_chunk_layout_v4_into(
@@ -1670,7 +1758,13 @@ fn encode_fill_value_message_into(
         )));
     }
 
-    let mut flags = fill.alloc_time | (fill.fill_time << 2);
+    // 0 is H5D_ALLOC_TIME_DEFAULT, which the layout resolves.
+    let alloc_time = if fill.alloc_time == 0 {
+        default_alloc_time
+    } else {
+        fill.alloc_time
+    };
+    let mut flags = alloc_time | (fill.fill_time << 2);
     buf.push(3u8);
     if let Some(value) = fill.value {
         flags |= 0x20;
@@ -2155,6 +2249,20 @@ fn validate_chunked_dataset_spec(
             )));
         }
     }
+    // H5D__chunk_construct (H5Dchunk.c:1076-1084): a chunk may not exceed a
+    // fixed maximum dimension (the current one when no maximum is given),
+    // unless the dimension is empty.
+    let max_shape = spec.max_shape.unwrap_or(spec.shape);
+    for (idx, ((&dim, &max_dim), &chunk)) in
+        spec.shape.iter().zip(max_shape).zip(chunk_dims).enumerate()
+    {
+        if dim != 0 && max_dim != u64::MAX && max_dim < chunk {
+            return Err(Error::InvalidFormat(format!(
+                "chunk size must be <= maximum dimension size for fixed-sized dimensions \
+                 (dimension {idx}: chunk {chunk}, maximum {max_dim})"
+            )));
+        }
+    }
     let chunk_elements_u64 = shape_element_count(chunk_dims)?;
     let chunk_elements = usize::try_from(chunk_elements_u64)
         .map_err(|_| Error::InvalidFormat("chunk element count exceeds usize".into()))?;
@@ -2436,54 +2544,58 @@ impl ChunkExtractionPlan {
     }
 }
 
-fn max_shape_growable_dim_count(shape: &[u64], max_shape: Option<&[u64]>) -> Result<usize> {
-    let Some(max_shape) = max_shape else {
-        return Ok(0);
-    };
-    if max_shape.len() != shape.len() {
+/// The chunk index libhdf5 chooses for a new chunked dataset under 1.10+
+/// format bounds (layout message version 4), H5D__chunk_construct
+/// (H5Dchunk.c:951-1040):
+/// - any unlimited maximum dimension: an extensible array for exactly one
+///   (H5Dchunk.c:969-972), a version-2 B-tree for more (H5Dchunk.c:992-995);
+/// - otherwise a single-chunk index when the current dimensions equal the
+///   maximum and the chunk dimensions on every axis (H5Dchunk.c:962-964,
+///   1012-1016); the implicit ("none") index for unfiltered datasets with
+///   early allocation (H5Dchunk.c:1024-1030); a fixed array for the rest
+///   (H5Dchunk.c:1033-1038).
+/// A missing maximum is the current extent (H5S_set_extent_simple,
+/// H5S.c:1290-1298).
+fn h5d_chunk_idx_type_for_writer(
+    shape: &[u64],
+    max_shape: Option<&[u64]>,
+    chunk_dims: &[u64],
+    filtered: bool,
+    early_alloc: bool,
+) -> Result<WriterChunkIndexType> {
+    let max_shape = max_shape.unwrap_or(shape);
+    if max_shape.len() != shape.len() || chunk_dims.len() != shape.len() {
         return Err(Error::InvalidFormat(
             "max shape rank does not match dataset rank".into(),
         ));
     }
-    let mut growable = 0usize;
-    for (idx, (&dim, &max_dim)) in shape.iter().zip(max_shape).enumerate() {
+    let mut unlim_count = 0usize;
+    let mut single = true;
+    for (idx, ((&dim, &max_dim), &chunk)) in shape.iter().zip(max_shape).zip(chunk_dims).enumerate()
+    {
         if max_dim != u64::MAX && max_dim < dim {
             return Err(Error::InvalidFormat(format!(
                 "dataset dimension {idx} size {dim} exceeds max dimension {max_dim}"
             )));
         }
-        if max_dim > dim {
-            growable += 1;
+        if max_dim == u64::MAX {
+            unlim_count += 1;
+        }
+        if dim != max_dim || dim != chunk {
+            single = false;
         }
     }
-    Ok(growable)
-}
-
-fn h5d_chunk_idx_type_for_writer(
-    shape: &[u64],
-    max_shape: Option<&[u64]>,
-    total_chunks: usize,
-) -> Result<WriterChunkIndexType> {
-    let growable_dims = max_shape_growable_dim_count(shape, max_shape)?;
-    let unlimited_dims = max_shape
-        .map(|max_shape| max_shape.iter().filter(|&&dim| dim == u64::MAX).count())
-        .unwrap_or(0);
-    if max_shape.is_none() || growable_dims == 0 {
-        return Ok(if total_chunks == 1 {
-            WriterChunkIndexType::SingleChunk
-        } else {
-            WriterChunkIndexType::FixedArray
-        });
-    }
-
-    if unlimited_dims == 1
-        && growable_dims == 1
-        && total_chunks <= EXTENSIBLE_ARRAY_MAX_WRITER_ELEMENTS
-    {
-        Ok(WriterChunkIndexType::ExtensibleArray)
+    Ok(if unlim_count == 1 {
+        WriterChunkIndexType::ExtensibleArray
+    } else if unlim_count > 1 {
+        WriterChunkIndexType::BTreeV2
+    } else if single {
+        WriterChunkIndexType::SingleChunk
+    } else if !filtered && early_alloc {
+        WriterChunkIndexType::Implicit
     } else {
-        Ok(WriterChunkIndexType::BTreeV2)
-    }
+        WriterChunkIndexType::FixedArray
+    })
 }
 
 /// Reject invalid deflate compression levels.
@@ -3818,7 +3930,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let Some(value) = typed_value else {
             return Ok(fill);
         };
-        let alloc_time = fill.map(|fill| fill.alloc_time).unwrap_or(1);
+        let alloc_time = fill.map(|fill| fill.alloc_time).unwrap_or(0);
         let fill_time = fill.map(|fill| fill.fill_time).unwrap_or(2);
         *storage = self.prepare_vlen_utf8_string_data(std::iter::once(value))?;
         Ok(Some(FillValueSpec::with_value(
@@ -4235,10 +4347,34 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let element_size_usize = element_size;
         let element_size = u32::try_from(element_size_usize)
             .map_err(|_| Error::InvalidFormat("chunk element size exceeds u32".into()))?;
-        let chunk_index_type =
-            h5d_chunk_idx_type_for_writer(spec.shape, spec.max_shape, total_chunks)?;
+        let early_alloc = fill.is_some_and(|fill| fill.alloc_time == 1);
+        let chunk_index_type = h5d_chunk_idx_type_for_writer(
+            spec.shape,
+            spec.max_shape,
+            chunk_dims,
+            has_filters,
+            early_alloc,
+        )?;
+        // Implicit index: every chunk of the maximum extent at a fixed place
+        // in one block (row-major in the maximum chunk grid).
+        let implicit = if chunk_index_type == WriterChunkIndexType::Implicit {
+            let max_shape = spec.max_shape.unwrap_or(spec.shape);
+            let base = self.allocate_implicit_chunk_block(
+                max_shape,
+                chunk_dims,
+                chunk_raw_bytes,
+                chunk_fill,
+            )?;
+            Some((
+                base,
+                crate::format::chunk_grid::ChunkGrid::new(max_shape, chunk_dims)?,
+            ))
+        } else {
+            None
+        };
 
-        let can_write_sequential_chunk_run = !has_filters
+        let can_write_sequential_chunk_run = implicit.is_none()
+            && !has_filters
             && total_chunks > 0
             && chunk_grid_is_sequential_row_major(spec.shape, chunk_dims);
         let sequential_chunk_run = if can_write_sequential_chunk_run {
@@ -4321,6 +4457,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             for chunk_idx in 0..total_chunks {
                 let coords =
                     chunk_coords_from_linear_index(&n_chunks_per_dim, chunk_dims, chunk_idx)?;
+                let implicit_addr = match &implicit {
+                    Some((base, grid)) => Some(
+                        base + u64_from_usize_writer(grid.index(&coords)?, "chunk slot")?
+                            * u64_from_usize_writer(chunk_raw_bytes, "chunk size")?,
+                    ),
+                    None => None,
+                };
 
                 let (addr, compressed_size) = if !has_filters && ndims == 1 {
                     let start = usize_from_u64_writer(coords[0], "chunk start")?;
@@ -4343,7 +4486,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         Error::InvalidFormat("chunk source range exceeds data".into())
                     })?;
                     if copy_bytes == chunk_raw_bytes {
-                        let addr = self.allocator.allocate(
+                        let addr = Self::chunk_slot_or_allocate(
+                            &mut self.allocator,
+                            implicit_addr,
                             u64::try_from(src.len()).map_err(|_| {
                                 Error::InvalidFormat("chunk size exceeds u64".into())
                             })?,
@@ -4367,7 +4512,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                         } else {
                             fill_chunk_padding(padding, chunk_fill);
                         }
-                        let addr = self.allocator.allocate(
+                        let addr = Self::chunk_slot_or_allocate(
+                            &mut self.allocator,
+                            implicit_addr,
                             u64::try_from(chunk_buf.len()).map_err(|_| {
                                 Error::InvalidFormat("chunk size exceeds u64".into())
                             })?,
@@ -4467,7 +4614,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     let compressed_size = u32::try_from(filtered.len()).map_err(|_| {
                         Error::InvalidFormat("compressed chunk size exceeds u32".into())
                     })?;
-                    let addr = self.allocator.allocate(
+                    let addr = Self::chunk_slot_or_allocate(
+                        &mut self.allocator,
+                        implicit_addr,
                         u64::try_from(filtered.len()).map_err(|_| {
                             Error::InvalidFormat("compressed chunk size exceeds u64".into())
                         })?,
@@ -4512,7 +4661,15 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         };
 
         let mut layout_bytes = Vec::new();
-        if chunk_index_type == WriterChunkIndexType::SingleChunk {
+        if let Some((base, _)) = &implicit {
+            encode_implicit_chunk_layout_v4_into(
+                &mut layout_bytes,
+                *base,
+                chunk_dims,
+                element_size,
+                self.sizeof_addr,
+            )?;
+        } else if chunk_index_type == WriterChunkIndexType::SingleChunk {
             let (child_addr, chunk_size, filter_mask) =
                 chunk_index_entries.entry_at(0).map_err(|_| {
                     Error::InvalidFormat("single-chunk dataset is missing chunk entry".into())
@@ -4528,6 +4685,23 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 self.sizeof_size,
             )?;
         } else if chunk_index_type == WriterChunkIndexType::FixedArray {
+            let order = chunk_slot_order(
+                spec.max_shape.unwrap_or(spec.shape),
+                chunk_dims,
+                &n_chunks_per_dim,
+                true,
+            )?;
+            let reordered;
+            let chunk_index_entries = match &order {
+                Some(order) => {
+                    reordered = ChunkIndexEntries::Reordered {
+                        entries: chunk_index_entries,
+                        order,
+                    };
+                    &reordered
+                }
+                None => chunk_index_entries,
+            };
             let fixed_array_addr = self.write_fixed_array_chunk_index(
                 chunk_index_entries,
                 FIXED_ARRAY_CHUNK_PAGE_BITS,
@@ -4544,29 +4718,19 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )?;
         } else if chunk_index_type == WriterChunkIndexType::ExtensibleArray {
             let max_shape = spec.max_shape.unwrap_or(spec.shape);
-            let order;
+            let order = chunk_slot_order(max_shape, chunk_dims, &n_chunks_per_dim, false)?;
             let reordered_entries;
-            let chunk_index_entries = if max_shape[0] != u64::MAX && sequential_chunk_run.is_none()
-            {
-                // Payloads were written in dataset order. The extensible-array
-                // index orders chunks with the unlimited dimension first.
-                // A sequential run has only one chunk along every trailing axis.
-                let grid = crate::format::chunk_grid::ChunkGrid::new(max_shape, chunk_dims)?;
-                let mut coords = Vec::with_capacity(chunk_dims.len());
-                order = (0..total_chunks)
-                    .map(|slot| {
-                        grid.coords_into(slot, &mut coords)?;
-                        chunk_linear_index_from_coords(&n_chunks_per_dim, chunk_dims, &coords)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                reordered_entries = ChunkIndexEntries::Reordered {
-                    entries: chunk_index_entries,
-                    order: &order,
-                };
-                &reordered_entries
-            } else {
-                chunk_index_entries
+            let chunk_index_entries = match &order {
+                Some(order) => {
+                    reordered_entries = ChunkIndexEntries::Reordered {
+                        entries: chunk_index_entries,
+                        order,
+                    };
+                    &reordered_entries
+                }
+                None => chunk_index_entries,
             };
+            let total_chunks = chunk_index_entries.len();
             let index_block_elements =
                 u8::try_from(total_chunks.min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT))
                     .map_err(|_| {
@@ -4999,8 +5163,23 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let mut layout_bytes = Vec::new();
         let has_filters = compression_level.is_some() || shuffle || fletcher32;
-        let chunk_index_type =
-            h5d_chunk_idx_type_for_writer(spec.shape, spec.max_shape, total_chunks)?;
+        let chunk_index_type = h5d_chunk_idx_type_for_writer(
+            spec.shape,
+            spec.max_shape,
+            chunk_dims,
+            has_filters,
+            fill.is_some_and(|fill| fill.alloc_time == 1),
+        )?;
+        if index != ChunkIndexChoice::BTreeV1 && chunk_index_type == WriterChunkIndexType::Implicit
+        {
+            // Chunks written ahead of the index cannot be placed in the
+            // implicit index's single block.
+            return Err(Error::InvalidFormat(
+                "streamed chunks cannot use the implicit chunk index (early allocation without \
+                 filters); use incremental allocation or a v1 B-tree index"
+                    .into(),
+            ));
+        }
 
         if index == ChunkIndexChoice::BTreeV1 {
             if chunk_entries.is_empty() {
@@ -5026,7 +5205,19 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             } else {
                 None
             };
-            let mut linear_slots = vec![None; total_chunks];
+            // Extensible array: slots in its (swizzled, maximum) grid up to the
+            // highest one set (see `chunk_slot_order`).
+            let slot_count = match &extensible_grid {
+                Some(grid) => chunk_entries
+                    .iter()
+                    .map(|entry| grid.index(&entry.coords))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .max()
+                    .map_or(0, |m| m + 1),
+                None => total_chunks,
+            };
+            let mut linear_slots = vec![None; slot_count];
             for entry in &chunk_entries {
                 let linear_index = if let Some(grid) = &extensible_grid {
                     grid.index(&entry.coords)?
@@ -5063,8 +5254,25 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     self.sizeof_size,
                 )?;
             } else if chunk_index_type == WriterChunkIndexType::FixedArray {
+                let order = chunk_slot_order(
+                    spec.max_shape.unwrap_or(spec.shape),
+                    chunk_dims,
+                    &n_chunks_per_dim,
+                    true,
+                )?;
+                let reordered;
+                let fa_entries = match &order {
+                    Some(order) => {
+                        reordered = ChunkIndexEntries::Reordered {
+                            entries: &linear_entries,
+                            order,
+                        };
+                        &reordered
+                    }
+                    None => &linear_entries,
+                };
                 let fixed_array_addr = self.write_fixed_array_chunk_index(
-                    &linear_entries,
+                    fa_entries,
                     FIXED_ARRAY_CHUNK_PAGE_BITS,
                     has_filters,
                     chunk_raw_bytes,
@@ -5079,12 +5287,15 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 )?;
             } else {
                 debug_assert_eq!(chunk_index_type, WriterChunkIndexType::ExtensibleArray);
-                let index_block_elements =
-                    u8::try_from(total_chunks.min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT))
-                        .map_err(|_| {
-                            Error::InvalidFormat("extensible-array chunk count exceeds u8".into())
-                        })?;
-                let max_elements_bits = extensible_array_max_elements_bits(total_chunks)?;
+                let index_block_elements = u8::try_from(
+                    linear_slots
+                        .len()
+                        .min(EXTENSIBLE_ARRAY_INDEX_BLOCK_ELEMENTS_LIMIT),
+                )
+                .map_err(|_| {
+                    Error::InvalidFormat("extensible-array chunk count exceeds u8".into())
+                })?;
+                let max_elements_bits = extensible_array_max_elements_bits(linear_slots.len())?;
                 let extensible_array_addr = self.write_extensible_array_chunk_index(
                     &linear_entries,
                     index_block_elements,
@@ -5216,9 +5427,37 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let element_size_u32 = u32::try_from(element_size)
             .map_err(|_| Error::InvalidFormat("chunk element size exceeds u32".into()))?;
         let mut layout_bytes = Vec::new();
-        let chunk_index_type =
-            h5d_chunk_idx_type_for_writer(spec.shape, spec.max_shape, total_chunks)?;
+        let has_filters = compression_level.is_some() || shuffle || fletcher32;
+        let chunk_index_type = h5d_chunk_idx_type_for_writer(
+            spec.shape,
+            spec.max_shape,
+            chunk_dims,
+            has_filters,
+            fill.is_some_and(|fill| fill.alloc_time == 1),
+        )?;
         match chunk_index_type {
+            WriterChunkIndexType::Implicit => {
+                let chunk_bytes = usize_from_u64_writer(
+                    chunk_dims.iter().product::<u64>() * spec.dtype.size() as u64,
+                    "chunk size",
+                )?;
+                let fill_bytes = fill
+                    .filter(|fill| matches!(fill.fill_time, 0 | 2))
+                    .and_then(|fill| fill.value);
+                let base = self.allocate_implicit_chunk_block(
+                    spec.max_shape.unwrap_or(spec.shape),
+                    chunk_dims,
+                    chunk_bytes,
+                    fill_bytes,
+                )?;
+                encode_implicit_chunk_layout_v4_into(
+                    &mut layout_bytes,
+                    base,
+                    chunk_dims,
+                    element_size_u32,
+                    self.sizeof_addr,
+                )?;
+            }
             WriterChunkIndexType::SingleChunk => {
                 encode_single_chunk_layout_v4_into(
                     &mut layout_bytes,
@@ -5441,6 +5680,48 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     }
 
     /// Write a v4 fixed-array chunk index for a full chunk grid.
+    /// Allocate the contiguous chunk block of an implicit chunk index, one
+    /// unfiltered chunk per chunk of the maximum extent, and write the fill
+    /// value (zero when none is set) into all of it, as early allocation does
+    /// (H5D__chunk_allocate, H5Dchunk.c).
+    /// The chunk's place in an implicit index's block, or new file space.
+    fn chunk_slot_or_allocate(
+        allocator: &mut FileAllocator,
+        slot: Option<u64>,
+        size: u64,
+        align: u64,
+    ) -> u64 {
+        slot.unwrap_or_else(|| allocator.allocate(size, align))
+    }
+
+    fn allocate_implicit_chunk_block(
+        &mut self,
+        max_shape: &[u64],
+        chunk_dims: &[u64],
+        chunk_bytes: usize,
+        fill: Option<&[u8]>,
+    ) -> Result<u64> {
+        let slots: u64 = max_shape
+            .iter()
+            .zip(chunk_dims)
+            .map(|(&m, &c)| m.div_ceil(c))
+            .product();
+        let total = slots
+            .checked_mul(u64_from_usize_writer(chunk_bytes, "chunk size")?)
+            .ok_or_else(|| Error::InvalidFormat("implicit chunk block size overflow".into()))?;
+        let addr = self.allocator.allocate(total, 1);
+        let element = fill.map_or(1, <[u8]>::len).max(1);
+        let mut block = vec![0u8; (1 << 16) / element * element];
+        fill_chunk_padding(&mut block, fill);
+        let mut written = 0u64;
+        while written < total {
+            let step = (total - written).min(block.len() as u64) as usize;
+            self.write_at(addr + written, &block[..step])?;
+            written += step as u64;
+        }
+        Ok(addr)
+    }
+
     fn write_fixed_array_chunk_index(
         &mut self,
         entries: &ChunkIndexEntries<'_>,

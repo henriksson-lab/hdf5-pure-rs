@@ -1321,7 +1321,7 @@ fn test_writable_file_chunked_row_slab_streams_multidimensional_run() {
         let resizable_info = resizable.info().unwrap();
         assert_eq!(
             resizable_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         assert_dataset_values::<i32>(&resizable, &data).unwrap();
     }
@@ -1423,7 +1423,7 @@ fn test_writable_file_chunked_row_slab_streams_partial_edge_run() {
         let resizable_info = resizable.info().unwrap();
         assert_eq!(
             resizable_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         assert_dataset_values::<i32>(&resizable, &data).unwrap();
     }
@@ -1485,7 +1485,7 @@ fn test_writable_file_chunked_filtered_row_slab_partial_edge_run() {
         let resizable_info = resizable.info().unwrap();
         assert_eq!(
             resizable_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         assert!(dataset_has_filter_id(&resizable, 1).unwrap());
         assert!(dataset_has_filter_id(&resizable, 2).unwrap());
@@ -1575,7 +1575,10 @@ fn test_writable_file_extensible_array_deflate_parallel_threshold_tail_round_tri
 
         let ds = f.dataset("data").unwrap();
         let info = ds.info().unwrap();
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         assert!(dataset_has_filter_id(&ds, 1).unwrap());
         assert_dataset_values::<i32>(&ds, &data).unwrap();
 
@@ -1752,7 +1755,7 @@ fn test_dataset_builder_writes_max_shape_dataspace() {
         assert_eq!(finite_info.layout.version, 4);
         assert_eq!(
             finite_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         assert_dataset_values::<i32>(&finite, &[1, 2, 3, 4]).unwrap();
 
@@ -1791,7 +1794,7 @@ fn test_dataset_builder_fixed_max_shape_uses_fixed_chunk_indexes() {
         wf.new_dataset_builder("fixed_single")
             .shape(&[3])
             .max_shape(&[3])
-            .chunk(&[8])
+            .chunk(&[3])
             .write::<i32>(&[7, 8, 9])
             .unwrap();
         wf.new_dataset_builder("fixed_fill")
@@ -1877,7 +1880,7 @@ fn test_dataset_builder_fixed_max_shape_uses_fixed_chunk_indexes() {
          assert f['fixed_grid'].chunks == (4,)\n\
          assert f['fixed_grid'][:].tolist() == list(range(16))\n\
          assert f['fixed_single'].shape == (3,)\n\
-         assert f['fixed_single'].chunks == (8,)\n\
+         assert f['fixed_single'].chunks == (3,)\n\
          assert f['fixed_single'][:].tolist() == [7, 8, 9]\n\
          assert f['fixed_fill'][:].tolist() == [-4] * 12\n\
          assert f['fixed_sparse'][:].tolist() == [30, 31, 32, 33, -2, -2, -2, -2, -2, -2, -2, -2, 40, 41, 42, 43]",
@@ -1886,7 +1889,7 @@ fn test_dataset_builder_fixed_max_shape_uses_fixed_chunk_indexes() {
 }
 
 #[test]
-fn test_dataset_builder_finite_max_shape_full_write_uses_btree_v2() {
+fn test_dataset_builder_finite_max_shape_full_write_uses_fixed_array() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -1906,7 +1909,10 @@ fn test_dataset_builder_finite_max_shape_full_write_uses_btree_v2() {
         let ds = f.dataset("data").unwrap();
         let info = ds.info().unwrap();
         assert_eq!(info.layout.version, 4);
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         assert_dataset_values::<i32>(&ds, &data).unwrap();
     }
 
@@ -1925,7 +1931,7 @@ fn test_dataset_builder_finite_max_shape_full_write_uses_btree_v2() {
 }
 
 #[test]
-fn test_dataset_builder_large_max_shape_full_write_uses_btree_v2() {
+fn test_dataset_builder_large_max_shape_full_write_uses_fixed_array() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -1945,7 +1951,10 @@ fn test_dataset_builder_large_max_shape_full_write_uses_btree_v2() {
         let ds = f.dataset("data").unwrap();
         let info = ds.info().unwrap();
         assert_eq!(info.layout.version, 4);
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         assert_dataset_values::<u8>(&ds, &data).unwrap();
     }
 
@@ -2184,7 +2193,7 @@ fn test_dataset_builder_sparse_max_shape_fill_only_uses_modern_indexes() {
         assert_eq!(single_info.layout.version, 4);
         assert_eq!(
             single_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         let single_values: Vec<i16> = single.read().unwrap();
         assert_eq!(single_values, vec![-3; 12]);
@@ -2194,7 +2203,7 @@ fn test_dataset_builder_sparse_max_shape_fill_only_uses_modern_indexes() {
         assert_eq!(multi_info.layout.version, 4);
         assert_eq!(
             multi_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         let multi_values: Vec<i32> = multi.read().unwrap();
         assert_eq!(multi_values, vec![-8; 16]);
@@ -2367,7 +2376,7 @@ fn test_dataset_builder_sparse_filtered_explicit_chunks_use_fixed_array() {
 }
 
 #[test]
-fn test_dataset_builder_sparse_chunked_explicit_chunks_with_max_shape_uses_btree_v2() {
+fn test_dataset_builder_sparse_chunked_explicit_chunks_with_max_shape_uses_fixed_array() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -2389,7 +2398,10 @@ fn test_dataset_builder_sparse_chunked_explicit_chunks_with_max_shape_uses_btree
         let ds = f.dataset("data").unwrap();
         assert!(ds.is_chunked().unwrap());
         let info = ds.info().unwrap();
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         let values: Vec<i16> = ds.read().unwrap();
         assert_eq!(values.len(), 16);
         assert_eq!(&values[..4], &first);
@@ -2417,7 +2429,7 @@ fn test_dataset_builder_sparse_chunked_explicit_chunks_with_max_shape_uses_btree
 }
 
 #[test]
-fn test_dataset_builder_sparse_filtered_explicit_chunks_with_max_shape_uses_btree_v2() {
+fn test_dataset_builder_sparse_filtered_explicit_chunks_with_max_shape_uses_fixed_array() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -2440,7 +2452,10 @@ fn test_dataset_builder_sparse_filtered_explicit_chunks_with_max_shape_uses_btre
         let ds = f.dataset("data").unwrap();
         assert!(ds.is_chunked().unwrap());
         let info = ds.info().unwrap();
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         assert!(dataset_has_filter_id(&ds, 1).unwrap());
         let values: Vec<i16> = ds.read().unwrap();
         assert_eq!(values.len(), 16);
@@ -2471,7 +2486,7 @@ fn test_dataset_builder_sparse_filtered_explicit_chunks_with_max_shape_uses_btre
 }
 
 #[test]
-fn test_dataset_builder_sparse_multidim_growable_chunks_use_btree_v2() {
+fn test_dataset_builder_sparse_multidim_growable_chunks_use_fixed_array() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -2493,7 +2508,10 @@ fn test_dataset_builder_sparse_multidim_growable_chunks_use_btree_v2() {
         let ds = f.dataset("data").unwrap();
         let info = ds.info().unwrap();
         assert_eq!(info.layout.version, 4);
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         let values: Vec<i32> = ds.read().unwrap();
         assert_eq!(
             values,
@@ -2521,7 +2539,7 @@ fn test_dataset_builder_sparse_multidim_growable_chunks_use_btree_v2() {
 }
 
 #[test]
-fn test_dataset_builder_sparse_explicit_chunks_large_max_shape_uses_btree_v2() {
+fn test_dataset_builder_sparse_explicit_chunks_large_max_shape_uses_fixed_array() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -2551,7 +2569,10 @@ fn test_dataset_builder_sparse_explicit_chunks_large_max_shape_uses_btree_v2() {
         let ds = f.dataset("data").unwrap();
         let info = ds.info().unwrap();
         assert_eq!(info.layout.version, 4);
-        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(
+            info.layout.chunk_index_type,
+            Some(ChunkIndexType::FixedArray)
+        );
         let values: Vec<u8> = ds.read().unwrap();
         assert_eq!(values.len(), 1_000_001);
         assert_eq!(values[0], 5);
@@ -2564,7 +2585,7 @@ fn test_dataset_builder_sparse_explicit_chunks_large_max_shape_uses_btree_v2() {
         assert_eq!(filtered_info.layout.version, 4);
         assert_eq!(
             filtered_info.layout.chunk_index_type,
-            Some(ChunkIndexType::BTreeV2)
+            Some(ChunkIndexType::FixedArray)
         );
         assert!(dataset_has_filter_id(&filtered, 1).unwrap());
         let filtered_values: Vec<u8> = filtered.read().unwrap();

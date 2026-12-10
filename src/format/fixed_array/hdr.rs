@@ -12,8 +12,6 @@ use crate::error::{Error, Result};
 use crate::format::checksum::checksum_metadata;
 use crate::io::reader::{HdfReader, UNDEF_ADDR};
 
-const MAX_FIXED_ARRAY_ELEMENTS: usize = 1_000_000;
-
 #[derive(Debug, Clone)]
 pub(super) struct FixedArrayHeader {
     pub(super) class_id: u8,
@@ -211,9 +209,14 @@ pub(super) fn read_header<R: Read + Seek>(
     let max_page_elements_bits = reader.read_u8()?;
     let elements = reader.read_length()?;
     let element_count = super::usize_from_u64(elements, "fixed array element count")?;
-    if element_count > MAX_FIXED_ARRAY_ELEMENTS {
+    // libhdf5 puts no limit on the element count (H5FA__hdr_init). Guard
+    // only against counts whose data block could not fit in the file, so a
+    // corrupt header cannot ask for an absurd allocation.
+    let file_len = reader.len()?;
+    let needed = (element_count as u128) * (raw_element_size as u128);
+    if needed > u128::from(file_len) {
         return Err(Error::InvalidFormat(format!(
-            "fixed array element count {element_count} exceeds supported maximum {MAX_FIXED_ARRAY_ELEMENTS}"
+            "fixed array of {element_count} elements of {raw_element_size} bytes exceeds the file ({file_len} bytes)"
         )));
     }
     let data_block_addr = reader.read_addr()?;
