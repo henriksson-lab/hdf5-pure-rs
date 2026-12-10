@@ -494,9 +494,15 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
     let path = dir.path().join("resize_write_fixed_array_chunk.h5");
 
     {
+        // As in libhdf5, a dataset created without a maximum stores maximum =
+        // current dimensions (H5S_set_extent_simple, H5S.c:1290-1298) and
+        // cannot grow, so the room to grow is an explicit fixed maximum. This
+        // writer indexes a growable fixed maximum with a v2 B-tree (libhdf5
+        // would use a fixed array, H5Dchunk.c:1033-1038; a known difference).
         let mut wf = WritableFile::create(&path).unwrap();
         wf.new_dataset_builder("data")
             .shape(&[10])
+            .max_shape(&[20])
             .chunk(&[5])
             .write::<i32>(&(0..10).collect::<Vec<_>>())
             .unwrap();
@@ -508,7 +514,7 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
         let ds = f.dataset("data").unwrap();
         assert_eq!(
             ds.info().unwrap().layout.chunk_index_type,
-            Some(ChunkIndexType::FixedArray)
+            Some(ChunkIndexType::BTreeV2)
         );
     }
 
@@ -530,7 +536,7 @@ fn test_resize_then_write_appended_fixed_array_chunk() {
         let ds = f.dataset("data").unwrap();
         assert_eq!(
             ds.info().unwrap().layout.chunk_index_type,
-            Some(ChunkIndexType::FixedArray)
+            Some(ChunkIndexType::BTreeV2)
         );
         let mut vals = vec![0; ds.size().unwrap() as usize];
         dataset_read_into(&ds, &mut vals).unwrap();
@@ -1654,13 +1660,17 @@ for name in ['fixed', 'extensible']:
 }
 
 #[test]
-fn test_fixed_array_without_max_shape_reindexes_trailing_dimension_resize() {
+fn test_fixed_max_shape_shrinks_and_regrows_trailing_dimension() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("resize_fixed_array_implicit_max.h5");
+    let path = dir.path().join("resize_fixed_array_fixed_max.h5");
     {
+        // libhdf5 always stores maximum dimensions (equal to the dimensions
+        // when none are given), so growing past 6 needs an explicit maximum;
+        // this writer indexes it with a v2 B-tree (see above).
         let mut file = WritableFile::create(&path).unwrap();
         file.new_dataset_builder("data")
             .shape(&[4, 6])
+            .max_shape(&[4, 8])
             .chunk(&[2, 2])
             .deflate(1)
             .fill_value(-7_i32)
@@ -1672,11 +1682,8 @@ fn test_fixed_array_without_max_shape_reindexes_trailing_dimension_resize() {
     {
         let mut file = MutableFile::open_rw(&path).unwrap();
         let info = file.dataset("data").unwrap().info().unwrap();
-        assert_eq!(
-            info.layout.chunk_index_type,
-            Some(ChunkIndexType::FixedArray)
-        );
-        assert_eq!(info.dataspace.max_dims, None);
+        assert_eq!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV2));
+        assert_eq!(info.dataspace.max_dims, Some(vec![4, 8]));
         file.resize_dataset("data", &[4, 4]).unwrap();
         assert_eq!(
             file.dataset("data").unwrap().read::<i32>().unwrap(),
@@ -1686,7 +1693,7 @@ fn test_fixed_array_without_max_shape_reindexes_trailing_dimension_resize() {
     assert_h5py_script(
         &path,
         "assert f['data'][:].tolist() == [[0, 1, 2, 3], [6, 7, 8, 9], [12, 13, 14, 15], [18, 19, 20, 21]]",
-        "fixed array with inferred maximum dimensions after shrink",
+        "fixed array with fixed maximum dimensions after shrink",
     );
 
     {
@@ -1705,7 +1712,7 @@ fn test_fixed_array_without_max_shape_reindexes_trailing_dimension_resize() {
         r#"d = f['data']
 assert d[:, :4].tolist() == [[0, 1, 2, 3], [6, 7, 8, 9], [12, 13, 14, 15], [18, 19, 20, 21]]
 assert (d[:, 4:] == -7).all()"#,
-        "fixed array with inferred maximum dimensions after growth",
+        "fixed array with fixed maximum dimensions after growth",
     );
 
     {

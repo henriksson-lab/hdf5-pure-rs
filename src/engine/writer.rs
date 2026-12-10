@@ -542,7 +542,7 @@ impl DtypeSpec {
     ) -> Result<()> {
         Self::encode_compound_header_into(buf, size, fields.len())?;
         for field in fields {
-            Self::encode_compound_field(buf, field)?;
+            Self::encode_compound_field(buf, field, size)?;
         }
         Ok(())
     }
@@ -552,25 +552,32 @@ impl DtypeSpec {
         let field_count = u16::try_from(field_count).map_err(|_| {
             Error::InvalidFormat("compound datatype member count exceeds u16".into())
         })?;
-        buf.push(0x16);
+        // Version 3: this writer's files have the HDF5 1.8 low bound (v2
+        // superblock and object headers), under which H5T_set_version
+        // (H5T.c:7284-7300, H5O_dtype_ver_bounds at H5T.c:738-746) upgrades
+        // compound, enum and array types to H5O_DTYPE_VERSION_3
+        // (H5T__upgrade_version_cb, H5T.c:7198-7214).
+        buf.push(0x36);
         buf.extend_from_slice(&field_count.to_le_bytes());
         buf.push(0);
         buf.extend_from_slice(&size.to_le_bytes());
         Ok(())
     }
 
-    /// Append one compound field record to `buf`.
-    fn encode_compound_field(buf: &mut Vec<u8>, field: &CompoundFieldSpec) -> Result<()> {
+    /// Append one compound field record to `buf` (version 3,
+    /// H5O__dtype_encode_helper, H5Odtype.c:1279-1296): the name unpadded,
+    /// the offset in the fewest bytes that hold the compound's size.
+    fn encode_compound_field(
+        buf: &mut Vec<u8>,
+        field: &CompoundFieldSpec,
+        size: u32,
+    ) -> Result<()> {
         validate_dtype_name(&field.name, "compound datatype member name")?;
-        let name_start = buf.len();
         buf.extend_from_slice(field.name.as_bytes());
         buf.push(0);
-        let padded_name_len = (buf.len() - name_start + 7) & !7;
-        while buf.len() < name_start + padded_name_len {
-            buf.push(0);
-        }
-        buf.extend_from_slice(&field.offset.to_le_bytes());
-        buf.extend_from_slice(&[0; 28]);
+        // H5VM_limit_enc_size (H5VMprivate.h:448-451).
+        let offset_nbytes = (31usize.saturating_sub(size.leading_zeros() as usize)) / 8 + 1;
+        buf.extend_from_slice(&field.offset.to_le_bytes()[..offset_nbytes]);
         field.dtype.encode_embedded_into(buf)?;
         Ok(())
     }
@@ -601,7 +608,7 @@ impl DtypeSpec {
     ) -> Result<()> {
         let member_count = u16::try_from(member_count)
             .map_err(|_| Error::InvalidFormat("enum datatype member count exceeds u16".into()))?;
-        buf.push(0x18);
+        buf.push(0x38); // version 3, see encode_compound_header_into
         buf.extend_from_slice(&member_count.to_le_bytes());
         buf.push(0);
         buf.extend_from_slice(&base_size.to_le_bytes());
@@ -611,9 +618,11 @@ impl DtypeSpec {
 
     /// Append the padded member names of an enum datatype.
     fn encode_enum_names(buf: &mut Vec<u8>, members: &[(String, u64)]) -> Result<()> {
+        // Version 3 names are not padded (H5Odtype.c:1355-1364).
         for (name, _) in members {
             validate_dtype_name(name, "enum datatype member name")?;
-            Self::encode_padded_name(buf, name);
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
         }
         Ok(())
     }
@@ -697,7 +706,9 @@ impl DtypeSpec {
                 "array datatype dimension must be positive".into(),
             ));
         }
-        buf.push(0x4a);
+        // Version 3 (see encode_compound_header_into); version 3 and later
+        // drop the reserved bytes and permutation (H5Odtype.c:1389-1420).
+        buf.push(0x3a);
         buf.extend_from_slice(&[0x00, 0x00, 0x00]);
         buf.extend_from_slice(&size.to_le_bytes());
         buf.push(rank);
@@ -721,17 +732,6 @@ impl DtypeSpec {
         buf.extend_from_slice(&0u16.to_le_bytes());
         let bit_precision = u16::try_from(size).unwrap_or(u16::MAX).saturating_mul(8);
         buf.extend_from_slice(&bit_precision.to_le_bytes());
-    }
-
-    /// Append a null-terminated name padded to 8-byte alignment.
-    fn encode_padded_name(buf: &mut Vec<u8>, name: &str) {
-        let name_start = buf.len();
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
-        let padded_name_len = (buf.len() - name_start + 7) & !7;
-        while buf.len() < name_start + padded_name_len {
-            buf.push(0);
-        }
     }
 }
 
@@ -1578,6 +1578,71 @@ const ALLOC_TIME_INCR: u8 = 3;
 /// `H5D_FILL_TIME_IFSET`.
 const FILL_TIME_IFSET: u8 = 2;
 
+/// Message flags as libhdf5 sets them when it creates the message:
+/// datatype and fill value (H5Dint.c:1015,1019), filter pipeline
+/// (H5Dlayout.c:310) and group info (H5Gobj.c:259) are constant; the layout
+/// message only when `layout_constant` (H5Dlayout.c:380-385); attribute info
+/// is "don't share" (H5Oattribute.c:295).
+fn message_flags(msg_type: u16, layout_constant: bool) -> u8 {
+    const CONSTANT: u8 = 0x01;
+    const DONTSHARE: u8 = 0x04;
+    match msg_type {
+        MSG_DATATYPE | MSG_FILL_VALUE | MSG_FILTER_PIPELINE | MSG_GROUP_INFO => CONSTANT,
+        MSG_LAYOUT if layout_constant => CONSTANT,
+        MSG_ATTR_INFO => DONTSHARE,
+        _ => 0,
+    }
+}
+
+/// H5D__layout_oh_create (H5Dlayout.c:380-385): the layout message is
+/// constant only for early allocation, a non-compact layout, no filters and
+/// a non-empty dataspace.
+fn layout_message_is_constant(messages: &[(u16, &[u8])]) -> bool {
+    let find = |t: u16| messages.iter().find(|(m, _)| *m == t).map(|(_, d)| *d);
+    let (Some(layout), Some(fill), Some(space)) =
+        (find(MSG_LAYOUT), find(MSG_FILL_VALUE), find(MSG_DATASPACE))
+    else {
+        return false;
+    };
+    let early = fill.first() == Some(&3) && fill.get(1).is_some_and(|f| f & 0x03 == 1);
+    let compact = layout.get(1) == Some(&0);
+    let filtered = find(MSG_FILTER_PIPELINE).is_some();
+    early && !compact && !filtered && dataspace_has_points(space)
+}
+
+/// True unless a version-2 simple dataspace has a zero dimension (scalar
+/// dataspaces have one point, null ones none).
+fn dataspace_has_points(space: &[u8]) -> bool {
+    match (space.first(), space.get(1), space.get(3)) {
+        (Some(2), Some(&rank), Some(1)) => {
+            let rank = usize::from(rank);
+            let width = (space.len() - 4) / rank.max(1) / if space[2] & 1 != 0 { 2 } else { 1 };
+            (0..rank).all(|i| {
+                space[4 + i * width..4 + (i + 1) * width]
+                    .iter()
+                    .any(|&b| b != 0)
+            })
+        }
+        (Some(2), _, Some(2)) => false,
+        _ => true,
+    }
+}
+
+/// First-chunk data size libhdf5 gives a dataset header (H5D_MINHDR_SIZE,
+/// H5Dpkg.h:42, plus compact raw data, H5Dint.c:986-988); `None` for
+/// headers that are not datasets.
+fn dataset_chunk0_size(messages: &[(u16, &[u8])]) -> Option<usize> {
+    const H5D_MINHDR_SIZE: usize = 256;
+    let layout = messages.iter().find(|(t, _)| *t == MSG_LAYOUT)?.1;
+    // Version-3 compact layout: version, class 0, 2-byte size, data.
+    let compact = if layout.first() == Some(&3) && layout.get(1) == Some(&0) && layout.len() >= 4 {
+        usize::from(u16::from_le_bytes([layout[2], layout[3]]))
+    } else {
+        0
+    };
+    Some(H5D_MINHDR_SIZE + compact)
+}
+
 /// Append a new-style fill-value message (mirrors `H5O__fill_new_encode`).
 ///
 /// Without an explicit fill, the message is libhdf5's default for the
@@ -2410,6 +2475,7 @@ fn h5d_chunk_idx_type_for_writer(
             WriterChunkIndexType::FixedArray
         });
     }
+
     if unlimited_dims == 1
         && growable_dims == 1
         && total_chunks <= EXTENSIBLE_ARRAY_MAX_WRITER_ELEMENTS
@@ -3030,15 +3096,83 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         slot: Option<GroupHeaderSlot>,
         reserve_dataset_refcount: bool,
     ) -> Result<u64> {
-        let mut message_refs: Vec<ObjectHeaderMessageRef<'_>> = messages
+        // Message order of H5D__update_oh_info (H5Dint.c:1011-1043) and
+        // H5D__layout_oh_create (H5Dlayout.c:305-392): the filter pipeline
+        // message precedes the layout message.
+        let mut ordered: Vec<(u16, &[u8])> = messages.to_vec();
+        if let (Some(layout), Some(pline)) = (
+            ordered.iter().position(|(t, _)| *t == MSG_LAYOUT),
+            ordered.iter().position(|(t, _)| *t == MSG_FILTER_PIPELINE),
+        ) {
+            if pline > layout {
+                let message = ordered.remove(pline);
+                ordered.insert(layout, message);
+            }
+        }
+        // H5O__attr_create (H5Oattribute.c:218-303): the first attribute of
+        // a version-2 object header appends an attribute-info message
+        // (H5O_MSG_FLAG_DONTSHARE) ahead of the attribute message itself.
+        let mut attr_info = Vec::new();
+        if ordered.iter().any(|(t, _)| *t == MSG_ATTRIBUTE)
+            && !ordered.iter().any(|(t, _)| *t == MSG_ATTR_INFO)
+        {
+            encode_attr_info_message_into(
+                &mut attr_info,
+                UNDEF_ADDR,
+                UNDEF_ADDR,
+                self.sizeof_addr,
+            )?;
+            let at = ordered
+                .iter()
+                .position(|(t, _)| *t == MSG_ATTRIBUTE)
+                .unwrap_or(ordered.len());
+            ordered.insert(at, (MSG_ATTR_INFO, attr_info.as_slice()));
+        }
+        let layout_constant = layout_message_is_constant(&ordered);
+        let mut message_refs: Vec<ObjectHeaderMessageRef<'_>> = ordered
             .iter()
             .map(|(msg_type, data)| ObjectHeaderMessageRef {
                 msg_type: *msg_type,
-                flags: if *msg_type == MSG_GROUP_INFO { 0x01 } else { 0 },
+                flags: message_flags(*msg_type, layout_constant),
                 creation_index: None,
                 data,
             })
             .collect();
+
+        // H5D__update_oh_info (H5Dint.c:986-994) creates a dataset header
+        // with a first chunk of H5D_MINHDR_SIZE (256) bytes, plus the raw
+        // data of a compact dataset; space the messages leave is one NIL
+        // message (H5O_apply_ohdr, H5Oint.c:509-516).
+        let pad: Option<Vec<u8>> = dataset_chunk0_size(&ordered).and_then(|target| {
+            let used = message_refs.iter().map(|m| 4 + m.data.len()).sum::<usize>()
+                + if reserve_dataset_refcount {
+                    DATASET_REFCOUNT_MESSAGE_LEN
+                } else {
+                    0
+                };
+            (used + 4 <= target).then(|| vec![0u8; target - used - 4])
+        });
+        if let Some(pad) = &pad {
+            message_refs.push(ObjectHeaderMessageRef {
+                msg_type: MSG_NIL,
+                flags: 0,
+                creation_index: None,
+                data: pad,
+            });
+        }
+
+        // H5O_CRT_OHDR_FLAGS_DEF = H5O_HDR_STORE_TIMES (H5Opkg.h:74,
+        // H5Pocpl.c:133): version-2 headers store times, all set to the
+        // creation time (H5O_apply_ohdr, H5Oint.c:437-440).
+        let flags = flags | HDR_STORE_TIMES;
+        let now = u32::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+        .unwrap_or(u32::MAX);
+        let properties = V2ObjectHeaderProperties::new(flags, Some([now; 4]));
 
         if reserve_dataset_refcount {
             // Until an alias is finalized, the reserved bytes are a valid NIL
@@ -3063,7 +3197,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 };
                 encode_v2_with_fixed_chunk0(
                     &message_refs,
-                    V2ObjectHeaderProperties::default(),
+                    properties,
                     addresses,
                     slot.chunk0_len,
                     continuation_limit,
@@ -3071,9 +3205,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     sizeof_size,
                 )
             } else {
-                encode_v2_with_continuations(
+                encode_v2_with_properties(
                     &message_refs,
-                    flags,
+                    properties,
                     addresses,
                     OBJECT_HEADER_CHUNK_DATA_LIMIT,
                     OBJECT_HEADER_CHUNK_DATA_LIMIT,
@@ -3147,17 +3281,32 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     }
 
     /// Write a group header that remains valid if the group stays empty.
+    ///
+    /// As H5G__obj_create_real (H5Gobj.c:191-238) with the default group
+    /// creation properties: the first chunk holds the link-info and
+    /// group-info messages plus room for `est_num_entries` (4) link
+    /// messages with `est_name_len` (8) byte names, and the messages are
+    /// created link info first, then group info (H5Gobj.c:254-259).
     fn write_group_object_header(&mut self) -> Result<GroupHeaderSlot> {
+        const EST_NUM_ENTRIES: usize = 4;
+        const EST_NAME_LEN: usize = 8;
         let group_info = [0, 0];
         let mut link_info = Vec::new();
         encode_link_info_message_into(&mut link_info, UNDEF_ADDR, UNDEF_ADDR, self.sizeof_addr)?;
+        // H5O_msg_size_f: raw size + 4-byte v2 message header. A hard link
+        // with an empty name: version, flags, 1-byte name length, address
+        // (H5O__link_size), plus the estimated name length.
+        let link_size = 4 + 3 + usize::from(self.sizeof_addr) + EST_NAME_LEN;
+        let chunk0_len =
+            (4 + link_info.len()) + (4 + group_info.len()) + EST_NUM_ENTRIES * link_size;
+        let used = (4 + link_info.len()) + (4 + group_info.len());
+        let nil = vec![0u8; chunk0_len - used - 4];
         let messages = [
-            (MSG_GROUP_INFO, group_info.as_slice()),
             (MSG_LINK_INFO, link_info.as_slice()),
+            (MSG_GROUP_INFO, group_info.as_slice()),
+            (MSG_NIL, nil.as_slice()),
         ];
         let addr = self.write_v2_object_header(&messages, 0)?;
-        // Both messages have four-byte v2 headers and no creation indices.
-        let chunk0_len = 8 + group_info.len() + link_info.len();
         Ok(GroupHeaderSlot { addr, chunk0_len })
     }
 
@@ -6758,7 +6907,6 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     .map(|link| (link.name.clone(), link.dense_message.clone()))
                     .collect();
                 let (heap_addr, btree_addr) = self.write_dense_link_storage(&dense_links)?;
-                messages.push((MSG_GROUP_INFO, vec![0, 0]));
                 let mut link_info = Vec::new();
                 encode_link_info_message_into(
                     &mut link_info,
@@ -6767,8 +6915,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     self.sizeof_addr,
                 )?;
                 messages.push((MSG_LINK_INFO, link_info));
-            } else {
                 messages.push((MSG_GROUP_INFO, vec![0, 0]));
+            } else {
                 let mut link_info = Vec::new();
                 encode_link_info_message_into(
                     &mut link_info,
@@ -6777,6 +6925,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     self.sizeof_addr,
                 )?;
                 messages.push((MSG_LINK_INFO, link_info));
+                messages.push((MSG_GROUP_INFO, vec![0, 0]));
 
                 for link in &link_records {
                     messages.push((MSG_LINK, link.compact_message.clone()));

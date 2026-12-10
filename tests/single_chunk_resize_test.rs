@@ -47,12 +47,15 @@ fn single_chunk_resize_rejects_growth_past_physical_capacity() {
         info.layout.chunk_index_type,
         Some(ChunkIndexType::SingleChunk)
     );
-    assert!(info.dataspace.max_dims.is_none());
+    // libhdf5 stores maximum = current dimensions when none are given
+    // (H5S_set_extent_simple), so growth is refused by the maximum check
+    // (H5S_set_extent, H5S.c:1775-1780) before the single-chunk capacity.
+    assert_eq!(info.dataspace.max_dims, Some(vec![4]));
 
     let original = fs::read(&path).unwrap();
     let mut file = MutableFile::open_rw(&path).unwrap();
     let err = file.resize_dataset("data", &[5]).unwrap_err();
-    assert!(err.to_string().contains("single-chunk layout's capacity"));
+    assert!(err.to_string().contains("exceeds max"), "{err}");
     assert_eq!(fs::read(&path).unwrap(), original);
 }
 
