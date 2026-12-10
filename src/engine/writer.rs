@@ -936,15 +936,16 @@ fn encode_dataspace_impl_into(
             .map_err(|_| Error::InvalidFormat("dataspace rank exceeds u8".into()))?;
         buf.push(2); // version 2
         buf.push(ndims); // ndims
-        buf.push(if max_shape.is_some() { 0x01 } else { 0 }); // flags
+
+        // Maximum dimensions are always stored (equal to the dimensions
+        // when none are given), as libhdf5 does for H5Screate_simple.
+        buf.push(0x01); // flags: max dims present
         buf.push(1); // type = simple
         for &d in shape {
             append_encoded_size(buf, d, sizeof_size)?;
         }
-        if let Some(max_shape) = max_shape {
-            for &d in max_shape {
-                append_encoded_size(buf, d, sizeof_size)?;
-            }
+        for &d in max_shape.unwrap_or(shape) {
+            append_encoded_size(buf, d, sizeof_size)?;
         }
     }
 
@@ -975,12 +976,14 @@ fn encode_link_message(name: &str, target_addr: u64, sizeof_addr: u8) -> Result<
     // Version
     buf.push(1);
 
-    // Flags: size_flag | has_char_encoding(0x10)
-    let flags = size_flag | 0x10;
-    buf.push(flags);
-
-    // Character encoding: UTF-8 = 1
-    buf.push(1);
+    // An ASCII name is stored as libhdf5 stores it by default (no
+    // character-set field, i.e. H5T_CSET_ASCII); others are marked UTF-8.
+    if name.is_ascii() {
+        buf.push(size_flag);
+    } else {
+        buf.push(size_flag | 0x10);
+        buf.push(1);
+    }
 
     // Name length
     encode_link_name_len(&mut buf, name_bytes.len(), size_flag)?;
@@ -1568,13 +1571,25 @@ fn dense_name_hash(name: &str) -> u32 {
     crate::format::checksum::checksum_lookup3(name.as_bytes(), 0)
 }
 
+/// `H5D_ALLOC_TIME_EARLY`, `LATE` and `INCR` as stored in a fill-value message.
+const ALLOC_TIME_EARLY: u8 = 1;
+const ALLOC_TIME_LATE: u8 = 2;
+const ALLOC_TIME_INCR: u8 = 3;
+/// `H5D_FILL_TIME_IFSET`.
+const FILL_TIME_IFSET: u8 = 2;
+
 /// Append a new-style fill-value message (mirrors `H5O__fill_new_encode`).
+///
+/// Without an explicit fill, the message is libhdf5's default for the
+/// layout: fill time "if set" and the layout's default allocation time
+/// (`H5D_ALLOC_TIME_EARLY` compact, `LATE` contiguous, `INCR` chunked).
 fn encode_fill_value_message_into(
     buf: &mut Vec<u8>,
     fill: Option<FillValueSpec<'_>>,
+    default_alloc_time: u8,
 ) -> Result<()> {
     let Some(fill) = fill else {
-        buf.extend_from_slice(&[3u8, 0x09]);
+        buf.extend_from_slice(&[3u8, default_alloc_time | (FILL_TIME_IFSET << 2)]);
         return Ok(());
     };
     if fill.alloc_time > 3 {
@@ -3249,7 +3264,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         layout_bytes.extend_from_slice(spec.data);
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_EARLY)?;
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
             (MSG_DATATYPE, dtype_bytes),
@@ -3325,7 +3340,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         layout_bytes.extend_from_slice(spec.data);
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_EARLY)?;
 
         let messages: Vec<(u16, &[u8])> = vec![
             (MSG_DATASPACE, &ds_bytes),
@@ -3381,7 +3396,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_LATE)?;
 
         let messages: Vec<(u16, &[u8])> = vec![
             (MSG_DATASPACE, &ds_bytes),
@@ -3499,7 +3514,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut vlen_fill_data = Vec::new();
         let effective_fill = self.prepare_vlen_utf8_fill(fill, vlen_fill, &mut vlen_fill_data)?;
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, effective_fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, effective_fill, ALLOC_TIME_LATE)?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -3795,7 +3810,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             self.sizeof_size,
         )?;
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_LATE)?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -4458,7 +4473,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_INCR)?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -4970,7 +4985,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_INCR)?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -5122,7 +5137,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_INCR)?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -7417,7 +7432,8 @@ mod tests {
                 alloc_time: 4,
                 fill_time: 0,
                 value: None,
-            })
+            }),
+            super::ALLOC_TIME_LATE,
         )
         .is_err());
     }
