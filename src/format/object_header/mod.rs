@@ -340,6 +340,18 @@ pub(crate) struct V2ObjectHeaderProperties {
     attr_phase_change: Option<[u16; 2]>,
 }
 
+impl V2ObjectHeaderProperties {
+    /// Header flags with optional timestamps (atime, mtime, ctime, btime);
+    /// the attribute phase-change values are stored when the flags say so.
+    pub(crate) fn new(flags: u8, timestamps: Option<[u32; 4]>) -> Self {
+        Self {
+            flags,
+            timestamps: (flags & HDR_STORE_TIMES != 0).then(|| timestamps.unwrap_or([0; 4])),
+            attr_phase_change: (flags & HDR_ATTR_STORE_PHASE_CHANGE != 0).then_some([8, 6]),
+        }
+    }
+}
+
 impl From<&ObjectHeader> for V2ObjectHeaderProperties {
     fn from(header: &ObjectHeader) -> Self {
         Self {

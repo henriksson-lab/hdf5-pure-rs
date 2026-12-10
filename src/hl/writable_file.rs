@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::engine::writer::{AttrSpec, HdfFileWriter, SharedMessageIndexConfig};
+use crate::engine::writer::{AttrSpec, HdfFileWriter, HeaderStyle, SharedMessageIndexConfig};
 use crate::error::{Error, Result};
 use crate::hl::dataset_builder::DatasetBuilder;
 use crate::hl::plist::file_create::FileSpaceStrategy;
@@ -41,6 +41,22 @@ impl WritableFile {
             1,
             4096,
         )
+    }
+
+    /// Create a new HDF5 file whose object headers follow `style` (e.g.
+    /// [`HeaderStyle::libhdf5`] for headers laid out as libhdf5 writes them).
+    pub fn create_with_style<P: AsRef<Path>>(path: P, style: HeaderStyle) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let f = fs::File::create(&path)?;
+        let mut writer = HdfFileWriter::new_with_base_addr(f, 0);
+        writer.set_header_style(style);
+        writer.begin()?;
+        writer.create_root_group()?;
+        Ok(Self {
+            writer,
+            path,
+            current_group: String::from("/"),
+        })
     }
 
     /// Create a new HDF5 file with a userblock prefix.

@@ -27,7 +27,7 @@ pub mod format;
 pub mod hl;
 pub mod io;
 
-pub use engine::writer::ChunkIndexChoice;
+pub use engine::writer::{ChunkIndexChoice, HeaderStyle};
 pub use error::{Error, Result};
 pub use format::messages::dataspace::DataspaceType;
 pub use hl::attribute::{Attribute, AttributeInfo};
