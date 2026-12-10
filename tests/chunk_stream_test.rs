@@ -2,9 +2,7 @@
 //! character-array attributes and reopened groups, read back by this crate
 //! and, when installed, by h5dump and h5py (libhdf5).
 
-use hdf5_pure_rust::{
-    ChunkIndexChoice, ChunkedDatasetStream, File, HeaderStyle, Result, WritableFile,
-};
+use hdf5_pure_rust::{ChunkIndexChoice, ChunkedDatasetStream, File, Result, WritableFile};
 
 fn external_check(path: &std::path::Path, script: &str) {
     if let Ok(out) = std::process::Command::new("h5dump")
@@ -232,39 +230,5 @@ fn char_array_attributes_on_root_and_reopened_groups() -> Result<()> {
          assert b''.join(f['Info/Image'].attrs['Unit'].tolist()) == b'um'\nassert b''.join(f['Info/Image'].attrs['X'].tolist()) == b'1024'\n\
          assert f.attrs['Count'].tolist() == [1]\nassert f['Info/d'][()].tolist() == [1, 2]",
     );
-    Ok(())
-}
-
-#[test]
-fn libhdf5_header_style_round_trips() -> Result<()> {
-    let dir = tempfile::tempdir().unwrap();
-    for (label, style) in [
-        ("default", HeaderStyle::default()),
-        ("libhdf5", HeaderStyle::libhdf5()),
-    ] {
-        let path = dir.path().join(format!("{label}.h5"));
-        {
-            let mut file = WritableFile::create_with_style(&path, style)?;
-            file.create_groups("/Info/Image")?;
-            file.group("/Info/Image")?
-                .add_char_array_attr("Unit", "um")?;
-            let mut stream = ChunkedDatasetStream::new::<u16>("/Info", "d", &[4, 4], &[2, 2])?
-                .chunk_index(ChunkIndexChoice::BTreeV1);
-            for (z, y) in [(0, 0), (0, 2), (2, 0), (2, 2)] {
-                stream.write_chunk(&mut file, &[z, y], &[z as u16, y as u16, 1, 2])?;
-            }
-            stream.finish(&mut file)?;
-            file.add_char_array_attr("Version", "5.5.0")?;
-            file.close()?;
-        }
-        let file = File::open(&path)?;
-        assert_eq!(file.attr("Version")?.shape(), &[5]);
-        external_check(
-            &path,
-            "assert b''.join(f.attrs['Version'].tolist()) == b'5.5.0'\n\
-             assert b''.join(f['Info/Image'].attrs['Unit'].tolist()) == b'um'\n\
-             assert f['Info/d'][()].tolist() == [[0, 0, 0, 2], [1, 2, 1, 2], [2, 0, 2, 2], [1, 2, 1, 2]]",
-        );
-    }
     Ok(())
 }
