@@ -127,14 +127,14 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | d006fb8d3a | 2026-08-06 | CMake Fortran float128 check simplification / correction (#6584) | - | N/A | no src/: config, tools | |
 | 57128d33b2 | 2026-08-07 | Fix h5ls issue with quoting when displaying integer data as ASCII characters (#6553) | - | N/A | no src/: release_docs, tools | |
 | eeba6ab8a5 | 2026-08-11 | Minor correction to H5Tget_super failure checks in JNI helpers (#6599) | - | N/A | no src/: java | |
-| e4b6a96472 | 2026-08-13 | Remove abort on infinite loop during library close (#6532) | B7 | todo |  | |
+| e4b6a96472 | 2026-08-13 | Remove abort on infinite loop during library close (#6532) | B7 | N/A | removes debug abort() on infinite close loop in H5_term_library; Rust H5_term_library has no close loop | |
 | 18de4b4a1b | 2026-08-14 | Fix for issue #6483: fix undefined and inconsistent dimension indexing the format spec. (#6604) | - | N/A | no src/: docs | |
 | 9dc6cd2f1f | 2026-08-14 | Check size returned from MPI_Type_size_x in MPI I/O VFD before using it (#6608) | B10 | todo |  | |
 | f8f0379c7c | 2026-08-14 | Fix value returned by H5Pget_fapl_ros3_block_caching() (#6602) | B10 | todo |  | |
 | 393410babb | 2026-08-19 | Fix issue #6605: (#6615) | - | N/A | no src/: docs | |
 | baf2733277 | 2026-08-19 | cmake remove noop policies (#6586) | - | N/A | no src/: CMakeLists.txt | |
 | 767ac04b21 | 2026-08-19 | Fix standalone example build issues (#6598) | - | N/A | no src/: HDF5Examples, release_docs | |
-| f934da4bfe | 2026-08-20 | Fix memory leaks and ID reference counting in H5E code (#6607) | B7 | todo |  | |
+| f934da4bfe | 2026-08-20 | Fix memory leaks and ID reference counting in H5E code (#6607) | B7 | N/A | full error stack leak/ID refcount fix; Rust ErrorStack is an unbounded Vec of owned entries, so push never drops an entry and holds no ID refs | |
 | 51b92ccee5 | 2026-08-20 | Create tag with publish (#6606) | - | N/A | no src/: .github | |
 | b816e1b699 | 2026-08-25 | Fix for issue #6336: (#6634) | - | N/A | no src/: docs | |
 | d8ec63966c | 2026-08-25 | Fix segfault in ph5_f90_filtered_writes_no_sel example: swap inverted mem_space_id (#6633) | - | N/A | no src/: HDF5Examples | |
@@ -192,7 +192,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | d3f4586b45 | 2026-10-21 | Implement thread-safe filters (#6710) | B8 | todo |  | |
 | cdb13c4de9 | 2026-10-21 | Bound filter header reads to the stored chunk length (#6585) | B3 | ported | fletcher32 now rejects a chunk of exactly 4 bytes; scale-offset reads already bounded by the stored chunk slice; szip has no Rust decoder | |
 | fdacdf2244 | 2026-10-21 | Skip dsets missing-filter test for non-default-compatible VFDs (#6763) | - | N/A | no src/: test | |
-| d42a2383dc | 2026-10-21 | Do not push an error when a driver has no info block (#6652) | B7 | todo |  | |
+| d42a2383dc | 2026-10-21 | Do not push an error when a driver has no info block (#6652) | B7 | already present | FileAccess::driver_info returns None with no error for drivers without an info block | |
 | 9b909de955 | 2026-10-22 | Fix write-path integer overflow in scale-offset filter (#6517) | B3 | ported | already present: Rust scale-offset encoder computes max-min deltas in 128-bit unsigned arithmetic, no overflow | |
 | 93b877bb70 | 2026-10-22 | Stop exporting the built-in filter class structs (#6764) | B3 | N/A | built-in filter class structs made static with H5Z__<filter>_register(); symbol linkage only, Rust filter registry unaffected | |
 | 7e805b015d | 2026-10-22 | Review automation: fix reviewer removal in the checklist and stale labels coming back (#6755) | - | N/A | no src/: .github | |
