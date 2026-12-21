@@ -234,6 +234,10 @@ impl Dataset {
             }
         }
 
+        if let (Some(layout), Some(dataspace)) = (layout.as_ref(), dataspace.as_ref()) {
+            layout.validate_chunk_rank_against_dataspace(dataspace.dims.len())?;
+        }
+
         if fill_value.is_none() {
             if let (Some(raw), Some(datatype)) = (old_fill_value_raw, datatype.as_ref()) {
                 fill_value = Some(FillValueMessage::decode_old_with_datatype_size(

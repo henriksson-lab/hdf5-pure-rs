@@ -6150,6 +6150,11 @@ pub fn H5O__cont_decode(bytes: &[u8]) -> Result<(u64, u64)> {
             "object-header continuation size is zero".into(),
         ));
     }
+    if addr.checked_add(size).is_none() {
+        return Err(Error::InvalidFormat(
+            "continuation chunk address plus size overflows".into(),
+        ));
+    }
     Ok((addr, size))
 }
 
@@ -6185,6 +6190,11 @@ pub fn H5O__cont_decode_with_sizes(
     if size == 0 {
         return Err(Error::InvalidFormat(
             "object-header continuation size is zero".into(),
+        ));
+    }
+    if addr.checked_add(size).is_none() {
+        return Err(Error::InvalidFormat(
+            "continuation chunk address plus size overflows".into(),
         ));
     }
     Ok((addr, size))

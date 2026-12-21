@@ -154,9 +154,16 @@ pub(super) fn reserve_continuation_range<R: Read + Seek>(
             "object header continuation chunk is too small".into(),
         ));
     }
-    let end = addr
-        .checked_add(length)
-        .ok_or_else(|| Error::InvalidFormat("object header continuation range overflow".into()))?;
+    // H5O__cont_decode (upstream 07129ce4eb): undefined address and
+    // address-plus-size overflow are rejected at decode time.
+    if addr == crate::io::reader::UNDEF_ADDR {
+        return Err(Error::InvalidFormat(
+            "invalid continuation chunk address".into(),
+        ));
+    }
+    let end = addr.checked_add(length).ok_or_else(|| {
+        Error::InvalidFormat("continuation chunk address plus size overflows".into())
+    })?;
     let file_len = reader.len()?;
     if end > file_len {
         return Err(Error::InvalidFormat(

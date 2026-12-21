@@ -161,6 +161,7 @@ impl BTreeV1Node {
             reader,
             btree_addr,
             0,
+            None,
             &mut visited,
             &mut children_by_depth,
             &mut visit,
@@ -173,6 +174,7 @@ impl BTreeV1Node {
         reader: &mut HdfReader<R>,
         btree_addr: u64,
         depth: usize,
+        expected_level: Option<u8>,
         visited: &mut Vec<u64>,
         children_by_depth: &mut Vec<Vec<u64>>,
         visit: &mut F,
@@ -203,6 +205,14 @@ impl BTreeV1Node {
         }
         let level =
             Self::read_group_node_children_into(reader, btree_addr, &mut children_by_depth[depth])?;
+        // H5B__iterate_helper (upstream 5933130b61): when the caller knows the
+        // level to expect, the node must have it.
+        if expected_level.is_some_and(|expected| expected != level) {
+            visited.pop();
+            return Err(Error::InvalidFormat(
+                "B-tree node level is not as expected, possibly corrupted".into(),
+            ));
+        }
 
         let result = if level == 0 {
             // Leaf node: children are symbol table node addresses
@@ -220,6 +230,7 @@ impl BTreeV1Node {
                     depth.checked_add(1).ok_or_else(|| {
                         Error::InvalidFormat("v1 group B-tree recursion depth overflow".into())
                     })?,
+                    Some(level - 1),
                     visited,
                     children_by_depth,
                     visit,
@@ -644,6 +655,22 @@ mod tests {
             append_u64_le(image, child);
         }
         append_u64_le(image, children.len().try_into().unwrap());
+    }
+
+    // Upstream 5933130b61: a child whose level is not parent level - 1 is
+    // rejected (the libhdf5 crash case was a node pointing at itself; here a
+    // level-1 root points at another level-1 node).
+    #[test]
+    fn group_btree_rejects_unexpected_child_level() {
+        let mut image = Vec::new();
+        write_group_btree_node(&mut image, 0, 1, &[0x100]);
+        write_group_btree_node(&mut image, 0x100, 1, &[0x200]);
+        write_group_btree_node(&mut image, 0x200, 0, &[0x300]);
+        let mut reader = HdfReader::new(Cursor::new(image));
+        let err = BTreeV1Node::visit_symbol_table_addrs(&mut reader, 0, |_| {}).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("B-tree node level is not as expected"));
     }
 
     #[test]

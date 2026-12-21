@@ -1,8 +1,9 @@
 # Upstream sync tracking: 62701c4 → e31c05781f
 
 Plan: [upstream_sync_plan.md](upstream_sync_plan.md). Status: `todo` / `ported` /
-`merged-into <sha>` / `N/A`. The Rust commit column names the hdf5-pure-rust commit
-whose `Upstream:` line lists the sha.
+`merged-into <sha>` / `N/A`. The rust commit column is filled by `scripts/upstream-sync-mark.py --fill-commits`
+from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are set with
+`scripts/upstream-sync-mark.py < sha|status|note lines`.
 
 | upstream | date | title | batch | status | note | rust commit |
 |---|---|---|---|---|---|---|
@@ -26,7 +27,7 @@ whose `Upstream:` line lists the sha.
 | 013e9cc90c | 2026-05-19 | config/HDF5UseZLIB.cmake: resolve ALIASED_TARGET before re-aliasing (#6408) | - | N/A | no src/: config | |
 | 853451a3a7 | 2026-05-22 | HL: Fix prefix-match bugs in H5TB field lookup and H5DS/H5IM CLASS checks (#6371) | - | N/A | no src/: hl, release_docs | |
 | 00af022f1e | 2026-05-26 | Change h5repack low library bound to H5F_LIBVER_V18 (#6352) | - | N/A | no src/: release_docs, tools | |
-| 3fa6ed6e9d | 2026-05-28 | Validate VL datatype type during decode and check file pointer in H5T_set_loc (#6395) | B1 | todo |  | |
+| 3fa6ed6e9d | 2026-05-28 | Validate VL datatype type during decode and check file pointer in H5T_set_loc (#6395) | B1 | ported | already present: VL type check in datatype.rs + H5O__dtype_decode_helper; H5T_set_loc has no file ptr | |
 | eea5be1df4 | 2026-05-28 | Add flag -Mnovect for compiling test/dt_arith.c  (#6415) | - | N/A | no src/: .github | |
 | 29638af033 | 2026-05-29 | ci(openbsd): update version from 7.8 to 7.9 (#6417) | - | N/A | no src/: .github | |
 | 8a2fb792ef | 2026-05-31 | tf.F90: Comment fix only, remove incorrect names (#6420) | - | N/A | no src/: fortran | |
@@ -35,7 +36,7 @@ whose `Upstream:` line lists the sha.
 | 58b87ef4ae | 2026-06-03 | Test sec2 metadata block size for all libver bounds (#6427) | - | N/A | no src/: tools | |
 | 71b4aba68d | 2026-06-03 | Bump the github-actions group with 12 updates (#6429) | - | N/A | no src/: .github | |
 | a957dd480d | 2026-06-03 | Improve HDF5_BUILD_PARALLEL_TOOLS docs and MFU not-found message (#6428) | - | N/A | no src/: CMakeBuildOptions.cmake, config, docs | |
-| a3892b08aa | 2026-06-04 | ☀️  Fix memory safety vulnerabilities in high-level and VFD code (#6140) | B1 | todo |  | |
+| a3892b08aa | 2026-06-04 | ☀️  Fix memory safety vulnerabilities in high-level and VFD code (#6140) | B1 | N/A | stdio fclose order: RAII in Rust; native VOL asserts only | |
 | f3e380ce17 | 2026-06-04 | Add per-area review checklist action and restructure CODEOWNERS (#6418) | - | N/A | no src/: .github | |
 | e124c36c55 | 2026-06-05 | Allow reading of files with chunk dimensions encoded using more bytes than necessary | B2 | todo |  | |
 | 4891139ebd | 2026-06-08 | Updated h5dump --xml (#6394) | - | N/A | public header docs | |
@@ -83,13 +84,13 @@ whose `Upstream:` line lists the sha.
 | 90916b69f3 | 2026-07-13 | Fix for issue #6360 (#6520) | - | N/A | no src/: docs | |
 | 2f4ac20aa7 | 2026-07-13 | Update outdated runner image version string in release binaries; pin images to match binaries  (#6523) | - | N/A | no src/: .github | |
 | 1325d30b21 | 2026-07-14 | ROS3 VFD block cache feature (#6478) | B10 | todo |  | |
-| 20f0b9564b | 2026-07-14 | reject SOHM list message count exceeding list_max (#6499) | B1 | todo |  | |
-| 6f70e3d276 | 2026-07-15 | validate free space section type during sinfo decode (#6476) | B1 | todo |  | |
+| 20f0b9564b | 2026-07-14 | reject SOHM list message count exceeding list_max (#6499) | B1 | N/A | Rust reader never decodes SOHM list (SMLI) nodes | |
+| 6f70e3d276 | 2026-07-15 | validate free space section type during sinfo decode (#6476) | B1 | N/A | no on-disk FSSE section-info decoder in Rust | |
 | 679a7c61ac | 2026-07-15 | Fix macos-26 workflow failure;  update nvhpc version to 26.5 (#6530) | - | N/A | no src/: .github | |
 | 1fc781961d | 2026-07-16 | Add change-request and manually-added-CODEOWNER lines to review checklist (#6528) | - | N/A | no src/: .github | |
 | 64c1d15db9 | 2026-07-17 | Fix for issue #6416 (#6533) | - | N/A | no src/: docs | |
 | 01b7084924 | 2026-07-17 | Avoid converting fill value from memory to file type when reading vlen data from a nonexistent chunk (#6529) | B2 | todo |  | |
-| abbb48b9cb | 2026-07-17 | Harden selection decoding (#6525) | B1 | todo |  | |
+| abbb48b9cb | 2026-07-17 | Harden selection decoding (#6525) | B1 | ported | already present: VDS selection decoder rejects rank 0/>max and bounds-checks every read; region refs keep raw bytes; no on-disk selection serializer (writer has no VDS/region selections) | |
 | c509b0a084 | 2026-07-17 | Install the hdf5.tag file to the html directory (#6535) | - | N/A | no src/: docs | |
 | 92b098e061 | 2026-07-17 | UpUpdate VS version number in binary name msi-vs2026_cl-binary. (#6536) | - | N/A | no src/: .github | |
 | f8844a64c6 | 2026-07-20 | Fixes for issue #6391: (#6538) | - | N/A | no src/: docs | |
@@ -102,7 +103,7 @@ whose `Upstream:` line lists the sha.
 | 8a48c7ced8 | 2026-07-21 | Fix NULL pointer access when H5A_operator2_t is NULL (#6541) | B5 | todo |  | |
 | 33eac87eea | 2026-07-21 | Correct miscellaneous mistakes (#6540) | - | N/A | no src/: java, release_docs | |
 | 400de1dc95 | 2026-07-21 | pre-size chunk buffer to avoid realloc fragmentation; fix nbit/scaleoffset no-op return values (#6389) | B2 | todo |  | |
-| 1da455e53a | 2026-07-21 | Various improvement in documentation and a decoding function (#6383) | B1 | todo |  | |
+| 1da455e53a | 2026-07-21 | Various improvement in documentation and a decoding function (#6383) | B1 | ported | superblock v0/v1 + v2/v3 address checks vs stored EOF (format/superblock.rs); onion/VM/H5Ppublic hunks are comments | |
 | 4b1ffa68a8 | 2026-07-21 | Updated develop branch version number to 2.3.0 (#6548) | B5 | todo |  | |
 | a70cf36a45 | 2026-07-23 | One more fix related to issue #6391 - version 1 shared message encoding. (#6557) | - | N/A | no src/: docs | |
 | 3340ba53d3 | 2026-07-24 | Update timeline to add 2x (#6563) | - | N/A | no src/: release_docs | |
@@ -138,7 +139,7 @@ whose `Upstream:` line lists the sha.
 | b816e1b699 | 2026-08-25 | Fix for issue #6336: (#6634) | - | N/A | no src/: docs | |
 | d8ec63966c | 2026-08-25 | Fix segfault in ph5_f90_filtered_writes_no_sel example: swap inverted mem_space_id (#6633) | - | N/A | no src/: HDF5Examples | |
 | 6f427d993d | 2026-08-28 | ci: update h5py installation to use hdf5@develop-2 (#6650) | - | N/A | no src/: .github | |
-| b7b85e7abf | 2026-08-28 | Fix CVE-2026-19025 (Reject chunked datasets with mismatched chunk/dspace rank at open time) (#6508) | B1 | todo |  | |
+| b7b85e7abf | 2026-08-28 | Fix CVE-2026-19025 (Reject chunked datasets with mismatched chunk/dspace rank at open time) (#6508) | B1 | ported | DataLayoutMessage::validate_chunk_rank_against_dataspace, called from dataset parse_info (the open_oh path) | |
 | 109e670e73 | 2026-09-01 | Fix h5open_f failing to re-initialize the Fortran interface (#6642) (#6649) | - | N/A | no src/: fortran, release_docs | |
 | 9b77f784f7 | 2026-09-01 | Add parallel example for HDF5 on an MPI_Comm_split sub-communicator (#6646) | - | N/A | no src/: HDF5Examples | |
 | 780f6e40de | 2026-09-01 | Skip runner spin-up for draft-pr-policy comments unless already stale (#6631) | - | N/A | no src/: .github | |
@@ -147,7 +148,7 @@ whose `Upstream:` line lists the sha.
 | 9515219a32 | 2026-09-04 | Review automation: fix comment-only reviewer drop and draft-stale thrash (#6658) | - | N/A | no src/: .github | |
 | 4ee8adc29c | 2026-09-04 | Fix REST VOL CI: HSDS now requires Python >= 3.11 (#6662) | - | N/A | no src/: .github | |
 | 355f67ac37 | 2026-09-11 | Close datatype IDs derived from memory type in the JNI translation helpers (#6594) | - | N/A | no src/: java, release_docs | |
-| 10f1af5528 | 2026-09-12 | check object header message size after decoding its header (#6589) | B1 | todo |  | |
+| 10f1af5528 | 2026-09-12 | check object header message size after decoding its header (#6589) | B1 | ported | already present: object_header/msg.rs checks payload end from data_start (after message header) for v1 and v2 | |
 | 7489f285be | 2026-09-12 | Fix clang-format-fix.yml: give EndBug/add-and-commit its own push token (#6669) | - | N/A | no src/: .github | |
 | 1d946c7028 | 2026-09-15 | Implement internally concurrent multithreading for chunk dataset I/O reads (#6645) | B8 | todo |  | |
 | 31d9d3c322 | 2026-09-15 | Fix release-progress badges to read native issue-level Priority field (#6668) | - | N/A | no src/: .github, README.md, release_docs | |
@@ -168,25 +169,25 @@ whose `Upstream:` line lists the sha.
 | 6fd5deec90 | 2026-10-01 | Fix the page buffer's metadata reservation and page-count accounting (#6686) | B6 | todo |  | |
 | cf75680f44 | 2026-10-01 | Enable zlib and szip in CI jobs that were building without them (#6696) | - | N/A | no src/: .github | |
 | d3a1945695 | 2026-10-02 | build(deps): bump the github-actions group with 10 updates (#6713) | - | N/A | no src/: .github | |
-| 91fc37c332 | 2026-10-03 | Fix NULL pointer dereferences in H5HL_protect and H5HL_unprotect (#6377) | B1 | todo |  | |
+| 91fc37c332 | 2026-10-03 | Fix NULL pointer dereferences in H5HL_protect and H5HL_unprotect (#6377) | B1 | N/A | NULL-pointer/cache-pin guard in H5HL_unprotect; Rust local heap has no pinned raw pointers | |
 | e82c1d38f9 | 2026-10-03 | Puts back an entry PR #6377 accidentally overwrote. (#6715) | - | N/A | no src/: release_docs | |
 | 17a229f095 | 2026-10-05 | Harden h5repack (#6670) | - | N/A | no src/: tools | |
 | 9a03597aa6 | 2026-09-29 | Report wrapper library types correctly in build settings | - | N/A | build settings | |
 | cda2018347 | 2026-10-06 | Fix leaked identifiers in H5DSattach_scale() (#6640) | - | N/A | hl/H5DS + build settings | |
 | 975d7d895b | 2026-10-06 | Document that direct chunk writes must supply an entire chunk (#6692) | - | N/A | public header docs | |
 | 0b4cb453b2 | 2026-10-06 | Fix silent failures in REST VOL CI (#6712) | - | N/A | no src/: .github | |
-| cfcd7fe742 | 2026-10-07 | Fix CVEs related to vlen binary output and malformed fill values in h5dump (#6507) | B1 | todo |  | |
+| cfcd7fe742 | 2026-10-07 | Fix CVEs related to vlen binary output and malformed fill values in h5dump (#6507) | B1 | N/A | Rust keeps fill values as raw bytes of the dataset type; no fill-type conversion path where the source type can be missing | |
 | 856fc07e7a | 2026-10-07 | Temporarily disable running Windows MSVC-Release workflow on windows-11-arm. (#6720) | - | N/A | no src/: .github | |
-| 8117f4c75f | 2026-10-08 | reject malformed external link data in H5L__extern_traverse (#6708) | B1 | todo |  | |
+| 8117f4c75f | 2026-10-08 | reject malformed external link data in H5L__extern_traverse (#6708) | B1 | ported | already present: unpack_external_link_value checks size<=2, NUL terminator, missing object path at link-message decode | |
 | d0be928f5a | 2026-10-08 | Fix inaccurate comments in the skip list code (#6716) | - | N/A | comments in H5SL.c | |
-| 5933130b61 | 2026-10-09 | Fix StackOverflow when calling `H5Gget_info` (#6685) | B1 | todo |  | |
+| 5933130b61 | 2026-10-09 | Fix StackOverflow when calling `H5Gget_info` (#6685) | B1 | ported | expected-level check in both v1 group B-tree traversals (format/btree_v1.rs, hl/group.rs); chunk B-tree already had it | |
 | 4ab9223de4 | 2026-10-12 | ci: update NVHPC version to 26.9 (#6726) | - | N/A | no src/: .github | |
 | c8f58d6f8b | 2026-10-13 | ci: fix clang-format auto-fix workflow failing to push (#6729) | - | N/A | no src/: .github | |
 | 89490d928e | 2026-10-15 | ci: update AOCC to 5.2.0 and OpenMPI to 5.0.11 (#6730) | - | N/A | no src/: .github | |
 | ab5df5526c | 2026-10-15 | Separate internal threading from API thread safety (#6675) | B8 | todo |  | |
 | 183c895ba1 | 2026-10-20 | Document that static library may need the threads library (#6752) | - | N/A | no src/: release_docs | |
 | 7e2c2967e7 | 2026-10-20 | Fixes heap buffer over-read in scale-offset decode (#6718) | B3 | todo |  | |
-| 07129ce4eb | 2026-10-21 | Validate metadata cache load sizes before allocation (#6506) | B1 | todo |  | |
+| 07129ce4eb | 2026-10-21 | Validate metadata cache load sizes before allocation (#6506) | B1 | ported | explicit undefined-address and addr+size overflow errors in continuation decode (object_header/chunk.rs, engine H5O__cont_decode*); load-size-vs-EOA check already effectively present: reader bounds allocations by file size | |
 | 761c5e8726 | 2026-10-21 | Detect filtered chunk size overflow with small size of sizes (#6518) | B2 | todo |  | |
 | d3f4586b45 | 2026-10-21 | Implement thread-safe filters (#6710) | B8 | todo |  | |
 | cdb13c4de9 | 2026-10-21 | Bound filter header reads to the stored chunk length (#6585) | B3 | todo |  | |
@@ -201,13 +202,13 @@ whose `Upstream:` line lists the sha.
 | d38e22391e | 2026-10-23 | Fix h5ls byte-order-dependent expected outputs on big-endian hosts (#6778) | - | N/A | no src/: tools | |
 | 819a261cee | 2026-10-23 | Fix ROS3 VFD feature flag check in vfd test (#6770) | - | N/A | no src/: test | |
 | 70ca31e43d | 2026-10-23 | Escape quotes for H5build_settings.cmake.c.in (#6673) | - | N/A | CMake | |
-| a927a4210d | 2026-10-23 | Fix memory leak of continuation messages on object header deserialize failure (HDFFV-6386) (#6620) | B1 | todo |  | |
+| a927a4210d | 2026-10-23 | Fix memory leak of continuation messages on object header deserialize failure (HDFFV-6386) (#6620) | B1 | N/A | memory leak of continuation list on failure; Rust frees by ownership | |
 | 62c5dd259c | 2026-10-23 | Fix ttsafe rwlock writer starvation and two big-endian test failures (#6744) | - | N/A | no src/: HDF5Examples, test | |
 | bee3442edb | 2026-10-24 | Fixed Release Package Description for FFM (#6714) | - | N/A | no src/: .github, java, release_docs | |
 | 5d1d4f9900 | 2026-10-26 | Moves the EOL series to below the Release Progress (#6783) | - | N/A | no src/: README.md | |
 | 5bfabd5bba | 2026-10-26 | Remove API lock for memory management wrappers (#6775) | B8 | todo |  | |
 | f586739f09 | 2026-10-26 | Fix Fortran subfiling test failure with Open MPI 5.0.x before 5.0.9 (#6786) | - | N/A | no src/: fortran | |
-| e170b318a1 | 2026-10-26 | Remove max cache entry size assertion (#6781) | B1 | todo |  | |
+| e170b318a1 | 2026-10-26 | Remove max cache entry size assertion (#6781) | B1 | N/A | Rust metadata cache never had H5C_MAX_ENTRY_SIZE; nothing to remove | |
 | 21e852529e | 2026-10-26 | Fix set_local and filter callbacks being called for filters whose can_apply callback returns false (#6782) | B3 | todo |  | |
 | 1aa983ad5e | 2026-10-27 | Fix compiler wrapper prefix for non-default bin/lib install directories (#6787) | - | N/A | no src/: CMakeLists.txt, config | |
 | 69b3f9f787 | 2026-10-27 | Fix failure in dsets with family driver (#6803) | - | N/A | no src/: test | |
@@ -271,7 +272,7 @@ whose `Upstream:` line lists the sha.
 | 6d1f2c98e1 | 2026-11-30 | Document the isv:HDFGroup Linux package repositories and signing key (#6915) | - | N/A | no src/: README.md, SECURITY.md, docs, release_docs | |
 | 969b0d4879 | 2026-11-30 | Add updating the Linux packages to the release process (#6923) | - | N/A | no src/: release_docs | |
 | 2f119de9c2 | 2026-11-30 | build(deps): bump the github-actions group with 16 updates (#6833) | - | N/A | no src/: .github | |
-| 32ef22e1d2 | 2026-12-01 | bound v2 B-tree node record count to node capacity (#6707) | B1 | todo |  | |
+| 32ef22e1d2 | 2026-12-01 | bound v2 B-tree node record count to node capacity (#6707) | B1 | ported | already present: btree_v2.rs rejects internal/leaf/child record counts above node_info max_nrec | |
 | 869c149fd2 | 2026-11-30 | Fix uninitialized pointer read in H5Pget_fapl_ros3_token() (#6761) | B10 | todo |  | |
 | fc487559d2 | 2026-12-01 | fix(cmake): define H5_HAVE_DARWIN for iOS, tvOS, watchOS and visionOS (#6918) | - | N/A | no src/: config, release_docs | |
 | 818e0b5367 | 2026-12-01 | Update CHANGELOG.md (remove HDF5 2.3.0 entries) (#6922) | - | N/A | no src/: release_docs | |
@@ -287,7 +288,7 @@ whose `Upstream:` line lists the sha.
 | af1c1ad2a9 | 2026-12-09 | Fix Doxygen setup on Windows by installing unzip (#6961) | - | N/A | no src/: .github | |
 | 0714529e0a | 2026-12-10 | Add an AI tool use policy to CONTRIBUTING.md (#6806) | - | N/A | no src/: .github, CONTRIBUTING.md | |
 | 7d3f2397e2 | 2026-12-14 | Check VDS source selections against the source dataset's extent (#6936) | B4 | todo |  | |
-| 76cccacb2d | 2026-12-16 | Free allocated point list on failure in H5S_select_elements() (#6970) | B1 | todo |  | |
+| 76cccacb2d | 2026-12-16 | Free allocated point list on failure in H5S_select_elements() (#6970) | B1 | N/A | memory leak on failure path; Rust frees by ownership | |
 | 1a319c511a | 2026-12-16 | Close file free space manager on error in H5MF_get_free_sections (#6959) | B6 | todo |  | |
 | 74a794c230 | 2026-12-16 | Remove All Graphviz Installs from Workflows (#6990) | - | N/A | no src/: .github | |
 | 68c1cd072f | 2026-12-16 | Track major, minor and patch releases in the README progress badges (#6992) | - | N/A | no src/: .github, README.md | |

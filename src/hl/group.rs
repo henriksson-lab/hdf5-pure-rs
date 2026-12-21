@@ -813,13 +813,22 @@ impl Group {
     {
         let heap = LocalHeap::read_at(reader, heap_addr)?;
         let mut visited = Vec::new();
-        Self::visit_v1_btree_members(reader, btree_addr, 0, &mut visited, &heap, &mut visitor)
+        Self::visit_v1_btree_members(
+            reader,
+            btree_addr,
+            0,
+            None,
+            &mut visited,
+            &heap,
+            &mut visitor,
+        )
     }
 
     fn visit_v1_btree_members<R, F>(
         reader: &mut crate::io::reader::HdfReader<R>,
         btree_addr: u64,
         depth: usize,
+        expected_level: Option<u8>,
         visited: &mut Vec<u64>,
         heap: &LocalHeap,
         visitor: &mut F,
@@ -852,6 +861,13 @@ impl Group {
             visited.pop();
             return Err(Error::InvalidFormat("expected group B-tree".into()));
         }
+        // H5B__iterate_helper (upstream 5933130b61)
+        if expected_level.is_some_and(|expected| expected != node.level) {
+            visited.pop();
+            return Err(Error::InvalidFormat(
+                "B-tree node level is not as expected, possibly corrupted".into(),
+            ));
+        }
 
         if node.level == 0 {
             for child_addr in &node.children {
@@ -876,6 +892,7 @@ impl Group {
                     depth.checked_add(1).ok_or_else(|| {
                         Error::InvalidFormat("v1 group B-tree recursion depth overflow".into())
                     })?,
+                    Some(node.level - 1),
                     visited,
                     heap,
                     visitor,

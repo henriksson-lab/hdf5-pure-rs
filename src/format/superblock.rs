@@ -195,10 +195,34 @@ impl Superblock {
         };
 
         // Addresses
+        // Get and verify base address, delay additional verification
         let base_addr = reader.read_addr()?;
+        if base_addr == UNDEF_ADDR {
+            return Err(Error::InvalidFormat("base address is undefined".into()));
+        }
+        // Get extension address, delay verification until stored eof is avail
         let ext_addr = reader.read_addr()?; // "free space info" / unused in v0/v1
+                                            // Get and verify stored eof
         let eof_addr = reader.read_addr()?;
+        Self::verify_stored_eof(eof_addr)?;
+        // Get driver address
         let driver_addr = reader.read_addr()?;
+        if driver_addr != UNDEF_ADDR && driver_addr >= eof_addr {
+            return Err(Error::InvalidFormat(
+                "driver info block address exceeds end of file".into(),
+            ));
+        }
+        // Validate base and extension addresses against stored_eof
+        if base_addr >= eof_addr {
+            return Err(Error::InvalidFormat(
+                "base address exceeds stored EOF".into(),
+            ));
+        }
+        if ext_addr != UNDEF_ADDR && ext_addr >= eof_addr {
+            return Err(Error::InvalidFormat(
+                "superblock extension address exceeds stored EOF".into(),
+            ));
+        }
 
         // Root group symbol table entry
         // H5G_SIZEOF_ENTRY = sizeof_addr + sizeof_size + 4 + 16
@@ -306,6 +330,37 @@ impl Superblock {
             return Err(Error::InvalidFormat(format!(
                 "superblock checksum mismatch: stored={stored_checksum:#010x}, computed={computed_checksum:#010x}"
             )));
+        }
+
+        // Verify addresses (libhdf5 does this in the deserialize callback,
+        // after the verify_chksum callback has accepted the image).
+        if base_addr == UNDEF_ADDR {
+            return Err(Error::InvalidFormat("base address is undefined".into()));
+        }
+        Self::verify_stored_eof(eof_addr)?;
+        if root_addr == UNDEF_ADDR {
+            return Err(Error::InvalidFormat("root address is undefined".into()));
+        }
+        if root_addr == 0 {
+            return Err(Error::InvalidFormat("root address cannot be 0".into()));
+        }
+        // Validate addresses against stored_eof. libhdf5 skips this for VFDs
+        // without H5FD_FEAT_DEFAULT_VFD_COMPATIBLE (multi/split); this reader
+        // only opens single-file images, which are always default-compatible.
+        if base_addr >= eof_addr {
+            return Err(Error::InvalidFormat(
+                "base address exceeds stored EOF".into(),
+            ));
+        }
+        if root_addr >= eof_addr - base_addr {
+            return Err(Error::InvalidFormat(
+                "root group address beyond stored EOF".into(),
+            ));
+        }
+        if ext_addr != UNDEF_ADDR && ext_addr >= eof_addr - base_addr {
+            return Err(Error::InvalidFormat(
+                "superblock extension address exceeds stored EOF".into(),
+            ));
         }
 
         // Seek past the checksum to leave reader in correct position
@@ -429,6 +484,22 @@ impl Superblock {
                 .checked_add(4)
                 .ok_or_else(|| Error::InvalidFormat("superblock size overflow".into()))
         }
+    }
+
+    /// Stored-EOF checks shared by all superblock versions
+    /// (`H5F__cache_superblock_deserialize`).
+    fn verify_stored_eof(eof_addr: u64) -> Result<()> {
+        if eof_addr == UNDEF_ADDR {
+            return Err(Error::InvalidFormat(
+                "stored EOF address is undefined".into(),
+            ));
+        }
+        if eof_addr == 0 {
+            return Err(Error::InvalidFormat(
+                "stored EOF address cannot be 0".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn v2_checksum_span(sizeof_addr: u8) -> Result<usize> {
@@ -585,6 +656,40 @@ mod tests {
         assert_eq!(decoded.ext_addr, UNDEF_ADDR);
         assert_eq!(decoded.eof_addr, 0x1000);
         assert_eq!(decoded.root_addr, 0x60);
+    }
+
+    fn v2_read_err(base: u64, ext: u64, eof: u64, root: u64) -> String {
+        let sb = Superblock {
+            version: 2,
+            base_addr: base,
+            ext_addr: ext,
+            eof_addr: eof,
+            root_addr: root,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        sb.write_v2(&mut buf).unwrap();
+        let mut reader = HdfReader::new(Cursor::new(buf));
+        Superblock::read(&mut reader).unwrap_err().to_string()
+    }
+
+    // Upstream 1da455e53a: superblock addresses are validated against the
+    // stored EOF in H5F__cache_superblock_deserialize.
+    #[test]
+    fn v2_rejects_addresses_beyond_stored_eof() {
+        assert!(v2_read_err(0, UNDEF_ADDR, 0, 0x60).contains("stored EOF address cannot be 0"));
+        assert!(v2_read_err(0, UNDEF_ADDR, UNDEF_ADDR, 0x60)
+            .contains("stored EOF address is undefined"));
+        assert!(v2_read_err(0, UNDEF_ADDR, 0x1000, 0).contains("root address cannot be 0"));
+        assert!(
+            v2_read_err(0, UNDEF_ADDR, 0x1000, UNDEF_ADDR).contains("root address is undefined")
+        );
+        assert!(v2_read_err(0x1000, UNDEF_ADDR, 0x1000, 0x60)
+            .contains("base address exceeds stored EOF"));
+        assert!(v2_read_err(0x800, UNDEF_ADDR, 0x1000, 0x800)
+            .contains("root group address beyond stored EOF"));
+        assert!(v2_read_err(0, 0x1000, 0x1000, 0x60)
+            .contains("superblock extension address exceeds stored EOF"));
     }
 
     #[test]

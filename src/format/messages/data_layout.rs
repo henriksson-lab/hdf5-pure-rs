@@ -89,6 +89,36 @@ impl DataLayoutMessage {
         result
     }
 
+    /// Dimensionality as stored in the message (`mesg->u.chunk.ndims`): the
+    /// dataset rank plus the trailing element-size dimension. v1-v3 decoding
+    /// strips the element size from `chunk_dims`; v4 keeps it.
+    pub fn stored_chunk_ndims(&self) -> Option<usize> {
+        let dims = self.chunk_dims.as_ref()?;
+        if self.layout_class != LayoutClass::Chunked {
+            return None;
+        }
+        Some(if self.version >= 4 {
+            dims.len()
+        } else {
+            dims.len() + 1
+        })
+    }
+
+    /// `H5O__layout_decode` check (upstream b7b85e7abf, CVE-2026-19025),
+    /// applied when the layout is decoded from an open object header that also
+    /// holds a dataspace message: a chunked layout's stored dimensionality
+    /// must be exactly one greater than the dataspace rank.
+    pub fn validate_chunk_rank_against_dataspace(&self, dataspace_rank: usize) -> Result<()> {
+        if let Some(ndims) = self.stored_chunk_ndims() {
+            if ndims != dataspace_rank + 1 {
+                return Err(Error::InvalidFormat(
+                    "dimensionality of chunks doesn't match the dataspace".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn decode_impl(data: &[u8], sizeof_addr: u8, sizeof_size: u8) -> Result<Self> {
         if data.is_empty() {
             return Err(Error::InvalidFormat("empty data layout message".into()));
@@ -794,4 +824,46 @@ fn validate_chunk_dims_positive(dims: &[u64], context: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v3_chunked(ndims: u8) -> Vec<u8> {
+        let mut m = vec![3, 2, ndims];
+        m.extend_from_slice(&0x100u64.to_le_bytes());
+        for _ in 0..ndims - 1 {
+            m.extend_from_slice(&4u32.to_le_bytes());
+        }
+        m.extend_from_slice(&8u32.to_le_bytes()); // element size
+        m
+    }
+
+    fn v4_chunked(ndims: u8) -> Vec<u8> {
+        // flags, ndims, enc bytes/dim, dims..., index type (implicit), address
+        let mut m = vec![4, 2, 0, ndims, 1];
+        m.extend(std::iter::repeat_n(4u8, usize::from(ndims)));
+        m.push(2);
+        m.extend_from_slice(&0x100u64.to_le_bytes());
+        m
+    }
+
+    // Upstream b7b85e7abf (CVE-2026-19025).
+    #[test]
+    fn chunk_rank_must_be_dataspace_rank_plus_one() {
+        for bytes in [v3_chunked(3), v4_chunked(3)] {
+            let layout = DataLayoutMessage::decode(&bytes, 8, 8).unwrap();
+            assert_eq!(layout.stored_chunk_ndims(), Some(3));
+            layout.validate_chunk_rank_against_dataspace(2).unwrap();
+            for rank in [1, 3] {
+                let err = layout
+                    .validate_chunk_rank_against_dataspace(rank)
+                    .unwrap_err();
+                assert!(err
+                    .to_string()
+                    .contains("dimensionality of chunks doesn't match the dataspace"));
+            }
+        }
+    }
 }
