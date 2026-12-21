@@ -87,3 +87,28 @@ fn vds_source_selection_checked_against_source_extent_and_rank() {
         "{err}"
     );
 }
+
+/// Upstream 9f6e03133e: negative floats with magnitude below 1 convert to 0
+/// in a signed integer destination (libhdf5 1.14.x's software conversion,
+/// used for non-native byte order, returned the type's minimum for -0.25).
+#[test]
+fn small_negative_floats_convert_to_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conv.h5");
+    if !h5py_write(
+        &path,
+        "with h5py.File(path, 'w') as f:\n\
+         \x20   vals = [-0.25, -0.75, -1.5, 0.25, -0.0]\n\
+         \x20   f.create_dataset('be', data=np.array(vals, dtype='>f8'))\n\
+         \x20   f.create_dataset('le', data=np.array(vals, dtype='<f8'))",
+    ) {
+        return;
+    }
+    let file = File::open(&path).unwrap();
+    for name in ["be", "le"] {
+        let values = file.dataset(name).unwrap().read::<i32>().unwrap();
+        assert_eq!(values, [0, 0, -1, 0, 0], "{name}");
+        let values = file.dataset(name).unwrap().read::<i8>().unwrap();
+        assert_eq!(values, [0, 0, -1, 0, 0], "{name}");
+    }
+}

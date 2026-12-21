@@ -64,7 +64,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 0f1dfcc08e | 2026-06-23 | fix(review-checklist): re-request dismissed reviewer on fixup push (#6479) | - | N/A | no src/: .github | |
 | 884ce02101 | 2026-06-23 | ci: replace actions/stale with bot-aware mark-stale script (#6477) | - | N/A | no src/: .github | |
 | b1227f798e | 2026-06-23 | Add function description for H5F_shared_vector_read (#6481) | - | N/A | doc comment | |
-| a32ec38b6f | 2026-06-25 | Muffle unused parameter warnings. (#6482) | B5 | todo |  | |
+| a32ec38b6f | 2026-06-25 | Muffle unused parameter warnings. (#6482) | B5 | N/A | unused-parameter warning muffles | |
 | ee8507bdb9 | 2026-06-26 | Fix for issue #6365 (#6469) | - | N/A | no src/: docs | |
 | 2b0fd612f2 | 2026-06-26 | Fix some undefined behavior from casting in dt_arith.c (#6456) | - | N/A | no src/: test | |
 | 7858034164 | 2026-06-29 | ci(review-checklist): fix three CODEOWNERS reviewer-avalanche bugs (#6485) | - | N/A | no src/: .github | |
@@ -100,11 +100,11 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | f868f8dee3 | 2026-07-21 | Publish hdf5.tag alongside the Doxygen HTML documentation (#6542) | - | N/A | no src/: .github, docs | |
 | bafc55cfb0 | 2026-07-21 | Enable error printing for internal data filters (#6539) | B3 | N/A | error-stack pausing and user-callback context around internal filters; Rust filter errors are Result values with no error stack | |
 | 9eaec3e81a | 2026-07-21 | Fix JNI datatype ID leak in h5str_detect_vlen_str() (#6522) | - | N/A | no src/: java, release_docs | |
-| 8a48c7ced8 | 2026-07-21 | Fix NULL pointer access when H5A_operator2_t is NULL (#6541) | B5 | todo |  | |
+| 8a48c7ced8 | 2026-07-21 | Fix NULL pointer access when H5A_operator2_t is NULL (#6541) | B5 | N/A | NULL H5A_operator2_t check; Rust iteration callbacks are closures and cannot be null | |
 | 33eac87eea | 2026-07-21 | Correct miscellaneous mistakes (#6540) | - | N/A | no src/: java, release_docs | |
 | 400de1dc95 | 2026-07-21 | pre-size chunk buffer to avoid realloc fragmentation; fix nbit/scaleoffset no-op return values (#6389) | B2 | N/A | buffer pre-sizing and nbytes-vs-buf_size return values are C buffer-capacity bookkeeping; Rust filters return exact-length Vecs | |
 | 1da455e53a | 2026-07-21 | Various improvement in documentation and a decoding function (#6383) | B1 | ported | superblock v0/v1 + v2/v3 address checks vs stored EOF (format/superblock.rs); onion/VM/H5Ppublic hunks are comments | |
-| 4b1ffa68a8 | 2026-07-21 | Updated develop branch version number to 2.3.0 (#6548) | B5 | todo |  | |
+| 4b1ffa68a8 | 2026-07-21 | Updated develop branch version number to 2.3.0 (#6548) | B5 | N/A | H5_VERS_MINOR bump; H5get_libversion reports the crate version, not libhdf5's | |
 | a70cf36a45 | 2026-07-23 | One more fix related to issue #6391 - version 1 shared message encoding. (#6557) | - | N/A | no src/: docs | |
 | 3340ba53d3 | 2026-07-24 | Update timeline to add 2x (#6563) | - | N/A | no src/: release_docs | |
 | aa9df72cc2 | 2026-07-27 | Add Fortran ABI check and auto-detect the release baseline (#6550) | - | N/A | no src/: .github | |
@@ -213,11 +213,11 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 1aa983ad5e | 2026-10-27 | Fix compiler wrapper prefix for non-default bin/lib install directories (#6787) | - | N/A | no src/: CMakeLists.txt, config | |
 | 69b3f9f787 | 2026-10-27 | Fix failure in dsets with family driver (#6803) | - | N/A | no src/: test | |
 | ca2b6b5897 | 2026-10-27 | Fix LLP64 assumptions in t_select_io_dset and t_filters_parallel (#6735) | - | N/A | no src/: testpar | |
-| ba7c999179 | 2026-10-28 | Adds release version to constants in H5O and H5P (#6784) | B5 | todo |  | |
+| ba7c999179 | 2026-10-28 | Adds release version to constants in H5O and H5P (#6784) | B5 | N/A | doc-only \since annotations in H5Opublic.h/H5Ppublic.h | |
 | fe7f272430 | 2026-10-27 | Correct the BitGroom example test file data | - | N/A | no src/: HDF5Examples | |
 | 0926ec1991 | 2026-10-28 | Fix "Extra libraries" in libhdf5.settings and H5build_settings (#6795) | - | N/A | build settings | |
 | 8c72e1830c | 2026-10-29 | Pin setup-fortran to the commit that fixes apt-key removal on ubuntu-26.04 (#6818) | - | N/A | no src/: .github | |
-| 714c30701c | 2026-10-29 | Adds check for H5I_get_type() returned value (#6750) | B5 | todo |  | |
+| 714c30701c | 2026-10-29 | Adds check for H5I_get_type() returned value (#6750) | B5 | N/A | H5I_get_type() result checks at API entry; Rust uses typed handles, no hid_t lookup | |
 | 4972bf133d | 2026-10-29 | Fix crashes when using variable-length data after closing another handle of the same dataset (#6722) | B2 | N/A | repairs shared H5T file pointer across dataset handles; Rust datatypes hold no file handle | |
 | 31c25215b1 | 2026-10-29 | Ros3 endpoint from aws config (#6759) | B10 | todo |  | |
 | 6e3ced9fbe | 2026-10-29 | Add HDF5_ENABLE_THREADS cmake option (#6820) | - | N/A | no src/: CMakeBuildOptions.cmake, CMakeLists.txt, release_docs | |
@@ -254,7 +254,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 643def42d1 | 2026-11-11 | Disable errors on internal child threads when disabled on the parent thread (#6872) | B8 | todo |  | |
 | fd4a660098 | 2026-11-11 | Update macos os in workflows. (#6873) | - | N/A | no src/: .github | |
 | 0bb09e0344 | 2026-11-11 | Set default plugin path for Windows binary builds (#6874) | - | N/A | no src/: .github | |
-| fffcabb3ef | 2026-11-16 | Update develop version to 2.4.0 (#6879) | B5 | todo |  | |
+| fffcabb3ef | 2026-11-16 | Update develop version to 2.4.0 (#6879) | B5 | N/A | H5_VERS_MINOR bump; see 4b1ffa68a8 | |
 | ceaac5bc59 | 2026-11-17 | Updates release information page (#6880) | - | N/A | no src/: docs | |
 | eaeb113f09 | 2026-11-18 | Add Windows installer option to add [INSTALL_ROOT]lib\plugin to HDF5_PLUGIN_PATH  (#6881) | - | N/A | no src/: CMakeInstallation.cmake, config | |
 | 1117dfbb4c | 2026-11-23 | Re-enable Windows ARM64 job (#6902) | - | N/A | no src/: .github | |
@@ -280,7 +280,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 9ca2e240e8 | 2026-12-02 | Fix library install_name path on MacOS (#6884) | - | N/A | no src/: config | |
 | 77c856b333 | 2026-12-02 | Detect pthread cancellation support at configure time (#6916) | B8 | todo |  | |
 | c8cc1110e7 | 2026-12-04 | Fix crashes in the JNI binary export of variable-length strings (#6882) | - | N/A | no src/: java, release_docs | |
-| 9f6e03133e | 2026-12-04 | Fix conversion of small negative floats to signed integers (#6738) | B5 | todo |  | |
+| 9f6e03133e | 2026-12-04 | Fix conversion of small negative floats to signed integers (#6738) | B5 | already present | Rust clamp_float_to_integer truncates toward zero; regression test small_negative_floats_convert_to_zero (1.14.5 returns INT_MIN for big-endian -0.25) | |
 | 0078fc52ad | 2026-12-05 | test: scale the serial vds test's version-bound loop by the TestExpress level (#6809) | - | N/A | no src/: test | |
 | 5de8ff1aa5 | 2026-12-07 | Document the Fortran compiler used by the Linux packages (#6943) | - | N/A | no src/: docs | |
 | d8716a8c7b | 2026-12-09 | Fix cache_api, accum and err_compat test failures on Cygwin (#6945) | - | N/A | Cygwin export macros | |
