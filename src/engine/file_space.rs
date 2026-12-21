@@ -287,7 +287,7 @@ impl FileSpaceManager {
             ));
         }
         if ty != FileSpaceType::Temporary {
-            if let Some(section) = self.find_typed_sect(ty, size)? {
+            if let Some(section) = self.find_typed_sect(ty, size, align)? {
                 return Ok(section.addr);
             }
         }
@@ -316,10 +316,13 @@ impl FileSpaceManager {
         if extra == 0 {
             return Ok(true);
         }
-        if self.free_space.sect_try_extend(addr + size, extra)? {
+        let end = addr
+            .checked_add(size)
+            .ok_or_else(|| Error::InvalidFormat("file-space block end overflows".into()))?;
+        if self.free_space.sect_try_extend(end, extra)? {
             return Ok(true);
         }
-        if self.allocator.eof() == addr + size {
+        if self.allocator.eof() == end {
             let _ = self.alloc_from_vfd(extra, 1)?;
             return Ok(true);
         }
@@ -430,7 +433,7 @@ impl FileSpaceManager {
         if size == 0 {
             return Err(Error::InvalidFormat("zero-byte VFD allocation".into()));
         }
-        Ok(self.allocator.allocate(size, align))
+        self.allocator.try_allocate(size, align)
     }
 
     fn class_for_type(ty: FileSpaceType) -> FreeSpaceClass {
@@ -445,15 +448,45 @@ impl FileSpaceManager {
         &mut self,
         ty: FileSpaceType,
         size: u64,
+        align: u64,
     ) -> Result<Option<FreeSpaceSection>> {
         let class = Self::class_for_type(ty);
-        self.free_space.sect_find_by_class(class, size)
+        self.free_space
+            .sect_find_aligned_by_class(class, size, align)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_extend_consumes_the_free_section() {
+        let mut manager = FileSpaceManager::new(300);
+        manager.xfree(FileSpaceType::RawData, 100, 100).unwrap();
+        assert!(manager.try_extend(0, 100, 50).unwrap());
+        // [150, 200) is still free; [100, 150) now belongs to the block.
+        assert_eq!(manager.alloc(FileSpaceType::RawData, 50, 1).unwrap(), 150);
+        assert!(!manager.try_extend(0, 150, 10).unwrap());
+    }
+
+    #[test]
+    fn freeing_overlapping_space_is_rejected() {
+        let mut manager = FileSpaceManager::new(4096);
+        manager.xfree(FileSpaceType::RawData, 1000, 100).unwrap();
+        assert!(manager.xfree(FileSpaceType::RawData, 1000, 10).is_err());
+        assert!(manager.xfree(FileSpaceType::RawData, 1050, 100).is_err());
+    }
+
+    #[test]
+    fn reused_free_space_honours_alignment() {
+        let mut manager = FileSpaceManager::new(65536);
+        manager.xfree(FileSpaceType::RawData, 3, 8192).unwrap();
+        let addr = manager.alloc(FileSpaceType::RawData, 8, 4096).unwrap();
+        assert_eq!(addr % 4096, 0);
+        // The misaligned head is still available.
+        assert_eq!(manager.alloc(FileSpaceType::RawData, 8, 1).unwrap(), 3);
+    }
 
     #[test]
     fn file_space_reuses_freed_sections_before_vfd_growth() {

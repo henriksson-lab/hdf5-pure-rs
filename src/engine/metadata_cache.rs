@@ -571,12 +571,13 @@ impl MetadataCache {
         let mut addr = self.first_entry_addr();
         while let Some(current) = addr {
             addr = self.next_entry_addr_after(current);
-            if self
-                .entries
-                .get(&current)
-                .is_some_and(|entry| entry.tag == Some(tag) && !entry.dirty)
-            {
-                self.entries.remove(&current);
+            if self.entries.get(&current).is_some_and(|entry| {
+                entry.tag == Some(tag) && !entry.dirty && !entry.pinned && !entry.protected
+            }) {
+                // Through remove_entry so flush-dependency links and the
+                // candidate/clean lists stay consistent; pinned and
+                // protected entries are not evictable (H5C_evict_tagged_entries).
+                self.remove_entry(current)?;
                 self.log_deleted_entry(current);
                 removed += 1;
             }
@@ -590,12 +591,13 @@ impl MetadataCache {
         let mut addr = self.first_entry_addr();
         while let Some(current) = addr {
             addr = self.next_entry_addr_after(current);
-            if self
-                .entries
-                .get(&current)
-                .is_some_and(|entry| entry.tag == Some(tag) && entry.entry_type == entry_type)
-            {
-                self.entries.remove(&current);
+            if self.entries.get(&current).is_some_and(|entry| {
+                entry.tag == Some(tag)
+                    && entry.entry_type == entry_type
+                    && !entry.pinned
+                    && !entry.protected
+            }) {
+                self.remove_entry(current)?;
                 self.log_deleted_entry(current);
                 removed += 1;
             }
@@ -1127,11 +1129,22 @@ pub fn H5C__flush_invalidate_ring(cache: &mut MetadataCache, ring: u8) -> Result
     let mut addr = cache.first_entry_addr();
     while let Some(current) = addr {
         addr = cache.next_entry_addr_after(current);
-        if cache
+        if let Some(entry) = cache
             .entries
             .get(&current)
-            .is_some_and(|entry| entry.ring == ring)
+            .filter(|entry| entry.ring == ring)
         {
+            // libhdf5 refuses to invalidate a ring holding protected entries
+            // and only drops pinned ones once unpinned; never discard them
+            // silently.
+            if entry.protected {
+                return Err(Error::InvalidFormat(format!(
+                    "cannot invalidate protected metadata cache entry {current:#x}"
+                )));
+            }
+            if entry.pinned {
+                continue;
+            }
             cache.flush(current)?;
             cache.remove_entry(current)?;
             removed += 1;

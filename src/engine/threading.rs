@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Barrier, Condvar, Mutex, Once};
+use std::sync::{Arc, Barrier, Condvar, Mutex, Once, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle, ThreadId};
 
 use crate::error::ErrorStack;
@@ -52,6 +52,9 @@ pub struct TsMutex {
 #[derive(Debug, Default)]
 struct TsMutexState {
     owner: Option<ThreadId>,
+    /// Re-entry depth of the API lock, which libhdf5 creates recursive
+    /// (H5TS__api_mutex_init uses a recursive mutex).
+    api_depth: usize,
 }
 
 impl TsMutex {
@@ -61,11 +64,17 @@ impl TsMutex {
 
     pub fn mutex_trylock(&self) -> bool {
         let current = thread::current().id();
-        if let Ok(mut state) = self.state.try_lock() {
-            if state.owner.is_none() {
-                state.owner = Some(current);
-                return true;
-            }
+        // A poisoned inner lock only means another thread panicked while
+        // holding it; the state is still consistent, so recover it rather
+        // than reporting "busy" forever (which made mutex_lock spin).
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        if state.owner.is_none() {
+            state.owner = Some(current);
+            return true;
         }
         false
     }
@@ -78,9 +87,14 @@ impl TsMutex {
 
     pub fn mutex_unlock(&self) {
         let current = thread::current().id();
-        let mut state = self.state.lock().expect("mutex poisoned");
-        match state.owner {
-            Some(owner) if owner == current => state.owner = None,
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let owner = state.owner;
+        if owner == Some(current) {
+            state.owner = None;
+            return;
+        }
+        drop(state);
+        match owner {
             Some(_) => panic!("mutex unlocked from a non-owning thread"),
             None => panic!("mutex unlocked while not locked"),
         }
@@ -96,15 +110,39 @@ impl TsMutex {
         self.mutex_unlock();
     }
 
+    /// Acquire the API lock. Like libhdf5's recursive API mutex, the owning
+    /// thread may re-enter; each acquire needs a matching `api_unlock`.
     pub fn api_lock(&self) {
+        let current = thread::current().id();
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.owner == Some(current) {
+                state.api_depth += 1;
+                return;
+            }
+        }
         self.mutex_lock();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .api_depth = 1;
     }
 
     pub fn api_mutex_release(&self) {
-        self.mutex_unlock();
+        self.api_unlock();
     }
 
+    /// Release one level of the API lock; the mutex is freed when the
+    /// outermost acquire is released.
     pub fn api_unlock(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.owner == Some(thread::current().id()) && state.api_depth > 1 {
+                state.api_depth -= 1;
+                return;
+            }
+            state.api_depth = 0;
+        }
         self.mutex_unlock();
     }
 }
@@ -124,15 +162,15 @@ impl TsSemaphore {
     }
 
     pub fn semaphore_wait(&self) {
-        let mut count = self.count.lock().expect("semaphore poisoned");
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         while *count == 0 {
-            count = self.cv.wait(count).expect("semaphore poisoned");
+            count = self.cv.wait(count).unwrap_or_else(PoisonError::into_inner);
         }
         *count -= 1;
     }
 
     pub fn semaphore_signal(&self) {
-        let mut count = self.count.lock().expect("semaphore poisoned");
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         *count += 1;
         self.cv.notify_one();
     }
@@ -242,9 +280,9 @@ impl TsRwLock {
 
     fn rdlock(&self, recursive: bool) {
         let current = thread::current().id();
-        let mut state = self.state.lock().expect("rwlock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.writer.is_some() && !(recursive && state.writer == Some(current)) {
-            state = self.cv.wait(state).expect("rwlock poisoned");
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         *state.readers.entry(current).or_insert(0) += 1;
         self.update_stats_rdlock();
@@ -256,7 +294,7 @@ impl TsRwLock {
 
     fn rdunlock(&self) {
         let current = thread::current().id();
-        let mut state = self.state.lock().expect("rwlock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let count = state
             .readers
             .get_mut(&current)
@@ -277,14 +315,14 @@ impl TsRwLock {
 
     fn wrlock(&self, recursive: bool) {
         let current = thread::current().id();
-        let mut state = self.state.lock().expect("rwlock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if recursive && state.writer == Some(current) {
             state.writer_recursion += 1;
             self.update_stats_wr_lock();
             return;
         }
         while state.writer.is_some() || !state.readers.is_empty() {
-            state = self.cv.wait(state).expect("rwlock poisoned");
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.writer = Some(current);
         state.writer_recursion = 1;
@@ -318,7 +356,7 @@ impl TsRwLock {
 
     fn wrunlock(&self) {
         let current = thread::current().id();
-        let mut state = self.state.lock().expect("rwlock poisoned");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.writer {
             Some(owner) if owner == current => {
                 state.writer_recursion = state.writer_recursion.saturating_sub(1);
@@ -439,7 +477,7 @@ impl TsThreadPool {
     }
 
     pub fn pool_do(&self) {
-        let mut tasks = self.tasks.lock().expect("pool poisoned");
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         for task in tasks.drain(..) {
             let _ = task.join();
         }
@@ -516,16 +554,19 @@ impl<T> TsKey<T> {
     }
 
     pub fn key_set_value(&self, value: T) {
-        *self.value.lock().expect("key poisoned") = Some(value);
+        *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
     }
 
     pub fn key_with_value<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        let value = self.value.lock().expect("key poisoned");
+        let value = self.value.lock().unwrap_or_else(PoisonError::into_inner);
         value.as_ref().map(f)
     }
 
     pub fn key_take_value(&self) -> Option<T> {
-        self.value.lock().expect("key poisoned").take()
+        self.value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     pub fn key_delete(self) {}
@@ -541,7 +582,10 @@ impl<T: Clone> TsKey<T> {
     }
 
     pub fn key_get_value_cloned(&self) -> Option<T> {
-        self.value.lock().expect("key poisoned").clone()
+        self.value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -674,6 +718,34 @@ mod tests {
         atomic_fetch_add_int, atomic_init_int, atomic_load_int, TsKey, TsMutex, TsRwLock,
         TsThreadPool,
     };
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn api_lock_is_recursive_for_its_owner() {
+        let mutex = TsMutex::mutex_init();
+        mutex.api_lock();
+        mutex.api_lock();
+        mutex.api_unlock();
+        // Still held after the inner release.
+        assert!(!mutex.mutex_trylock());
+        mutex.api_unlock();
+        assert!(mutex.mutex_trylock());
+        mutex.mutex_unlock();
+    }
+
+    #[test]
+    fn poisoned_mutex_state_is_recovered() {
+        let mutex = Arc::new(TsMutex::mutex_init());
+        let poisoner = Arc::clone(&mutex);
+        let _ = thread::spawn(move || {
+            let _guard = poisoner.state.lock().unwrap();
+            panic!("poison the inner lock");
+        })
+        .join();
+        assert!(mutex.mutex_trylock());
+        mutex.mutex_unlock();
+    }
 
     #[test]
     fn threading_mutex_and_pool_do_real_work() {

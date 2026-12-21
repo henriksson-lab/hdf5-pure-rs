@@ -266,9 +266,26 @@ impl PageBuffer {
         if self.capacity_pages == 0 {
             return Ok(());
         }
+        if let Some(existing) = self.entries.get_mut(&entry.addr) {
+            // Replacing a page never needs room, and must not discard
+            // unwritten changes with clean data.
+            if existing.dirty && !entry.dirty {
+                return Err(Error::InvalidFormat(format!(
+                    "page {} is already buffered with unwritten changes",
+                    entry.addr
+                )));
+            }
+            *existing = entry;
+            return Ok(());
+        }
         while self.entries.len() >= self.capacity_pages {
-            let Some((&addr, _)) = self.entries.iter().next() else {
-                break;
+            // Evict only clean pages: there is no write-back path here, and
+            // dropping a dirty page would lose data (H5PB__make_space writes
+            // dirty pages before evicting them).
+            let Some((&addr, _)) = self.entries.iter().find(|(_, page)| !page.dirty) else {
+                return Err(Error::InvalidFormat(
+                    "page buffer is full of dirty pages".into(),
+                ));
             };
             self.entries.remove(&addr);
             self.stats.evictions = self.stats.evictions.saturating_add(1);

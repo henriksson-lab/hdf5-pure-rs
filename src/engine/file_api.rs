@@ -230,8 +230,20 @@ pub fn H5F__free(_file: &mut FileApiState, _addr: u64, _size: u64) -> Result<()>
 }
 
 /// Try to extend the allocation at `addr` from `old_size` to `new_size`.
+/// Only a block ending at the EOA can grow, and growing it moves the EOA,
+/// as `H5FD_try_extend` does; otherwise the next allocation would overlap
+/// the "extended" block.
 pub fn H5F__try_extend(file: &mut FileApiState, addr: u64, old_size: u64, new_size: u64) -> bool {
-    addr.checked_add(old_size) == Some(file.eoa) && new_size >= old_size
+    if addr.checked_add(old_size) != Some(file.eoa) || new_size < old_size {
+        return false;
+    }
+    match addr.checked_add(new_size) {
+        Some(new_eoa) => {
+            file.eoa = new_eoa;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Add an address to the file's contiguous-write free space list.

@@ -2307,7 +2307,7 @@ fn chunk_grid_is_sequential_row_major(shape: &[u64], chunk_dims: &[u64]) -> bool
 
 fn fill_chunk_padding(bytes: &mut [u8], fill_value: Option<&[u8]>) {
     match fill_value {
-        None => bytes.fill(0),
+        None | Some([]) => bytes.fill(0),
         Some(&[byte]) => bytes.fill(byte),
         Some(value) => {
             for element in bytes.chunks_exact_mut(value.len()) {
@@ -3360,19 +3360,19 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let oh_addr = match slot {
             Some(slot) => slot.addr,
-            None => self.allocator.allocate(
+            None => self.allocator.try_allocate(
                 u64_from_usize_writer(encoded.prefix.len(), "object header size")?,
                 8,
-            ),
+            )?,
         };
         let real_continuation_addrs = encoded
             .continuation_chunks
             .iter()
             .map(|(_, image)| {
-                Ok(self.allocator.allocate(
+                Ok(self.allocator.try_allocate(
                     u64_from_usize_writer(image.len(), "object header continuation chunk size")?,
                     8,
-                ))
+                )?)
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -3656,7 +3656,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         // Allocate space for the data
         let data_size = u64_from_usize_writer(spec.data.len(), "dataset data size")?;
         let data_addr = if data_size > 0 {
-            let addr = self.allocator.allocate(data_size, 8);
+            let addr = self.allocator.try_allocate(data_size, 8)?;
             self.write_at(addr, spec.data)?;
             addr
         } else {
@@ -3754,12 +3754,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let data_addr = if vlen_payload_size == 0 {
             UNDEF_ADDR
         } else {
-            let addr = self.allocator.allocate(
+            let addr = self.allocator.try_allocate(
                 u64::try_from(vlen_payload_size).map_err(|_| {
                     Error::InvalidFormat("vlen string descriptor payload too large".into())
                 })?,
                 8,
-            );
+            )?;
             self.write_at(addr, &data)?;
             addr
         };
@@ -4013,12 +4013,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             })?;
         for heap in &heap_bytes {
             heap_addrs.push(
-                self.allocator.allocate(
+                self.allocator.try_allocate(
                     u64::try_from(heap.len()).map_err(|_| {
                         Error::InvalidFormat("global heap collection too large".into())
                     })?,
                     8,
-                ),
+                )?,
             );
         }
 
@@ -4071,7 +4071,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let data_size = u64_from_usize_writer(spec.data.len(), "dataset data size")?;
         let data_addr = if data_size > 0 {
-            let addr = self.allocator.allocate(data_size, 8);
+            let addr = self.allocator.try_allocate(data_size, 8)?;
             self.write_at(addr, spec.data)?;
             addr
         } else {
@@ -4397,11 +4397,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             let allocated_bytes = total_chunks
                 .checked_mul(chunk_raw_bytes)
                 .ok_or_else(|| Error::InvalidFormat("chunk payload size overflow".into()))?;
-            let addr = self.allocator.allocate(
+            let addr = self.allocator.try_allocate(
                 u64::try_from(allocated_bytes)
                     .map_err(|_| Error::InvalidFormat("chunk payload size exceeds u64".into()))?,
                 1,
-            );
+            )?;
             self.write_at(addr, spec.data)?;
             let padding = allocated_bytes
                 .checked_sub(spec.data.len())
@@ -4509,7 +4509,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                                 Error::InvalidFormat("chunk size exceeds u64".into())
                             })?,
                             1,
-                        );
+                        )?;
                         self.write_at(addr, src)?;
                         let compressed_size = u32::try_from(src.len())
                             .map_err(|_| Error::InvalidFormat("chunk size exceeds u32".into()))?;
@@ -4535,7 +4535,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                                 Error::InvalidFormat("chunk size exceeds u64".into())
                             })?,
                             1,
-                        );
+                        )?;
                         self.write_at(addr, &chunk_buf)?;
                         let compressed_size = u32::try_from(chunk_buf.len())
                             .map_err(|_| Error::InvalidFormat("chunk size exceeds u32".into()))?;
@@ -4637,7 +4637,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                             Error::InvalidFormat("compressed chunk size exceeds u64".into())
                         })?,
                         1,
-                    );
+                    )?;
                     self.write_at(addr, &filtered)?;
                     (addr, compressed_size)
                 };
@@ -4907,12 +4907,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )?;
             let compressed_size = u32::try_from(filtered.len())
                 .map_err(|_| Error::InvalidFormat("compressed chunk size exceeds u32".into()))?;
-            let addr = self.allocator.allocate(
+            let addr = self.allocator.try_allocate(
                 u64::try_from(filtered.len()).map_err(|_| {
                     Error::InvalidFormat("compressed chunk size exceeds u64".into())
                 })?,
                 1,
-            );
+            )?;
             self.write_at(addr, &filtered)?;
             chunk_entries.push(ChunkBTreeEntry {
                 coords: chunk.coords.to_vec(),
@@ -4947,7 +4947,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             .map_err(|_| Error::InvalidFormat("compressed chunk size exceeds u32".into()))?;
         let len = u64::try_from(filtered.len())
             .map_err(|_| Error::InvalidFormat("compressed chunk size exceeds u64".into()))?;
-        let addr = self.allocator.allocate(len, 1);
+        let addr = self.allocator.try_allocate(len, 1)?;
         self.write_at(addr, filtered)?;
         Ok(addr)
     }
@@ -5070,8 +5070,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             let base = children.len() / node_count;
             let extra = children.len() % node_count;
             let addrs: Vec<u64> = (0..node_count)
-                .map(|_| self.allocator.allocate(node_size as u64, 8))
-                .collect();
+                .map(|_| self.allocator.try_allocate(node_size as u64, 8))
+                .collect::<Result<_>>()?;
             let mut parents = Vec::with_capacity(node_count);
             let mut start = 0;
             for (node, &addr) in addrs.iter().enumerate() {
@@ -5423,13 +5423,24 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
         match chunk_index_type {
             WriterChunkIndexType::Implicit => {
+                let chunk_elements = chunk_dims
+                    .iter()
+                    .try_fold(1u64, |acc, &dim| acc.checked_mul(dim))
+                    .ok_or_else(|| Error::InvalidFormat("chunk size overflow".into()))?;
                 let chunk_bytes = usize_from_u64_writer(
-                    chunk_dims.iter().product::<u64>() * spec.dtype.size() as u64,
+                    chunk_elements
+                        .checked_mul(u64::from(element_size_u32))
+                        .ok_or_else(|| Error::InvalidFormat("chunk size overflow".into()))?,
                     "chunk size",
                 )?;
                 let fill_bytes = fill
                     .filter(|fill| matches!(fill.fill_time, 0 | 2))
                     .and_then(|fill| fill.value);
+                if fill_bytes.is_some_and(|value| value.len() != element_size_u32 as usize) {
+                    return Err(Error::InvalidFormat(
+                        "fill value size does not match dataset element size".into(),
+                    ));
+                }
                 let base = self.allocate_implicit_chunk_block(
                     spec.max_shape.unwrap_or(spec.shape),
                     chunk_dims,
@@ -5664,8 +5675,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         slot: Option<u64>,
         size: u64,
         align: u64,
-    ) -> u64 {
-        slot.unwrap_or_else(|| allocator.allocate(size, align))
+    ) -> Result<u64> {
+        match slot {
+            Some(addr) => Ok(addr),
+            None => allocator.try_allocate(size, align),
+        }
     }
 
     fn allocate_implicit_chunk_block(
@@ -5675,17 +5689,23 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         chunk_bytes: usize,
         fill: Option<&[u8]>,
     ) -> Result<u64> {
-        let slots: u64 = max_shape
+        let slots = max_shape
             .iter()
             .zip(chunk_dims)
-            .map(|(&m, &c)| m.div_ceil(c))
-            .product();
+            .try_fold(1u64, |acc, (&m, &c)| {
+                (c != 0)
+                    .then(|| m.div_ceil(c))
+                    .and_then(|n| acc.checked_mul(n))
+            })
+            .ok_or_else(|| Error::InvalidFormat("implicit chunk slot count overflow".into()))?;
         let total = slots
             .checked_mul(u64_from_usize_writer(chunk_bytes, "chunk size")?)
             .ok_or_else(|| Error::InvalidFormat("implicit chunk block size overflow".into()))?;
-        let addr = self.allocator.allocate(total, 1);
+        let addr = self.allocator.try_allocate(total, 1)?;
         let element = fill.map_or(1, <[u8]>::len).max(1);
-        let mut block = vec![0u8; (1 << 16) / element * element];
+        // At least one element per write, or elements over 64 KiB would make
+        // an empty block and the loop below would never advance.
+        let mut block = vec![0u8; ((1 << 16) / element).max(1) * element];
         fill_chunk_padding(&mut block, fill);
         let mut written = 0u64;
         while written < total {
@@ -5781,14 +5801,14 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )?
         };
 
-        let header_addr = self.allocator.allocate(
+        let header_addr = self.allocator.try_allocate(
             u64_from_usize_writer(header_len, "fixed-array chunk header size")?,
             8,
-        );
-        let data_block_addr = self.allocator.allocate(
+        )?;
+        let data_block_addr = self.allocator.try_allocate(
             u64_from_usize_writer(data_block_len, "fixed-array chunk data block size")?,
             8,
-        );
+        )?;
 
         let mut data_block = Vec::with_capacity(data_block_len);
         data_block.extend_from_slice(b"FADB");
@@ -5963,13 +5983,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let dblock_prefix = metadata_prefix + sa + arr_off_size;
         let page_size = page_nelmts * raw + 4;
 
-        let header_addr = self.allocator.allocate(
+        let header_addr = self.allocator.try_allocate(
             u64_from_usize_writer(
                 metadata_prefix + 6 + 6 * usize::from(self.sizeof_size) + sa,
                 "extensible-array header size",
             )?,
             8,
-        );
+        )?;
         let mut stats_nsuper = 0u64;
         let mut stats_super_size = 0u64;
         let mut stats_ndata = 0u64;
@@ -6035,10 +6055,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 0
             };
             let dblock_size = dblock_prefix + dblk_nelmts * raw + npages * 4;
-            let dblock_addr = self.allocator.allocate(
+            let dblock_addr = self.allocator.try_allocate(
                 u64_from_usize_writer(dblock_size, "extensible-array data block size")?,
                 8,
-            );
+            )?;
             let mut prefix = Vec::with_capacity(dblock_prefix + dblk_nelmts * raw);
             prefix.extend_from_slice(b"EADB");
             prefix.push(0);
@@ -6097,10 +6117,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         for (u, (dblk_addrs, page_init)) in sblocks {
             let (ndblks, _, sstart, _) = sblk_info[u];
             let sblock_size = metadata_prefix + sa + arr_off_size + page_init.len() + ndblks * sa;
-            let sblock_addr = self.allocator.allocate(
+            let sblock_addr = self.allocator.try_allocate(
                 u64_from_usize_writer(sblock_size, "extensible-array super block size")?,
                 8,
-            );
+            )?;
             let mut sblock = Vec::with_capacity(sblock_size);
             sblock.extend_from_slice(b"EASB");
             sblock.push(0);
@@ -6127,10 +6147,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         // Index block (H5EA__cache_iblock_serialize).
         let iblock_size =
             metadata_prefix + sa + idx_blk_elmts * raw + (ndblk_addrs + nsblk_addrs) * sa;
-        let iblock_addr = self.allocator.allocate(
+        let iblock_addr = self.allocator.try_allocate(
             u64_from_usize_writer(iblock_size, "extensible-array index block size")?,
             8,
-        );
+        )?;
         let mut iblock = Vec::with_capacity(iblock_size);
         iblock.extend_from_slice(b"EAIB");
         iblock.push(0);
@@ -6274,14 +6294,14 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )));
         }
         let heap_header_len = self.minimal_fractal_heap_header_len()?;
-        let heap_addr = self.allocator.allocate(
+        let heap_addr = self.allocator.try_allocate(
             u64_from_usize_writer(heap_header_len, "fractal heap header length")?,
             8,
-        );
-        let direct_addr = self.allocator.allocate(
+        )?;
+        let direct_addr = self.allocator.try_allocate(
             u64_from_usize_writer(block_size, "fractal heap direct block size")?,
             8,
-        );
+        )?;
 
         let mut direct = self.begin_managed_direct_block(heap_addr, 0, block_size, offset_bytes)?;
 
@@ -6383,15 +6403,15 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let filter_pipeline = encode_managed_heap_filter_pipeline()?;
         let heap_header_len =
             self.minimal_fractal_heap_header_len_with_filter(filter_pipeline.len())?;
-        let heap_addr = self.allocator.allocate(
+        let heap_addr = self.allocator.try_allocate(
             u64_from_usize_writer(heap_header_len, "fractal heap header length")?,
             8,
-        );
+        )?;
         let indirect_len = self.managed_indirect_block_len(1, true)?;
-        let indirect_addr = self.allocator.allocate(
+        let indirect_addr = self.allocator.try_allocate(
             u64_from_usize_writer(indirect_len, "fractal heap indirect block length")?,
             8,
-        );
+        )?;
 
         let mut child_entries = Vec::with_capacity(width);
         let mut heap_ids = vec![Vec::new(); payloads.len()];
@@ -6431,10 +6451,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             }
             self.finish_managed_direct_block(&mut direct, block_size, offset_bytes)?;
             let filtered = encode_filtered_managed_heap_direct_block(&direct)?;
-            let block_addr = self.allocator.allocate(
+            let block_addr = self.allocator.try_allocate(
                 u64_from_usize_writer(filtered.len(), "filtered fractal heap direct block size")?,
                 8,
-            );
+            )?;
             child_entries.push(ManagedHeapIndirectEntry {
                 addr: block_addr,
                 filtered_size: u64_from_usize_writer(
@@ -6809,10 +6829,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         append_encoded_size(&mut header, record_count, self.sizeof_size)?;
         let checksum = checksum_metadata(&header);
         header.extend_from_slice(&checksum.to_le_bytes());
-        let header_addr = self.allocator.allocate(
+        let header_addr = self.allocator.try_allocate(
             u64_from_usize_writer(header.len(), "dense B-tree header size")?,
             8,
-        );
+        )?;
         self.write_at(header_addr, &header)?;
         Ok(header_addr)
     }
@@ -6942,10 +6962,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let leaf_checksum = checksum_metadata(&leaf);
         leaf.extend_from_slice(&leaf_checksum.to_le_bytes());
         leaf.resize(node_size, 0);
-        let leaf_addr = self.allocator.allocate(
+        let leaf_addr = self.allocator.try_allocate(
             u64_from_usize_writer(leaf.len(), "dense B-tree leaf size")?,
             8,
-        );
+        )?;
         self.write_at(leaf_addr, &leaf)?;
         Ok(leaf_addr)
     }
@@ -7029,10 +7049,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let checksum = checksum_metadata(&node);
         node.extend_from_slice(&checksum.to_le_bytes());
         node.resize(node_size, 0);
-        let node_addr = self.allocator.allocate(
+        let node_addr = self.allocator.try_allocate(
             u64_from_usize_writer(node.len(), "dense B-tree internal size")?,
             8,
-        );
+        )?;
         self.write_at(node_addr, &node)?;
         Ok(node_addr)
     }
@@ -7258,10 +7278,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
         let shared_table_addr = if self.should_write_shared_message_info() {
             let table = self.encode_shared_message_table()?;
-            let table_addr = self.allocator.allocate(
+            let table_addr = self.allocator.try_allocate(
                 u64_from_usize_writer(table.len(), "shared-message table size")?,
                 8,
-            );
+            )?;
             self.write_at(table_addr, &table)?;
             Some(table_addr)
         } else {

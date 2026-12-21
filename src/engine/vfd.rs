@@ -411,7 +411,14 @@ impl LocalFileDriver {
     pub fn core_set_eoa(&mut self, eoa: u64) {
         self.eoa = eoa;
         if let Ok(eoa) = usize::try_from(eoa) {
-            if self.core_image.len() < eoa {
+            // Grow only if the memory is available; a failed reservation
+            // leaves the image to grow on write, which reports the error.
+            if self.core_image.len() < eoa
+                && self
+                    .core_image
+                    .try_reserve(eoa - self.core_image.len())
+                    .is_ok()
+            {
                 self.core_image.resize(eoa, 0);
             }
         }
@@ -497,14 +504,19 @@ impl LocalFileDriver {
     pub fn free(&mut self, _addr: u64, _size: u64) {}
 
     /// VFD: try to extend the file by `extra` bytes.
+    /// Only a block ending exactly at the EOA can be extended
+    /// (`H5FD_try_extend`); extending one in the middle would overlap the
+    /// blocks after it.
     pub fn try_extend(&mut self, addr: u64, old_size: u64, extra: u64) -> Result<bool> {
-        let end = addr
+        let block_end = addr
             .checked_add(old_size)
-            .and_then(|v| v.checked_add(extra))
             .ok_or_else(|| Error::InvalidFormat("VFD extension overflow".into()))?;
-        if end > self.eoa {
-            self.eoa = end;
+        if block_end != self.eoa {
+            return Ok(false);
         }
+        self.eoa = block_end
+            .checked_add(extra)
+            .ok_or_else(|| Error::InvalidFormat("VFD extension overflow".into()))?;
         Ok(true)
     }
 
@@ -603,6 +615,12 @@ impl LocalFileDriver {
             let end_usize = usize::try_from(end)
                 .map_err(|_| Error::InvalidFormat("core VFD write end too large".into()))?;
             if self.core_image.len() < end_usize {
+                // Fail like libhdf5's realloc instead of aborting on OOM.
+                self.core_image
+                    .try_reserve(end_usize - self.core_image.len())
+                    .map_err(|err| {
+                        Error::InvalidFormat(format!("core VFD image allocation failed: {err}"))
+                    })?;
                 self.core_image.resize(end_usize, 0);
             }
             self.core_image[start..end_usize].copy_from_slice(data);

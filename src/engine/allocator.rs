@@ -29,6 +29,24 @@ impl FileAllocator {
         offset
     }
 
+    /// Like `allocate`, but fail instead of wrapping when the aligned end of
+    /// the block would overflow the address space (a wrapped offset would
+    /// place later objects on top of earlier ones).
+    pub fn try_allocate(&mut self, size: u64, align: u64) -> crate::Result<u64> {
+        let overflow = || {
+            crate::Error::InvalidFormat("file space allocation overflows the address space".into())
+        };
+        let offset = if align > 1 {
+            self.next_offset
+                .checked_next_multiple_of(align)
+                .ok_or_else(overflow)?
+        } else {
+            self.next_offset
+        };
+        self.next_offset = offset.checked_add(size).ok_or_else(overflow)?;
+        Ok(offset)
+    }
+
     /// Get the current end-of-file position.
     pub fn eof(&self) -> u64 {
         self.next_offset

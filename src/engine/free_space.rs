@@ -635,21 +635,58 @@ impl FreeSpaceManager {
 
     /// Add a section of free space to the free list, merging adjacent sections.
     pub fn sect_add(&mut self, mut section: FreeSpaceSection) -> Result<()> {
+        self.check_no_overlap(&section)?;
         section = self.sect_try_merge(section)?;
         self.sections.insert(section.addr, section);
         self.dirty = true;
         Ok(())
     }
 
-    /// Try to extend a block using space from a section on the free list.
-    pub fn sect_try_extend(&mut self, addr: u64, amount: u64) -> Result<bool> {
-        if let Some(section) = self.sections.get_mut(&addr) {
-            Self::sect_increase(section, amount)?;
-            self.dirty = true;
-            Ok(true)
-        } else {
-            Ok(false)
+    /// Reject a section that duplicates or overlaps one already on the list.
+    /// Freeing space twice would otherwise let two allocations share bytes;
+    /// libhdf5 only catches this with debug assertions.
+    fn check_no_overlap(&self, section: &FreeSpaceSection) -> Result<()> {
+        let end = section.end()?;
+        if let Some((_, prev)) = self.sections.range(..=section.addr).next_back() {
+            if prev.end()? > section.addr {
+                return Err(Error::InvalidFormat(format!(
+                    "free-space section at {} overlaps existing section at {}",
+                    section.addr, prev.addr
+                )));
+            }
         }
+        if let Some((&next_addr, _)) = self.sections.range(section.addr..).next() {
+            if next_addr < end {
+                return Err(Error::InvalidFormat(format!(
+                    "free-space section at {} overlaps existing section at {next_addr}",
+                    section.addr
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Try to extend a block ending at `addr` by `amount` bytes, taking them
+    /// from a free section that starts at `addr`. Mirrors
+    /// `H5FS_sect_try_extend`: the section must hold at least `amount`
+    /// bytes; it is consumed or shrunk from the front.
+    pub fn sect_try_extend(&mut self, addr: u64, amount: u64) -> Result<bool> {
+        let Some(section) = self.sections.get(&addr) else {
+            return Ok(false);
+        };
+        if section.size < amount {
+            return Ok(false);
+        }
+        let mut section = self.sections.remove(&addr).expect("section was just found");
+        if section.size > amount {
+            section.addr = addr.checked_add(amount).ok_or_else(|| {
+                Error::InvalidFormat("free-space section address overflow".into())
+            })?;
+            section.size -= amount;
+            self.sections.insert(section.addr, section);
+        }
+        self.dirty = true;
+        Ok(true)
     }
 
     /// Attempt to merge a returned section with existing adjacent free space.
@@ -716,6 +753,46 @@ impl FreeSpaceManager {
         size: u64,
     ) -> Result<Option<FreeSpaceSection>> {
         self.sect_find_matching(size, |section| section.class == class)
+    }
+
+    /// Allocate `size` bytes aligned to `align` from a section of `class`.
+    /// Like libhdf5's aligned allocation (H5MF__sect_find with an alignment
+    /// fragment), the misaligned head and any unused tail stay on the list.
+    pub fn sect_find_aligned_by_class(
+        &mut self,
+        class: FreeSpaceClass,
+        size: u64,
+        align: u64,
+    ) -> Result<Option<FreeSpaceSection>> {
+        if align <= 1 {
+            return self.sect_find_by_class(class, size);
+        }
+        let aligned_start = |addr: u64| addr.checked_next_multiple_of(align);
+        let Some((&addr, _)) = self.sections.iter().find(|(_, section)| {
+            section.class == class
+                && aligned_start(section.addr)
+                    .and_then(|start| start.checked_add(size))
+                    .zip(section.end().ok())
+                    .is_some_and(|(alloc_end, section_end)| alloc_end <= section_end)
+        }) else {
+            return Ok(None);
+        };
+        let section = self.sections.remove(&addr).ok_or_else(|| {
+            Error::InvalidFormat(format!("free-space section {addr:#x} not found"))
+        })?;
+        let start = aligned_start(section.addr).expect("checked above");
+        let alloc_end = start + size;
+        let section_end = section.end()?;
+        if start > section.addr {
+            let head = FreeSpaceSection::new(section.addr, start - section.addr, class)?;
+            self.sections.insert(head.addr, head);
+        }
+        if section_end > alloc_end {
+            let tail = FreeSpaceSection::new(alloc_end, section_end - alloc_end, class)?;
+            self.sections.insert(tail.addr, tail);
+        }
+        self.dirty = true;
+        Ok(Some(FreeSpaceSection::new(start, size, class)?))
     }
 
     /// Borrow all sections managed by the free-space header in address order.
