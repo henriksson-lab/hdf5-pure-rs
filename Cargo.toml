@@ -26,6 +26,10 @@ lz4_flex = { version = "0.12", optional = true }
 hdf5-pure-rust-derive = { version = "0.3.5", path = "derive", optional = true }
 blosc2-pure-rs = { version = "0.2.5", optional = true }
 tracehash = { package = "tracehash-rs", version = "0.1", optional = true }
+# Optional digital signature verification for plugins (upstream 86bdc78365),
+# behind the off-by-default `plugin-signatures` feature.
+rsa = { version = "0.9", optional = true, default-features = false, features = ["std", "pem", "sha2"] }
+sha2 = { version = "0.10", optional = true }
 
 [features]
 default = ["derive"]
@@ -33,6 +37,7 @@ derive = ["dep:hdf5-pure-rust-derive"]
 blosc = ["dep:blosc2-pure-rs"]
 lz4 = ["dep:lz4_flex"]
 tracehash = ["dep:tracehash"]
+plugin-signatures = ["dep:rsa", "dep:sha2"]
 
 [[bench]]
 name = "benchmark"

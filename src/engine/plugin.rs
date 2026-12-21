@@ -119,6 +119,8 @@ pub fn H5PL_init() -> PluginRegistry {
 
 #[allow(non_snake_case)]
 pub fn H5PL_term_package(registry: &mut PluginRegistry) {
+    #[cfg(feature = "plugin-signatures")]
+    crate::engine::plugin_signature::H5PL__cleanup_signature_resources();
     H5PL__close_plugin_cache(&mut registry.cache);
     H5PL__close_path_table(&mut registry.paths);
     registry.open_plugins.clear();
@@ -185,6 +187,16 @@ pub fn H5PLget_plugin_info() -> Result<()> {
 
 #[allow(non_snake_case)]
 pub fn H5PL__open(registry: &mut PluginRegistry, name: &str) -> Result<()> {
+    // With signature verification enabled every plugin must carry a valid
+    // signature before it is opened (upstream 86bdc78365).
+    #[cfg(feature = "plugin-signatures")]
+    crate::engine::plugin_signature::H5PL__verify_signature_appended(Path::new(name)).map_err(
+        |err| {
+            Error::InvalidFormat(format!(
+                "plugin signature verification failed for: {name}: {err}"
+            ))
+        },
+    )?;
     load_cached_plugin(registry, name)
 }
 

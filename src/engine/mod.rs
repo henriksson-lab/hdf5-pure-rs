@@ -15,6 +15,8 @@ pub mod object_api;
 pub mod object_tracker;
 pub mod page_buffer;
 pub mod plugin;
+#[cfg(feature = "plugin-signatures")]
+pub mod plugin_signature;
 pub mod property;
 pub mod ref_string;
 pub mod reference;

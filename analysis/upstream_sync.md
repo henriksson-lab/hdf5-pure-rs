@@ -17,7 +17,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 4606f0e770 | 2026-04-30 | Address problem links (#6387) | - | N/A | no src/: .github, docs | |
 | 4fbe22a896 | 2026-05-01 | ci: remove EOL OS versions from workflows (#6388) | - | N/A | no src/: .github | |
 | 6e6273e573 | 2026-05-02 | Bump the github-actions group with 13 updates (#6393) | - | N/A | no src/: .github | |
-| 86bdc78365 | 2026-05-06 | ✨[Feature] Digital Signature Verification for HDF5 Plugins (#6198) | B9 | todo |  | |
+| 86bdc78365 | 2026-05-06 | ✨[Feature] Digital Signature Verification for HDF5 Plugins (#6198) | B9 | ported | engine/plugin_signature.rs behind the off-by-default `plugin-signatures` feature (rsa + sha2 crates); H5PL__open verifies when enabled; h5sign tool and CMake/CI not ported; tests/plugin_signature_test.rs signs with the openssl CLI | |
 | b33b9bff3f | 2026-05-06 | ci: skip signed-plugins workflow for doc-only changes (#6398) | - | N/A | no src/: .github | |
 | efe6bd838b | 2026-05-07 | Add HDF5 filter plugins testing badge (#6397) | - | N/A | no src/: README.md | |
 | 72b352bd7f | 2026-05-08 | fix: zlib-ng build error on mingw (#6402) | B3 | N/A | zlib-ng build fix on mingw | |
