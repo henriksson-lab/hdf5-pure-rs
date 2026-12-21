@@ -234,6 +234,11 @@ impl VirtualSourceCache {
     ) -> Result<VirtualSourceData<'_>> {
         let index = self.source_index(file_path, mapping, access)?;
         let entry = &mut self.entries[index];
+        Dataset::check_virtual_source_selection(
+            &mapping.source_select,
+            &entry.info.dataspace.dims,
+            &mapping.dataset_name,
+        )?;
         let chunked = entry.info.layout.layout_class == LayoutClass::Chunked;
         let nested = entry.info.layout.layout_class == LayoutClass::Virtual;
         let external = entry.info.layout.layout_class == LayoutClass::Contiguous
@@ -380,13 +385,33 @@ impl VirtualSourceCache {
         } else {
             None
         };
+        Dataset::check_virtual_source_rank(
+            &mapping.source_select,
+            &entry.info.dataspace.dims,
+            &mapping.dataset_name,
+        )?;
         let points = Dataset::virtual_selection_points_at(
             &mapping.source_select,
             extent.as_deref().unwrap_or(&dims),
             ordinals,
         )?;
+        // H5D__virtual_check_source_bounds on the projected selection.
+        if points.iter().any(|point| {
+            point
+                .iter()
+                .zip(&entry.info.dataspace.dims)
+                .any(|(&coord, &dim)| coord >= dim)
+        }) {
+            return Err(virtual_source_outside_extent(&mapping.dataset_name));
+        }
         Ok((entry, points))
     }
+}
+
+fn virtual_source_outside_extent(dataset_name: &str) -> Error {
+    Error::InvalidFormat(format!(
+        "virtual dataset mapping selects elements outside the extent of source dataset '{dataset_name}'"
+    ))
 }
 
 fn virtual_selection_size_mismatch() -> Error {
@@ -3049,6 +3074,67 @@ impl Dataset {
             }
             if cursor.advance() {
                 cursors.push(Reverse(cursor));
+            }
+        }
+        Ok(())
+    }
+
+    /// `H5D__virtual_open_source_dset` (upstream 7d3f2397e2): a hyperslab or
+    /// point source selection carries its own rank, which must match the
+    /// source dataset's. An "all" selection fits any rank.
+    fn check_virtual_source_rank(
+        selection: &VirtualSelection,
+        source_dims: &[u64],
+        dataset_name: &str,
+    ) -> Result<()> {
+        let rank = match selection {
+            VirtualSelection::All => return Ok(()),
+            VirtualSelection::Regular(hyperslab) => hyperslab.start.len(),
+            VirtualSelection::Irregular(blocks) => match blocks.first() {
+                Some(block) => block.start.len(),
+                None => return Ok(()),
+            },
+            VirtualSelection::Points(points) => match points.first() {
+                Some(point) => point.len(),
+                None => return Ok(()),
+            },
+        };
+        if rank != source_dims.len() {
+            return Err(Error::InvalidFormat(format!(
+                "rank of source selection doesn't match rank of source dataset '{dataset_name}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `H5D__virtual_check_source_bounds` (upstream 7d3f2397e2): before a
+    /// source is read, its selection must lie within the source dataset's
+    /// current extent. Unlimited selection axes are clipped to the source
+    /// extent and so cannot exceed it; an empty selection is not checked.
+    fn check_virtual_source_selection(
+        selection: &VirtualSelection,
+        source_dims: &[u64],
+        dataset_name: &str,
+    ) -> Result<()> {
+        Self::check_virtual_source_rank(selection, source_dims, dataset_name)?;
+        let empty = match selection {
+            VirtualSelection::All => return Ok(()),
+            VirtualSelection::Regular(hyperslab) => hyperslab
+                .count
+                .iter()
+                .chain(&hyperslab.block)
+                .any(|&n| n == 0),
+            VirtualSelection::Irregular(blocks) => blocks.is_empty(),
+            VirtualSelection::Points(points) => points.is_empty(),
+        };
+        if empty {
+            return Ok(());
+        }
+        for (axis, &dim) in source_dims.iter().enumerate() {
+            if let Some(end) = Self::virtual_mapping_declared_output_extent(selection, axis)? {
+                if end > dim {
+                    return Err(virtual_source_outside_extent(dataset_name));
+                }
             }
         }
         Ok(())

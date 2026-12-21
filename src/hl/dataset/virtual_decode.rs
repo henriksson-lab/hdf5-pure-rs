@@ -5,7 +5,6 @@ use super::virtual_dataset::{
 };
 use super::{read_le_u32_at, read_le_uint_at, read_u8_at, usize_from_u64, Dataset};
 
-const MAX_VDS_MAPPINGS: usize = 65_536;
 const MAX_VDS_SELECTION_RANK: usize = 32;
 
 struct VirtualHyperslabHeader {
@@ -40,15 +39,22 @@ impl Dataset {
                 "virtual dataset heap encoding version {version}"
             )));
         }
-        let count = usize_from_u64(
-            read_le_uint_at(heap_data, &mut pos, sizeof_size)?,
-            "virtual dataset mapping count",
-        )?;
-        if count > MAX_VDS_MAPPINGS {
-            return Err(Error::InvalidFormat(format!(
-                "virtual dataset mapping count {count} exceeds supported maximum {MAX_VDS_MAPPINGS}"
-            )));
+        // H5D__virtual_load_layout (upstream 6bde345760): validate the entry
+        // count before allocating; every mapping takes at least one byte of
+        // the global heap block.
+        let count = read_le_uint_at(heap_data, &mut pos, sizeof_size)?;
+        let max_alloc = (usize::MAX / std::mem::size_of::<VirtualMapping>()) as u64;
+        if count > max_alloc {
+            return Err(Error::InvalidFormat(
+                "virtual dataset mapping count overflows allocation size".into(),
+            ));
         }
+        if count > heap_data.len() as u64 {
+            return Err(Error::InvalidFormat(
+                "virtual dataset mapping count exceeds global heap block size".into(),
+            ));
+        }
+        let count = usize_from_u64(count, "virtual dataset mapping count")?;
         let mut mappings = Vec::with_capacity(count);
 
         for _ in 0..count {

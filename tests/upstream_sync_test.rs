@@ -50,3 +50,40 @@ fn vlen_fill_value_for_unwritten_chunks() {
         ["a", "b", "c", "d", "e", "fill", "fill", "fill", "fill", "fill"]
     );
 }
+
+/// Upstream 7d3f2397e2: a VDS mapping whose source selection lies outside
+/// the source dataset's extent, or has a different rank, fails with an error
+/// naming the source dataset (libhdf5 1.14.x read wrong elements or crashed).
+#[test]
+fn vds_source_selection_checked_against_source_extent_and_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let vds = dir.path().join("vds.h5");
+    if !h5py_write(
+        &vds,
+        "import os\n\
+         src = os.path.join(os.path.dirname(path), 'vsrc.h5')\n\
+         with h5py.File(src, 'w') as f:\n\
+         \x20   f['small'] = np.arange(5, dtype=np.int32)\n\
+         \x20   f['twod'] = np.arange(10, dtype=np.int32).reshape(2, 5)\n\
+         with h5py.File(path, 'w') as f:\n\
+         \x20   for name, source in [('oob', 'small'), ('rank', 'twod')]:\n\
+         \x20       lay = h5py.VirtualLayout(shape=(10,), dtype=np.int32)\n\
+         \x20       lay[0:10] = h5py.VirtualSource('vsrc.h5', source, shape=(10,))[0:10]\n\
+         \x20       f.create_virtual_dataset(name, lay, fillvalue=-1)",
+    ) {
+        return;
+    }
+    let file = File::open(&vds).unwrap();
+    let err = file.dataset("oob").unwrap().read::<i32>().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("outside the extent of source dataset 'small'"),
+        "{err}"
+    );
+    let err = file.dataset("rank").unwrap().read::<i32>().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("rank of source selection doesn't match rank of source dataset 'twod'"),
+        "{err}"
+    );
+}

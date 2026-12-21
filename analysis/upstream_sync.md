@@ -287,14 +287,14 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 6c4e4ff1d3 | 2026-12-09 | Add building of ARM64 Linux binary (#6911) | - | N/A | no src/: .github, CMakePresets.json, release_docs | |
 | af1c1ad2a9 | 2026-12-09 | Fix Doxygen setup on Windows by installing unzip (#6961) | - | N/A | no src/: .github | |
 | 0714529e0a | 2026-12-10 | Add an AI tool use policy to CONTRIBUTING.md (#6806) | - | N/A | no src/: .github, CONTRIBUTING.md | |
-| 7d3f2397e2 | 2026-12-14 | Check VDS source selections against the source dataset's extent (#6936) | B4 | todo |  | |
+| 7d3f2397e2 | 2026-12-14 | Check VDS source selections against the source dataset's extent (#6936) | B4 | ported | check_virtual_source_rank / check_virtual_source_selection on source read and projection (hl/dataset/virtual_dataset.rs); nested-VDS out-of-extent reads now fail like libhdf5; regression test in tests/upstream_sync_test.rs | |
 | 76cccacb2d | 2026-12-16 | Free allocated point list on failure in H5S_select_elements() (#6970) | B1 | N/A | memory leak on failure path; Rust frees by ownership | |
 | 1a319c511a | 2026-12-16 | Close file free space manager on error in H5MF_get_free_sections (#6959) | B6 | todo |  | |
 | 74a794c230 | 2026-12-16 | Remove All Graphviz Installs from Workflows (#6990) | - | N/A | no src/: .github | |
 | 68c1cd072f | 2026-12-16 | Track major, minor and patch releases in the README progress badges (#6992) | - | N/A | no src/: .github, README.md | |
 | 26c0c87455 | 2026-12-17 | Fix propagation of library-private compile definitions (#6983) | - | N/A | CMake | |
 | 0d635ea8d9 | 2026-12-17 | fix(examples): remove unused start/count in ph5_subfiling.c (#6988) | - | N/A | no src/: HDF5Examples | |
-| 6bde345760 | 2026-12-17 | Check for overflow in VDS mapping count (#6947) | B4 | todo |  | |
+| 6bde345760 | 2026-12-17 | Check for overflow in VDS mapping count (#6947) | B4 | ported | mapping count bounded by allocation size and heap block size (replaces Rust's fixed 65,536 cap); H5Pdcpl decode leak fix N/A | |
 | eafe22ba40 | 2026-12-17 | Update nvhpc version to 26.11. (#6996) | - | N/A | no src/: .github | |
 | 270a425954 | 2026-12-18 | Fix h5_using_native_vol() and restore missing testing (#6966) | B2 | N/A | H5D__chunk_construct: debug-only assertion change for already out-of-bounds layout versions | |
 | e31c05781f | 2026-12-20 | Upgrade doxygen setup to fix link checker action (#7006) | - | N/A | no src/: .github | |

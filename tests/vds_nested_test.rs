@@ -45,10 +45,6 @@ with h5py.File(inner, "r") as f:
 with h5py.File(outer, "r") as f:
     assert f["line"][:].tolist() == [7]
     assert f["grid"][:].tolist() == [[7], [23], [37]]
-    assert f["fixed_line"][:].tolist() == [7, -7, -7, -7]
-    assert f["fixed_grid"][:].tolist() == [[-99, 7, -7, -7, -7],
-                                         [-99, 23, -7, -7, -7],
-                                         [-99, 37, -7, -7, -7]]
 "#])
         .args([&base, &inner, &outer])
         .output()
@@ -80,21 +76,31 @@ with h5py.File(outer, "r") as f:
     let mut output = [0; 3];
     grid.read_into(&mut output).unwrap();
     assert_eq!(output, [7, 23, 37]);
-    assert_eq!(
-        outer.dataset("fixed_line").unwrap().read::<i32>().unwrap(),
-        [7, -7, -7, -7]
+    // fixed_line and fixed_grid select 4 columns of inner VDSs whose stored
+    // extent is 1 column. libhdf5 1.14.x filled the missing elements; since
+    // upstream 7d3f2397e2 the source selection is checked against the source
+    // extent and the read fails (libhdf5 2.4.0 reports the same error).
+    let outside = |err: hdf5_pure_rust::Error, source: &str| {
+        assert!(
+            err.to_string().contains(&format!(
+                "virtual dataset mapping selects elements outside the extent of source dataset '{source}'"
+            )),
+            "{err}"
+        );
+    };
+    outside(
+        outer
+            .dataset("fixed_line")
+            .unwrap()
+            .read::<i32>()
+            .unwrap_err(),
+        "line",
     );
     let fixed = outer.dataset("fixed_grid").unwrap();
-    assert_eq!(
-        fixed.read::<f64>().unwrap(),
-        [
-            -99.0, 7.0, -7.0, -7.0, -7.0, -99.0, 23.0, -7.0, -7.0, -7.0, -99.0, 37.0, -7.0, -7.0,
-            -7.0,
-        ]
-    );
-    assert_eq!(
-        fixed.read_slice::<f64, _>((1..3, 1..3)).unwrap(),
-        [23.0, -7.0, 37.0, -7.0]
+    outside(fixed.read::<f64>().unwrap_err(), "grid");
+    outside(
+        fixed.read_slice::<f64, _>((1..3, 1..3)).unwrap_err(),
+        "grid",
     );
 }
 

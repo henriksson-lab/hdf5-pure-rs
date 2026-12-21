@@ -308,6 +308,27 @@ fn virtual_mapping_rejects_unknown_flags() {
     assert!(err.to_string().contains("mapping flags"));
 }
 
+// Upstream 6bde345760: the mapping count is bounded by the heap block size
+// (and the allocation size), not by a fixed maximum.
+#[test]
+fn virtual_mapping_count_is_bounded_by_heap_block() {
+    let mut encoded = Vec::new();
+    encoded.push(1); // VDS heap encoding version
+    le_u64(1000, &mut encoded); // mapping count larger than the block
+    let err = Dataset::decode_virtual_mappings(&encoded, 8).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("virtual dataset mapping count exceeds global heap block size"));
+
+    let mut encoded = Vec::new();
+    encoded.push(1);
+    le_u64(u64::MAX, &mut encoded);
+    let err = Dataset::decode_virtual_mappings(&encoded, 8).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("virtual dataset mapping count overflows allocation size"));
+}
+
 #[test]
 fn virtual_mapping_rejects_conflicting_file_name_flags() {
     let mut encoded = Vec::new();
