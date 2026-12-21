@@ -1865,6 +1865,7 @@ pub fn H5O__layout_copy(layout: &LayoutObjectMessage) -> LayoutObjectMessage {
             .chunk_encoded_dims
             .as_ref()
             .map(|dims| dims.to_vec()),
+        chunk_enc_bytes_per_dim: layout.message.chunk_enc_bytes_per_dim,
         single_chunk_filtered_size: layout.message.single_chunk_filtered_size,
         single_chunk_filter_mask: layout.message.single_chunk_filter_mask,
         data_addr: layout.message.data_addr,

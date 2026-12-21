@@ -28,6 +28,7 @@ pub enum ChunkIndexType {
 
 struct DecodedV4ChunkPrelude {
     flags: u8,
+    enc_bytes_per_dim: u8,
     dims: Vec<u64>,
 }
 
@@ -54,6 +55,8 @@ pub struct DataLayoutMessage {
     pub chunk_flags: Option<u8>,
     /// For chunked (v4): encoded chunk dimensions.
     pub chunk_encoded_dims: Option<Vec<u64>>,
+    /// For chunked (v4): bytes used to encode each chunk dimension.
+    pub chunk_enc_bytes_per_dim: Option<u8>,
     /// For single chunk (v4): filtered chunk size.
     pub single_chunk_filtered_size: Option<u64>,
     /// For single chunk (v4): filter mask.
@@ -115,6 +118,32 @@ impl DataLayoutMessage {
                     "dimensionality of chunks doesn't match the dataspace".into(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// `H5D__chunk_set_sizes` check on open (upstream e124c36c55): the stored
+    /// per-dimension encoding width must be able to hold every chunk
+    /// dimension, with the trailing element-size dimension replaced by the
+    /// datatype size. Wider-than-necessary encodings are accepted.
+    pub fn validate_chunk_encoding_width(&self, datatype_size: u64) -> Result<()> {
+        let (Some(enc), Some(dims)) = (self.chunk_enc_bytes_per_dim, self.chunk_dims.as_ref())
+        else {
+            return Ok(());
+        };
+        let spatial = dims.len().saturating_sub(1);
+        let max_enc = dims[..spatial]
+            .iter()
+            .copied()
+            .chain(std::iter::once(datatype_size))
+            .map(chunk_dim_enc_bytes)
+            .max()
+            .unwrap_or(0);
+        if usize::from(enc) < max_enc {
+            return Err(Error::InvalidFormat(
+                "stored chunk dimension encoding length is insufficient to encode chunk dimensions"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -410,6 +439,7 @@ impl DataLayoutMessage {
         let dims = prelude.dims;
         validate_chunk_dims_positive(&dims, "data layout v4")?;
         result.chunk_encoded_dims = Some(dims.clone());
+        result.chunk_enc_bytes_per_dim = Some(prelude.enc_bytes_per_dim);
         result.chunk_dims = Some(dims);
         result.chunk_flags = Some(flags);
 
@@ -487,7 +517,13 @@ impl DataLayoutMessage {
                 "data layout v4 chunk dimensions",
             )?);
         }
-        Ok(DecodedV4ChunkPrelude { flags, dims })
+        Ok(DecodedV4ChunkPrelude {
+            flags,
+            enc_bytes_per_dim: u8::try_from(enc_bytes_per_dim).map_err(|_| {
+                Error::InvalidFormat("data layout v4 encoded dimension size is invalid".into())
+            })?,
+            dims,
+        })
     }
 
     fn decode_v4_chunk_index_type(data: &[u8], pos: &mut usize) -> Result<ChunkIndexType> {
@@ -635,6 +671,7 @@ impl DataLayoutMessage {
             chunk_element_size: None,
             chunk_flags: None,
             chunk_encoded_dims: None,
+            chunk_enc_bytes_per_dim: None,
             single_chunk_filtered_size: None,
             single_chunk_filter_mask: None,
             data_addr: None,
@@ -642,6 +679,16 @@ impl DataLayoutMessage {
             virtual_heap_index: None,
         }
     }
+}
+
+/// Bytes needed to encode a chunk dimension: `(H5VM_log2_gen(dim) + 8) / 8`.
+fn chunk_dim_enc_bytes(dim: u64) -> usize {
+    let log2 = if dim == 0 {
+        0
+    } else {
+        63 - dim.leading_zeros() as usize
+    };
+    (log2 + 8) / 8
 }
 
 fn decode_layout_class(layout_class_val: u8, allow_virtual: bool) -> Result<LayoutClass> {
@@ -865,5 +912,38 @@ mod tests {
                     .contains("dimensionality of chunks doesn't match the dataspace"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod enc_width_tests {
+    use super::*;
+
+    fn v4_implicit(enc: u8, dims: &[u64]) -> Vec<u8> {
+        let mut m = vec![4, 2, 0, u8::try_from(dims.len()).unwrap(), enc];
+        for &d in dims {
+            m.extend_from_slice(&d.to_le_bytes()[..usize::from(enc)]);
+        }
+        m.push(2);
+        m.extend_from_slice(&0x100u64.to_le_bytes());
+        m
+    }
+
+    // Upstream e124c36c55: wider-than-necessary encodings are readable; only
+    // an encoding too narrow for the dims (element size replaced by the
+    // datatype size) is rejected.
+    #[test]
+    fn chunk_encoding_width_must_only_be_sufficient() {
+        let wide = DataLayoutMessage::decode(&v4_implicit(4, &[10, 20, 8]), 8, 8).unwrap();
+        assert_eq!(wide.chunk_enc_bytes_per_dim, Some(4));
+        wide.validate_chunk_encoding_width(8).unwrap();
+        let narrow = DataLayoutMessage::decode(&v4_implicit(1, &[10, 20, 8]), 8, 8).unwrap();
+        narrow.validate_chunk_encoding_width(8).unwrap();
+        let err = narrow.validate_chunk_encoding_width(256).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("insufficient to encode chunk dimensions"));
+        assert_eq!(chunk_dim_enc_bytes(255), 1);
+        assert_eq!(chunk_dim_enc_bytes(256), 2);
     }
 }

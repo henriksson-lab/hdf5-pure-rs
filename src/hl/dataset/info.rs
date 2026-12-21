@@ -237,6 +237,9 @@ impl Dataset {
         if let (Some(layout), Some(dataspace)) = (layout.as_ref(), dataspace.as_ref()) {
             layout.validate_chunk_rank_against_dataspace(dataspace.dims.len())?;
         }
+        if let (Some(layout), Some(datatype)) = (layout.as_ref(), datatype.as_ref()) {
+            layout.validate_chunk_encoding_width(u64::from(datatype.size))?;
+        }
 
         if fill_value.is_none() {
             if let (Some(raw), Some(datatype)) = (old_fill_value_raw, datatype.as_ref()) {

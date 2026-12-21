@@ -13,7 +13,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | d7f7e81567 | 2026-04-26 | To match the values in Table 1 to those of the original pdf. (#6381) | - | N/A | no src/: docs | |
 | c478c6e35f | 2026-04-26 | Pin BLOSC2 git fetch to versioned tag (#6380) | - | N/A | no src/: config | |
 | f858615b70 | 2026-04-28 | Revert "Pin BLOSC2 git fetch to versioned tag (#6380)" (#6384) | - | N/A | no src/: config | |
-| d926e3cbd0 | 2026-04-29 | Various fixes to handling of chunk buffers (#6184) | B2 | todo |  | |
+| d926e3cbd0 | 2026-04-29 | Various fixes to handling of chunk buffers (#6184) | B2 | ported | already present: every chunk read passes expected_len and filters::validate_expected_len enforces exact unfiltered size; buffer-size bookkeeping (H5Z_pipeline buf_size, deflate buf_size, chunk copy bkg) N/A with Vec | |
 | 4606f0e770 | 2026-04-30 | Address problem links (#6387) | - | N/A | no src/: .github, docs | |
 | 4fbe22a896 | 2026-05-01 | ci: remove EOL OS versions from workflows (#6388) | - | N/A | no src/: .github | |
 | 6e6273e573 | 2026-05-02 | Bump the github-actions group with 13 updates (#6393) | - | N/A | no src/: .github | |
@@ -38,7 +38,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | a957dd480d | 2026-06-03 | Improve HDF5_BUILD_PARALLEL_TOOLS docs and MFU not-found message (#6428) | - | N/A | no src/: CMakeBuildOptions.cmake, config, docs | |
 | a3892b08aa | 2026-06-04 | ☀️  Fix memory safety vulnerabilities in high-level and VFD code (#6140) | B1 | N/A | stdio fclose order: RAII in Rust; native VOL asserts only | |
 | f3e380ce17 | 2026-06-04 | Add per-area review checklist action and restructure CODEOWNERS (#6418) | - | N/A | no src/: .github | |
-| e124c36c55 | 2026-06-05 | Allow reading of files with chunk dimensions encoded using more bytes than necessary | B2 | todo |  | |
+| e124c36c55 | 2026-06-05 | Allow reading of files with chunk dimensions encoded using more bytes than necessary | B2 | ported | DataLayoutMessage::chunk_enc_bytes_per_dim + validate_chunk_encoding_width (only too-narrow rejected) on dataset open; Rust never had the old exact-width rule | |
 | 4891139ebd | 2026-06-08 | Updated h5dump --xml (#6394) | - | N/A | public header docs | |
 | 64036c6d03 | 2026-06-09 | CI: use pull_request_target so review-checklist runs on fork PRs (#6435) | - | N/A | no src/: .github | |
 | 65fc219bc9 | 2026-06-11 | review-checklist: enforce one load-balanced reviewer and fix checklist display (#6439) | - | N/A | no src/: .github | |
@@ -89,20 +89,20 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 679a7c61ac | 2026-07-15 | Fix macos-26 workflow failure;  update nvhpc version to 26.5 (#6530) | - | N/A | no src/: .github | |
 | 1fc781961d | 2026-07-16 | Add change-request and manually-added-CODEOWNER lines to review checklist (#6528) | - | N/A | no src/: .github | |
 | 64c1d15db9 | 2026-07-17 | Fix for issue #6416 (#6533) | - | N/A | no src/: docs | |
-| 01b7084924 | 2026-07-17 | Avoid converting fill value from memory to file type when reading vlen data from a nonexistent chunk (#6529) | B2 | todo |  | |
+| 01b7084924 | 2026-07-17 | Avoid converting fill value from memory to file type when reading vlen data from a nonexistent chunk (#6529) | B2 | ported | already matches new behavior (Rust returns fill values for unwritten vlen chunks, read-only); regression test tests/upstream_sync_test.rs::vlen_fill_value_for_unwritten_chunks | |
 | abbb48b9cb | 2026-07-17 | Harden selection decoding (#6525) | B1 | ported | already present: VDS selection decoder rejects rank 0/>max and bounds-checks every read; region refs keep raw bytes; no on-disk selection serializer (writer has no VDS/region selections) | |
 | c509b0a084 | 2026-07-17 | Install the hdf5.tag file to the html directory (#6535) | - | N/A | no src/: docs | |
 | 92b098e061 | 2026-07-17 | UpUpdate VS version number in binary name msi-vs2026_cl-binary. (#6536) | - | N/A | no src/: .github | |
 | f8844a64c6 | 2026-07-20 | Fixes for issue #6391: (#6538) | - | N/A | no src/: docs | |
 | 4d666721f4 | 2026-07-20 | Fix INSTALL_CMAKE_DIR for GNU_DIRS and enable by default on Linux. (#6410) | - | N/A | no src/: HDF5Examples, config, docs | |
-| bc8f3cb38f | 2026-07-20 | Add a missing H5D__chunk_unlock() call in the failure case (#6526) | B2 | todo |  | |
+| bc8f3cb38f | 2026-07-20 | Add a missing H5D__chunk_unlock() call in the failure case (#6526) | B2 | N/A | missing chunk unlock on error paths; Rust chunk buffers are scoped | |
 | 5bcbe6c6d8 | 2026-07-20 | Add release-progress badges: Next/Latest Release, Medium/Low priority (#6537) | - | N/A | no src/: .github, README.md, release_docs | |
 | f868f8dee3 | 2026-07-21 | Publish hdf5.tag alongside the Doxygen HTML documentation (#6542) | - | N/A | no src/: .github, docs | |
 | bafc55cfb0 | 2026-07-21 | Enable error printing for internal data filters (#6539) | B3 | todo |  | |
 | 9eaec3e81a | 2026-07-21 | Fix JNI datatype ID leak in h5str_detect_vlen_str() (#6522) | - | N/A | no src/: java, release_docs | |
 | 8a48c7ced8 | 2026-07-21 | Fix NULL pointer access when H5A_operator2_t is NULL (#6541) | B5 | todo |  | |
 | 33eac87eea | 2026-07-21 | Correct miscellaneous mistakes (#6540) | - | N/A | no src/: java, release_docs | |
-| 400de1dc95 | 2026-07-21 | pre-size chunk buffer to avoid realloc fragmentation; fix nbit/scaleoffset no-op return values (#6389) | B2 | todo |  | |
+| 400de1dc95 | 2026-07-21 | pre-size chunk buffer to avoid realloc fragmentation; fix nbit/scaleoffset no-op return values (#6389) | B2 | N/A | buffer pre-sizing and nbytes-vs-buf_size return values are C buffer-capacity bookkeeping; Rust filters return exact-length Vecs | |
 | 1da455e53a | 2026-07-21 | Various improvement in documentation and a decoding function (#6383) | B1 | ported | superblock v0/v1 + v2/v3 address checks vs stored EOF (format/superblock.rs); onion/VM/H5Ppublic hunks are comments | |
 | 4b1ffa68a8 | 2026-07-21 | Updated develop branch version number to 2.3.0 (#6548) | B5 | todo |  | |
 | a70cf36a45 | 2026-07-23 | One more fix related to issue #6391 - version 1 shared message encoding. (#6557) | - | N/A | no src/: docs | |
@@ -159,7 +159,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | b3291056e0 | 2026-09-23 | Fix enum ASCII claim and compound Name copy-paste error in format spec (#6610) (#6680) | - | N/A | no src/: docs | |
 | 3e023fa22d | 2026-09-23 | Fix Group/Link Info Status wording and undocumented defaults (#6616) (#6681) | - | N/A | no src/: docs | |
 | 32022649cc | 2026-09-24 | Fix various issues in package configuration file (#6617) | - | N/A | build settings | |
-| 2854a25fb9 | 2026-09-25 | Fix compiler warning on passing uninitialized var as const ref (#6636) | B2 | todo |  | |
+| 2854a25fb9 | 2026-09-25 | Fix compiler warning on passing uninitialized var as const ref (#6636) | B2 | N/A | compiler warning (uninitialized const ref) | |
 | 328344eac1 | 2026-09-25 | Minor fix to comment in H5Dchunk.c (#6687) | - | N/A | comment | |
 | 530da2cef6 | 2026-09-25 | Fix deadlock in ROS3 VFD on Windows (#6654) | B10 | todo |  | |
 | 7e10fb0131 | 2026-09-25 | Add note about change to checked languages in package configuration file (#6689) | - | N/A | no src/: release_docs | |
@@ -188,7 +188,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 183c895ba1 | 2026-10-20 | Document that static library may need the threads library (#6752) | - | N/A | no src/: release_docs | |
 | 7e2c2967e7 | 2026-10-20 | Fixes heap buffer over-read in scale-offset decode (#6718) | B3 | todo |  | |
 | 07129ce4eb | 2026-10-21 | Validate metadata cache load sizes before allocation (#6506) | B1 | ported | explicit undefined-address and addr+size overflow errors in continuation decode (object_header/chunk.rs, engine H5O__cont_decode*); load-size-vs-EOA check already effectively present: reader bounds allocations by file size | |
-| 761c5e8726 | 2026-10-21 | Detect filtered chunk size overflow with small size of sizes (#6518) | B2 | todo |  | |
+| 761c5e8726 | 2026-10-21 | Detect filtered chunk size overflow with small size of sizes (#6518) | B2 | ported | already present: writer append_encoded_size rejects a filtered single-chunk size that does not fit sizeof_size; layout v5 not written by Rust | |
 | d3f4586b45 | 2026-10-21 | Implement thread-safe filters (#6710) | B8 | todo |  | |
 | cdb13c4de9 | 2026-10-21 | Bound filter header reads to the stored chunk length (#6585) | B3 | todo |  | |
 | fdacdf2244 | 2026-10-21 | Skip dsets missing-filter test for non-default-compatible VFDs (#6763) | - | N/A | no src/: test | |
@@ -218,7 +218,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 0926ec1991 | 2026-10-28 | Fix "Extra libraries" in libhdf5.settings and H5build_settings (#6795) | - | N/A | build settings | |
 | 8c72e1830c | 2026-10-29 | Pin setup-fortran to the commit that fixes apt-key removal on ubuntu-26.04 (#6818) | - | N/A | no src/: .github | |
 | 714c30701c | 2026-10-29 | Adds check for H5I_get_type() returned value (#6750) | B5 | todo |  | |
-| 4972bf133d | 2026-10-29 | Fix crashes when using variable-length data after closing another handle of the same dataset (#6722) | B2 | todo |  | |
+| 4972bf133d | 2026-10-29 | Fix crashes when using variable-length data after closing another handle of the same dataset (#6722) | B2 | N/A | repairs shared H5T file pointer across dataset handles; Rust datatypes hold no file handle | |
 | 31c25215b1 | 2026-10-29 | Ros3 endpoint from aws config (#6759) | B10 | todo |  | |
 | 6e3ced9fbe | 2026-10-29 | Add HDF5_ENABLE_THREADS cmake option (#6820) | - | N/A | no src/: CMakeBuildOptions.cmake, CMakeLists.txt, release_docs | |
 | 6533bcc0f6 | 2026-10-29 | Fix assertion failure checking number of filters in pipeline (#6660) | B3 | todo |  | |
@@ -296,5 +296,5 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 0d635ea8d9 | 2026-12-17 | fix(examples): remove unused start/count in ph5_subfiling.c (#6988) | - | N/A | no src/: HDF5Examples | |
 | 6bde345760 | 2026-12-17 | Check for overflow in VDS mapping count (#6947) | B4 | todo |  | |
 | eafe22ba40 | 2026-12-17 | Update nvhpc version to 26.11. (#6996) | - | N/A | no src/: .github | |
-| 270a425954 | 2026-12-18 | Fix h5_using_native_vol() and restore missing testing (#6966) | B2 | todo |  | |
+| 270a425954 | 2026-12-18 | Fix h5_using_native_vol() and restore missing testing (#6966) | B2 | N/A | H5D__chunk_construct: debug-only assertion change for already out-of-bounds layout versions | |
 | e31c05781f | 2026-12-20 | Upgrade doxygen setup to fix link checker action (#7006) | - | N/A | no src/: .github | |

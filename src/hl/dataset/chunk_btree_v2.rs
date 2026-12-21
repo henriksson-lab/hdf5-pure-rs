@@ -617,6 +617,7 @@ mod tests {
                 chunk_element_size: None,
                 chunk_flags: None,
                 chunk_encoded_dims: Some(chunk_dims.to_vec()),
+                chunk_enc_bytes_per_dim: None,
                 single_chunk_filtered_size: None,
                 single_chunk_filter_mask: None,
                 data_addr: None,
