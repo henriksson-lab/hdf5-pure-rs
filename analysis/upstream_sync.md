@@ -42,7 +42,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 4891139ebd | 2026-06-08 | Updated h5dump --xml (#6394) | - | N/A | public header docs | |
 | 64036c6d03 | 2026-06-09 | CI: use pull_request_target so review-checklist runs on fork PRs (#6435) | - | N/A | no src/: .github | |
 | 65fc219bc9 | 2026-06-11 | review-checklist: enforce one load-balanced reviewer and fix checklist display (#6439) | - | N/A | no src/: .github | |
-| 55d179733c | 2026-06-12 | Fix HTTP 403 errors in ROS3 VFD for object keys that need URI encoding (#6441) | B10 | todo |  | |
+| 55d179733c | 2026-06-12 | Fix HTTP 403 errors in ROS3 VFD for object keys that need URI encoding (#6441) | B10 | N/A | S3 request URI encoding in H5FDros3_s3comms.c; ROS3 driver I/O unsupported | |
 | 41ea347fb9 | 2026-06-12 | review-checklist: show non-CODEOWNER reviewer when no area owner is assigned (#6446) | - | N/A | no src/: .github | |
 | 90077ae8da | 2026-06-13 | Fix issues with MSVC and OneAPI CI due to VS 18 2026 (#6438) | - | N/A | no src/: .github | |
 | c30dae6682 | 2026-06-15 | CI: fix template injection in workflow_dispatch run: blocks (#6447) | - | N/A | no src/: .github | |
@@ -83,7 +83,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 50465b5f6a | 2026-07-13 | review-checklist: exempt a just-requested reviewer from avalanche pruning (#6524) | - | N/A | no src/: .github | |
 | 90916b69f3 | 2026-07-13 | Fix for issue #6360 (#6520) | - | N/A | no src/: docs | |
 | 2f4ac20aa7 | 2026-07-13 | Update outdated runner image version string in release binaries; pin images to match binaries  (#6523) | - | N/A | no src/: .github | |
-| 1325d30b21 | 2026-07-14 | ROS3 VFD block cache feature (#6478) | B10 | todo |  | |
+| 1325d30b21 | 2026-07-14 | ROS3 VFD block cache feature (#6478) | B10 | ported | FileAccess::set_fapl_ros3_block_caching / fapl_ros3_block_caching with upstream defaults and block-size clamp; the ROS3 block cache itself is driver I/O, which the Rust backend does not support | |
 | 20f0b9564b | 2026-07-14 | reject SOHM list message count exceeding list_max (#6499) | B1 | N/A | Rust reader never decodes SOHM list (SMLI) nodes | |
 | 6f70e3d276 | 2026-07-15 | validate free space section type during sinfo decode (#6476) | B1 | N/A | no on-disk FSSE section-info decoder in Rust | |
 | 679a7c61ac | 2026-07-15 | Fix macos-26 workflow failure;  update nvhpc version to 26.5 (#6530) | - | N/A | no src/: .github | |
@@ -129,8 +129,8 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | eeba6ab8a5 | 2026-08-11 | Minor correction to H5Tget_super failure checks in JNI helpers (#6599) | - | N/A | no src/: java | |
 | e4b6a96472 | 2026-08-13 | Remove abort on infinite loop during library close (#6532) | B7 | N/A | removes debug abort() on infinite close loop in H5_term_library; Rust H5_term_library has no close loop | |
 | 18de4b4a1b | 2026-08-14 | Fix for issue #6483: fix undefined and inconsistent dimension indexing the format spec. (#6604) | - | N/A | no src/: docs | |
-| 9dc6cd2f1f | 2026-08-14 | Check size returned from MPI_Type_size_x in MPI I/O VFD before using it (#6608) | B10 | todo |  | |
-| f8f0379c7c | 2026-08-14 | Fix value returned by H5Pget_fapl_ros3_block_caching() (#6602) | B10 | todo |  | |
+| 9dc6cd2f1f | 2026-08-14 | Check size returned from MPI_Type_size_x in MPI I/O VFD before using it (#6608) | B10 | N/A | MPI I/O VFD; MPI is intentionally unsupported | |
+| f8f0379c7c | 2026-08-14 | Fix value returned by H5Pget_fapl_ros3_block_caching() (#6602) | B10 | ported | getter returns the stored parameters (or the defaults), the fixed behaviour | |
 | 393410babb | 2026-08-19 | Fix issue #6605: (#6615) | - | N/A | no src/: docs | |
 | baf2733277 | 2026-08-19 | cmake remove noop policies (#6586) | - | N/A | no src/: CMakeLists.txt | |
 | 767ac04b21 | 2026-08-19 | Fix standalone example build issues (#6598) | - | N/A | no src/: HDF5Examples, release_docs | |
@@ -161,7 +161,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 32022649cc | 2026-09-24 | Fix various issues in package configuration file (#6617) | - | N/A | build settings | |
 | 2854a25fb9 | 2026-09-25 | Fix compiler warning on passing uninitialized var as const ref (#6636) | B2 | N/A | compiler warning (uninitialized const ref) | |
 | 328344eac1 | 2026-09-25 | Minor fix to comment in H5Dchunk.c (#6687) | - | N/A | comment | |
-| 530da2cef6 | 2026-09-25 | Fix deadlock in ROS3 VFD on Windows (#6654) | B10 | todo |  | |
+| 530da2cef6 | 2026-09-25 | Fix deadlock in ROS3 VFD on Windows (#6654) | B10 | N/A | Windows ROS3 curl deadlock; ROS3 driver I/O unsupported | |
 | 7e10fb0131 | 2026-09-25 | Add note about change to checked languages in package configuration file (#6689) | - | N/A | no src/: release_docs | |
 | a3cf1ea82c | 2026-09-25 | Fix CVE issues related to Nbit/Fletcher32 decode paths (#6497) | B3 | ported | already present: nbit rejects short/mismatched cd_values, zero size, size overflow, and bounds every parameter and stream read via slices; fletcher32 rejects short input | |
 | 33f5120a82 | 2026-09-29 | Update VS version for Windows ARM64 builds (#6688) | - | N/A | no src/: .github | |
@@ -219,7 +219,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 8c72e1830c | 2026-10-29 | Pin setup-fortran to the commit that fixes apt-key removal on ubuntu-26.04 (#6818) | - | N/A | no src/: .github | |
 | 714c30701c | 2026-10-29 | Adds check for H5I_get_type() returned value (#6750) | B5 | N/A | H5I_get_type() result checks at API entry; Rust uses typed handles, no hid_t lookup | |
 | 4972bf133d | 2026-10-29 | Fix crashes when using variable-length data after closing another handle of the same dataset (#6722) | B2 | N/A | repairs shared H5T file pointer across dataset handles; Rust datatypes hold no file handle | |
-| 31c25215b1 | 2026-10-29 | Ros3 endpoint from aws config (#6759) | B10 | todo |  | |
+| 31c25215b1 | 2026-10-29 | Ros3 endpoint from aws config (#6759) | B10 | N/A | ROS3 endpoint from AWS config files in s3comms; ROS3 driver I/O unsupported | |
 | 6e3ced9fbe | 2026-10-29 | Add HDF5_ENABLE_THREADS cmake option (#6820) | - | N/A | no src/: CMakeBuildOptions.cmake, CMakeLists.txt, release_docs | |
 | 6533bcc0f6 | 2026-10-29 | Fix assertion failure checking number of filters in pipeline (#6660) | B3 | N/A | debug assertion only (nused <= H5Z_MAX_NFILTERS); Rust decoder already allows exactly MAX_FILTERS | |
 | 74e92ff54a | 2026-10-30 | Build a Linux binary against glibc 2.28, and drop the .deb/.rpm files (#6811) | - | N/A | no src/: .github, CMakePresets.json, release_docs | |
@@ -273,7 +273,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 969b0d4879 | 2026-11-30 | Add updating the Linux packages to the release process (#6923) | - | N/A | no src/: release_docs | |
 | 2f119de9c2 | 2026-11-30 | build(deps): bump the github-actions group with 16 updates (#6833) | - | N/A | no src/: .github | |
 | 32ef22e1d2 | 2026-12-01 | bound v2 B-tree node record count to node capacity (#6707) | B1 | ported | already present: btree_v2.rs rejects internal/leaf/child record counts above node_info max_nrec | |
-| 869c149fd2 | 2026-11-30 | Fix uninitialized pointer read in H5Pget_fapl_ros3_token() (#6761) | B10 | todo |  | |
+| 869c149fd2 | 2026-11-30 | Fix uninitialized pointer read in H5Pget_fapl_ros3_token() (#6761) | B10 | already present | fapl_ros3 token/endpoint are Option<String>; an unset token cannot be read uninitialized | |
 | fc487559d2 | 2026-12-01 | fix(cmake): define H5_HAVE_DARWIN for iOS, tvOS, watchOS and visionOS (#6918) | - | N/A | no src/: config, release_docs | |
 | 818e0b5367 | 2026-12-01 | Update CHANGELOG.md (remove HDF5 2.3.0 entries) (#6922) | - | N/A | no src/: release_docs | |
 | 9040574a3e | 2026-12-02 | Fix and update GitHub Actions SHA pins (#6925) | - | N/A | no src/: .github | |

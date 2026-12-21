@@ -26,6 +26,7 @@ pub struct FileAccess {
     onion_config: Option<OnionHeader>,
     core_config: Option<CoreFileConfig>,
     ros3_config: Option<Ros3Config>,
+    ros3_block_caching: Option<Ros3BlockCaching>,
     userblock: u64,
     alignment: (u64, u64),
     cache: (usize, usize, usize, u64),
@@ -48,6 +49,20 @@ pub struct FileAccess {
     map_iterate_hints: Option<String>,
     object_flush_cb: bool,
 }
+
+/// ROS3 I/O block caching parameters (`H5FD_ros3_block_caching_params_t`,
+/// upstream 1325d30b21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ros3BlockCaching {
+    pub block_size: usize,
+    pub block_cache_size: usize,
+    pub lock_superblock: bool,
+}
+
+/// `HDF5_ROS3_VFD_DEFAULT_BLOCK_SIZE`: 16 MiB.
+pub const HDF5_ROS3_VFD_DEFAULT_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+/// `HDF5_ROS3_VFD_DEFAULT_BLOCK_CACHE_SIZE`: 128 MiB.
+pub const HDF5_ROS3_VFD_DEFAULT_BLOCK_CACHE_SIZE: usize = 128 * 1024 * 1024;
 
 /// File close degree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +123,7 @@ impl Default for FileAccess {
             onion_config: None,
             core_config: None,
             ros3_config: None,
+            ros3_block_caching: None,
             userblock: 0,
             alignment: (1, 1),
             cache: (0, 521, 1024 * 1024, 0.75f64.to_bits()),
@@ -743,6 +759,54 @@ impl FileAccess {
     /// ROS3 VFD configuration. Not active for the direct reader.
     pub fn fapl_ros3(&self) -> Option<&Ros3Config> {
         self.ros3_config.as_ref()
+    }
+
+    /// Set ROS3 I/O block caching parameters (`H5Pset_fapl_ros3_block_caching`).
+    /// The ROS3 driver must be selected. A block larger than the cache is
+    /// reduced to the cache size so the cache holds at least one block. The
+    /// parameters stay on the property list if another driver is selected
+    /// later. Not active for the direct reader.
+    pub fn set_fapl_ros3_block_caching(
+        &mut self,
+        block_size: usize,
+        block_cache_size: usize,
+        lock_superblock: bool,
+    ) -> crate::Result<()> {
+        if self.driver != "ros3" {
+            return Err(crate::Error::InvalidFormat(
+                "ROS3 driver is not set on FAPL".into(),
+            ));
+        }
+        let mut params = Ros3BlockCaching {
+            block_size,
+            block_cache_size,
+            lock_superblock,
+        };
+        if params.block_size != 0
+            && params.block_cache_size != 0
+            && params.block_size > params.block_cache_size
+        {
+            params.block_size = params.block_cache_size;
+        }
+        self.ros3_block_caching = Some(params);
+        Ok(())
+    }
+
+    /// ROS3 I/O block caching parameters (`H5Pget_fapl_ros3_block_caching`):
+    /// the values set on this property list, or the defaults (16 MiB blocks,
+    /// 128 MiB cache, superblock locked) when none were set. The ROS3 driver
+    /// must be selected.
+    pub fn fapl_ros3_block_caching(&self) -> crate::Result<Ros3BlockCaching> {
+        if self.driver != "ros3" {
+            return Err(crate::Error::InvalidFormat(
+                "ROS3 driver is not set on FAPL".into(),
+            ));
+        }
+        Ok(self.ros3_block_caching.unwrap_or(Ros3BlockCaching {
+            block_size: HDF5_ROS3_VFD_DEFAULT_BLOCK_SIZE,
+            block_cache_size: HDF5_ROS3_VFD_DEFAULT_BLOCK_CACHE_SIZE,
+            lock_superblock: true,
+        }))
     }
 
     /// ROS3 endpoint string. Not active for the direct reader.

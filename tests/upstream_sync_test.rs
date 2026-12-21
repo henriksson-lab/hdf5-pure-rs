@@ -112,3 +112,45 @@ fn small_negative_floats_convert_to_zero() {
         assert_eq!(values, [0, 0, -1, 0, 0], "{name}");
     }
 }
+
+/// Upstream 1325d30b21 and f8f0379c7c: ROS3 block caching FAPL parameters.
+#[test]
+fn ros3_block_caching_fapl_parameters() {
+    use hdf5_pure_rust::engine::vfd::Ros3Config;
+    use hdf5_pure_rust::hl::plist::file_access::{
+        FileAccess, Ros3BlockCaching, HDF5_ROS3_VFD_DEFAULT_BLOCK_CACHE_SIZE,
+        HDF5_ROS3_VFD_DEFAULT_BLOCK_SIZE,
+    };
+
+    let mut fapl = FileAccess::default();
+    assert!(fapl.set_fapl_ros3_block_caching(1, 2, false).is_err());
+    assert!(fapl.fapl_ros3_block_caching().is_err());
+
+    fapl.set_fapl_ros3(Ros3Config {
+        endpoint: None,
+        region: None,
+        token: None,
+    });
+    assert_eq!(
+        fapl.fapl_ros3_block_caching().unwrap(),
+        Ros3BlockCaching {
+            block_size: HDF5_ROS3_VFD_DEFAULT_BLOCK_SIZE,
+            block_cache_size: HDF5_ROS3_VFD_DEFAULT_BLOCK_CACHE_SIZE,
+            lock_superblock: true,
+        }
+    );
+
+    // A block larger than the cache is reduced to the cache size.
+    fapl.set_fapl_ros3_block_caching(4096, 1024, false).unwrap();
+    assert_eq!(
+        fapl.fapl_ros3_block_caching().unwrap(),
+        Ros3BlockCaching {
+            block_size: 1024,
+            block_cache_size: 1024,
+            lock_superblock: false,
+        }
+    );
+    // A zero size disables the adjustment.
+    fapl.set_fapl_ros3_block_caching(4096, 0, true).unwrap();
+    assert_eq!(fapl.fapl_ros3_block_caching().unwrap().block_size, 4096);
+}
