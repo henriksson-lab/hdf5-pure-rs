@@ -38,6 +38,41 @@ pub fn decompress_with_hint_into(
     Ok(())
 }
 
+/// Like `decompress_with_hint_into`, but fail once the decoded output would
+/// exceed `limit` bytes. libhdf5's deflate filter grows its buffer without
+/// bound, so a small zlib bomb could exhaust memory.
+pub(crate) fn decompress_bounded_into(
+    data: &[u8],
+    expected_len: usize,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut decoded = Vec::new();
+    decoded.try_reserve_exact(expected_len).map_err(|err| {
+        Error::InvalidFormat(format!(
+            "deflate decompression output allocation failed: {err}"
+        ))
+    })?;
+    let mut decoder = ZlibDecoder::new(data);
+    let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    (&mut decoder)
+        .take(take_limit)
+        .read_to_end(&mut decoded)
+        .map_err(|e| Error::InvalidFormat(format!("deflate decompression failed: {e}")))?;
+    if decoded.len() > limit {
+        return Err(Error::InvalidFormat(format!(
+            "deflate decompression output exceeds {limit} bytes"
+        )));
+    }
+    if decoder.total_in() != data.len() as u64 {
+        return Err(Error::InvalidFormat(
+            "deflate decompression left trailing input bytes".into(),
+        ));
+    }
+    out.extend_from_slice(&decoded);
+    Ok(())
+}
+
 /// Decompress deflate (zlib) compressed data into the provided output buffer
 /// and require the decoded size to match exactly.
 pub fn decompress_exact_into(data: &[u8], out: &mut [u8]) -> Result<()> {

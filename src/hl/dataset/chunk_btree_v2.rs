@@ -330,6 +330,7 @@ impl Dataset {
             {
                 return Ok(());
             }
+            reader.ensure_range_in_file(chunk.addr, chunk.read_size as u64, "v2 B-tree chunk")?;
             let mut payload = vec![0u8; chunk.read_size];
             reader.seek(chunk.addr)?;
             reader.read_bytes_into(&mut payload).map_err(|err| {
@@ -404,6 +405,8 @@ impl Dataset {
                 "failed to seek to v2-B-tree chunk address {addr}: {err}",
             ))
         })?;
+        reader.ensure_range_in_file(addr, read_size as u64, "v2 B-tree chunk")?;
+        reader.seek(addr)?;
         scratch.resize(read_size, 0);
         reader.read_bytes_into(scratch).map_err(|err| {
             Error::InvalidFormat(format!(

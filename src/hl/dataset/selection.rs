@@ -343,7 +343,10 @@ impl Dataset {
             .checked_mul(element_size)
             .ok_or_else(|| Error::InvalidFormat("total data size overflow".into()))?;
         if conversion.is_same_size_bytes() {
-            let mut values = Vec::<T>::with_capacity(total_elements_usize);
+            let mut values = Vec::<T>::new();
+            values
+                .try_reserve_exact(total_elements_usize)
+                .map_err(|err| Error::InvalidFormat(format!("dataset allocation failed: {err}")))?;
             let raw_out = crate::hl::types::initialized_spare_bytes(
                 &mut values.spare_capacity_mut()[..total_elements_usize],
             );

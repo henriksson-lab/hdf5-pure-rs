@@ -254,6 +254,15 @@ impl Dataset {
         let coordinate_count = point_count.checked_mul(rank).ok_or_else(|| {
             Error::InvalidFormat("virtual point selection coordinate count overflow".into())
         })?;
+        // Bound the count by the bytes actually present before reserving,
+        // as H5S__point_deserialize does.
+        Self::ensure_encoded_items_fit(
+            data,
+            *pos,
+            coordinate_count,
+            enc_size,
+            "virtual point selection",
+        )?;
         let mut points = Vec::with_capacity(point_count);
         for _ in 0..point_count {
             let mut point = Vec::with_capacity(rank);
@@ -264,6 +273,25 @@ impl Dataset {
         }
         debug_assert_eq!(coordinate_count, points.iter().map(Vec::len).sum::<usize>());
         Ok(VirtualSelection::Points(points))
+    }
+
+    /// Fail unless `count` values of `enc_size` bytes fit in `data` after
+    /// `pos`, so counts read from the file cannot drive huge allocations.
+    fn ensure_encoded_items_fit(
+        data: &[u8],
+        pos: usize,
+        count: usize,
+        enc_size: usize,
+        context: &str,
+    ) -> Result<()> {
+        let needed = count.checked_mul(enc_size);
+        let available = data.len().saturating_sub(pos);
+        if needed.is_none_or(|needed| needed > available) {
+            return Err(Error::InvalidFormat(format!(
+                "{context} count exceeds the encoded selection size"
+            )));
+        }
+        Ok(())
     }
 
     fn decode_virtual_point_enc_size(data: &[u8], pos: &mut usize, version: u32) -> Result<usize> {
@@ -384,6 +412,18 @@ impl Dataset {
         let block_count = usize_from_u64(
             read_le_uint_at(data, pos, enc_size)?,
             "virtual hyperslab block count",
+        )?;
+        // Each block is a start and an end coordinate per dimension.
+        let coordinate_count = block_count
+            .checked_mul(rank)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| Error::InvalidFormat("virtual hyperslab block count overflow".into()))?;
+        Self::ensure_encoded_items_fit(
+            data,
+            *pos,
+            coordinate_count,
+            enc_size,
+            "virtual hyperslab selection",
         )?;
         let mut blocks = Vec::with_capacity(block_count);
         for _ in 0..block_count {

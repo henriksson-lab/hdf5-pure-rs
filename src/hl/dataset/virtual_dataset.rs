@@ -3005,6 +3005,9 @@ impl Dataset {
             selection.block[dim]
         };
 
+        // Coordinates only grow with count_idx and block_idx (stride >= 1),
+        // so stop at the first one outside the extent instead of stepping
+        // through a possibly huge count/block one coordinate at a time.
         for count_idx in 0..count {
             let base = count_idx
                 .checked_mul(stride)
@@ -3012,14 +3015,18 @@ impl Dataset {
                 .ok_or_else(|| {
                     Error::InvalidFormat("virtual hyperslab coordinate overflow".into())
                 })?;
+            if base >= dims[dim] {
+                break;
+            }
             for block_idx in 0..block {
                 let coord = base.checked_add(block_idx).ok_or_else(|| {
                     Error::InvalidFormat("virtual hyperslab coordinate overflow".into())
                 })?;
-                if coord < dims[dim] {
-                    current[dim] = coord;
-                    Self::visit_regular_hyperslab_points(selection, dims, dim + 1, current, visit)?;
+                if coord >= dims[dim] {
+                    break;
                 }
+                current[dim] = coord;
+                Self::visit_regular_hyperslab_points(selection, dims, dim + 1, current, visit)?;
             }
         }
         Ok(())

@@ -182,6 +182,7 @@ impl Dataset {
         read_size: usize,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
+        reader.ensure_range_in_file(addr, read_size as u64, "chunk")?;
         reader.seek(addr)?;
         scratch.resize(read_size, 0);
         reader.read_exact(scratch)?;

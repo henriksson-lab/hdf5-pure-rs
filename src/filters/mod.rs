@@ -314,6 +314,43 @@ fn validate_filter_mask(pipeline: &FilterPipelineMessage, filter_mask: u32) -> R
     Ok(())
 }
 
+/// Largest intermediate output a reverse filter may produce for a chunk
+/// whose final decoded size is `expected_len`. Intermediate stages are at
+/// most slightly larger than the final data (Fletcher-32 adds 4 bytes), so
+/// twice the size plus slack is generous while still stopping
+/// decompression bombs, which libhdf5 does not guard against.
+fn filter_output_limit(expected_len: usize) -> usize {
+    expected_len
+        .saturating_mul(2)
+        .max(expected_len.saturating_add(4096))
+}
+
+/// N-bit and scale-offset size their output from `cd_values` (element count
+/// at index 2, element size at index 4) and allocate it before decoding.
+/// Reject declared sizes beyond `filter_output_limit` up front; libhdf5
+/// (H5Znbit.c, H5Zscaleoffset.c) allocates whatever the parameters say.
+fn check_declared_filter_output(filter: &FilterDesc, expected_len: Option<usize>) -> Result<()> {
+    if !matches!(filter.id, FILTER_NBIT | FILTER_SCALEOFFSET) {
+        return Ok(());
+    }
+    let Some(expected_len) = expected_len else {
+        return Ok(());
+    };
+    let (Some(&nelmts), Some(&size)) = (filter.client_data.get(2), filter.client_data.get(4))
+    else {
+        return Ok(());
+    };
+    let declared = u64::from(nelmts) * u64::from(size);
+    let limit = u64::try_from(filter_output_limit(expected_len)).unwrap_or(u64::MAX);
+    if declared > limit {
+        return Err(Error::InvalidFormat(format!(
+            "filter {} declares {declared} output bytes for a {expected_len}-byte chunk",
+            filter.id
+        )));
+    }
+    Ok(())
+}
+
 fn validate_expected_len(actual_len: usize, expected_len: Option<usize>) -> Result<()> {
     if let Some(expected_len) = expected_len {
         if actual_len != expected_len {
@@ -333,6 +370,7 @@ fn apply_filter_reverse<'a>(
     deflate_exact_len: Option<usize>,
 ) -> Result<Cow<'a, [u8]>> {
     let bytes = data.as_ref();
+    check_declared_filter_output(filter, expected_len)?;
     match filter.id {
         FILTER_DEFLATE => {
             let mut out = Vec::new();
@@ -344,7 +382,15 @@ fn apply_filter_reverse<'a>(
                 )?;
                 deflate::decompress_exact_into(bytes, &mut out)?;
             } else {
-                deflate::decompress_with_hint_into(bytes, expected_len, &mut out)?;
+                match expected_len {
+                    Some(expected_len) => deflate::decompress_bounded_into(
+                        bytes,
+                        expected_len,
+                        filter_output_limit(expected_len),
+                        &mut out,
+                    )?,
+                    None => deflate::decompress_with_hint_into(bytes, None, &mut out)?,
+                }
             }
             Ok(Cow::Owned(out))
         }
@@ -425,6 +471,7 @@ fn apply_filter_reverse_into(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     out.clear();
+    check_declared_filter_output(filter, expected_len)?;
     match filter.id {
         FILTER_DEFLATE => {
             if let Some(expected_len) = deflate_exact_len {
@@ -435,7 +482,15 @@ fn apply_filter_reverse_into(
                 )?;
                 deflate::decompress_exact_into(data, out)?;
             } else {
-                deflate::decompress_with_hint_into(data, expected_len, out)?;
+                match expected_len {
+                    Some(expected_len) => deflate::decompress_bounded_into(
+                        data,
+                        expected_len,
+                        filter_output_limit(expected_len),
+                        out,
+                    )?,
+                    None => deflate::decompress_with_hint_into(data, None, out)?,
+                }
             }
         }
         FILTER_SHUFFLE => {
@@ -540,6 +595,58 @@ fn deflate_exact_len_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deflate followed (in reverse) by another filter gets no exact size
+    /// hint; a zlib bomb must still be cut off near the chunk size.
+    #[test]
+    fn deflate_output_is_bounded_without_exact_hint() {
+        let mut bomb = Vec::new();
+        deflate::compress_into(&vec![0u8; 1 << 20], 9, &mut bomb).unwrap();
+        let pipeline = FilterPipelineMessage {
+            version: 2,
+            filters: vec![
+                FilterDesc {
+                    id: FILTER_NBIT,
+                    name: None,
+                    flags: 0,
+                    client_data: vec![5, 1, 0, 0, 1],
+                },
+                FilterDesc {
+                    id: FILTER_DEFLATE,
+                    name: None,
+                    flags: 0,
+                    client_data: vec![9],
+                },
+            ],
+        };
+        let err = apply_pipeline_reverse_with_mask_expected(&bomb, &pipeline, 1, 0, 1024)
+            .expect_err("oversized deflate output should be rejected");
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Scale-offset sizes its output from cd_values; a huge element count
+    /// must be rejected before allocating.
+    #[test]
+    fn scaleoffset_declared_output_is_bounded() {
+        let pipeline = FilterPipelineMessage {
+            version: 2,
+            filters: vec![FilterDesc {
+                id: FILTER_SCALEOFFSET,
+                name: None,
+                flags: 0,
+                client_data: vec![2, 0, 1 << 26, 0, 8, 0, 0, 0],
+            }],
+        };
+        let err = apply_pipeline_reverse_with_mask_expected(&[0u8; 21], &pipeline, 8, 0, 64)
+            .expect_err("declared output far beyond the chunk should be rejected");
+        assert!(
+            err.to_string().contains("declares"),
+            "unexpected error: {err}"
+        );
+    }
 
     fn deflate_pipeline() -> FilterPipelineMessage {
         FilterPipelineMessage {

@@ -383,6 +383,7 @@ impl Dataset {
             }
 
             let read_size = usize_from_u64(record.chunk_size, "v1 B-tree chunk size")?;
+            reader.ensure_range_in_file(record.chunk_addr, record.chunk_size, "v1 B-tree chunk")?;
             let mut payload = vec![0u8; read_size];
             reader.seek(record.chunk_addr).map_err(|err| {
                 Error::InvalidFormat(format!(
@@ -878,6 +879,12 @@ impl Dataset {
     ) -> Result<&'a [u8]> {
         reader.seek(chunk_record.chunk_addr)?;
         let read_size = usize_from_u64(chunk_record.chunk_size, "v1 B-tree chunk size")?;
+        reader.ensure_range_in_file(
+            chunk_record.chunk_addr,
+            chunk_record.chunk_size,
+            "v1 B-tree chunk",
+        )?;
+        reader.seek(chunk_record.chunk_addr)?;
         raw_scratch.resize(read_size, 0);
         reader.read_bytes_into(raw_scratch)?;
 

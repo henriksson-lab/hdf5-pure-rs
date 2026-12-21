@@ -213,6 +213,9 @@ impl Dataset {
             if crate::io::reader::is_undef_addr(addr) {
                 continue;
             }
+            guard
+                .reader
+                .ensure_range_in_file(addr, size, "stored chunk")?;
             stored.resize(usize_from_u64(size, "stored chunk size")?, 0);
             guard.reader.seek(addr)?;
             guard.reader.read_exact(&mut stored)?;
@@ -362,6 +365,9 @@ impl Dataset {
         let mut guard = self.inner.lock();
         let mut chunk_scratch = Vec::new();
         for read in reads {
+            guard
+                .reader
+                .ensure_range_in_file(read.addr, read.size as u64, "chunk")?;
             guard.reader.seek(read.addr)?;
             chunk_scratch.resize(read.size, 0);
             guard.reader.read_exact(&mut chunk_scratch)?;
@@ -486,6 +492,9 @@ impl Dataset {
     ) -> Result<()> {
         {
             let mut guard = self.inner.lock();
+            guard
+                .reader
+                .ensure_range_in_file(read.addr, read.size as u64, "chunk")?;
             guard.reader.seek(read.addr)?;
             chunk.resize(read.size, 0);
             guard.reader.read_exact(chunk)?;
@@ -914,6 +923,7 @@ impl Dataset {
                 .unwrap_or(u64_from_usize(chunk_bytes, "single-chunk size")?),
             "single-chunk size",
         )?;
+        reader.ensure_range_in_file(chunk_addr, read_size as u64, "single chunk")?;
         let mut raw = vec![0u8; read_size];
         reader.read_bytes_into(&mut raw)?;
 

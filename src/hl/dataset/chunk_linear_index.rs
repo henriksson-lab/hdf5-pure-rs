@@ -458,6 +458,7 @@ impl Dataset {
                     .unwrap_or(u64_from_usize(chunk_bytes, size_context)?),
                 size_context,
             )?;
+            reader.ensure_range_in_file(element.addr, read_size as u64, "chunk")?;
             let mut payload = vec![0u8; read_size];
             reader.seek(element.addr)?;
             reader.read_bytes_into(&mut payload).map_err(|err| {
@@ -519,6 +520,7 @@ impl Dataset {
         chunk_index: usize,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
+        reader.ensure_range_in_file(addr, read_size as u64, "chunk")?;
         reader.seek(addr)?;
         scratch.resize(read_size, 0);
         reader.read_bytes_into(scratch).map_err(|err| {
