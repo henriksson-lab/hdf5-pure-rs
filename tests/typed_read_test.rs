@@ -394,7 +394,7 @@ fn test_read_array_datatype_into_matching_typed_cells() {
         .read_into(&mut flattened)
         .expect_err("array datatype reads should preserve dataspace element boundaries");
     assert!(
-        err.to_string().contains("requested element size 2"),
+        err.to_string().contains("cannot convert Array data"),
         "unexpected error: {err}"
     );
     assert_eq!(flattened, [-1; 12]);

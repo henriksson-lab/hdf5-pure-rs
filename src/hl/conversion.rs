@@ -188,6 +188,15 @@ impl ReadConversion {
             DatatypeClass::Compound if T::compound_fields().is_some() => {
                 Self::kind_for_declared_type::<T>(datatype)?
             }
+            // libhdf5 has no conversion path from strings, opaque data,
+            // references, vlen, arrays or compounds to a numeric type
+            // (H5T_path_find fails), so neither do we: a same-size byte copy
+            // would silently reinterpret the bytes.
+            class if T::primitive_type().is_some() => {
+                return Err(Error::Unsupported(format!(
+                    "cannot convert {class:?} data to a numeric type"
+                )));
+            }
             _ => Self::kind_for_passthrough(requested, stored)?,
         };
 
@@ -656,13 +665,18 @@ fn convert_enum_bytes_into(
         .enum_member_bytes()?
         .collect::<Result<HashMap<_, _>>>()?;
     let mut by_value = HashMap::new();
+    let mut unmatched_names: HashMap<&[u8], &str> = HashMap::new();
     for member in source.enum_member_bytes()? {
         let (name, value) = member?;
         let Some(&destination_value) = by_name.get(name) else {
             if allow_unmatched_names {
-                // Typed reads historically accept same-code enum definitions.
-                // Map shared names and leave other values to numeric conversion
-                // and the destination Rust type's validation.
+                // Typed reads accept enums whose definitions differ, as long
+                // as no element actually holds a member the destination
+                // lacks. Such elements are rejected below rather than
+                // copied by numeric code, which would silently map them to
+                // whichever destination member shares the code (libhdf5
+                // refuses the conversion outright).
+                unmatched_names.insert(value, name);
                 continue;
             }
             return Err(Error::Unsupported(format!(
@@ -685,6 +699,10 @@ fn convert_enum_bytes_into(
     {
         if let Some(value) = by_value.get(record) {
             output.copy_from_slice(value);
+        } else if let Some(name) = unmatched_names.get(record) {
+            return Err(Error::Unsupported(format!(
+                "destination enum has no member '{name}'"
+            )));
         } else {
             if allow_unmatched_names && src_size != dst_size {
                 return Err(Error::InvalidFormat(
@@ -1293,11 +1311,14 @@ fn convert_float_source_bytes_into(
 ) -> Result<()> {
     validate_float_size(dst_size, "target")?;
     validate_conversion_buffers(bytes, source.size, out, dst_size, "source float")?;
-    // HDF5's bitwise converter rounds ties and underflow differently from
-    // native arithmetic. Use it when the source differs from a native float.
+    // The bitwise converter is only needed for non-IEEE layouts. Standard
+    // IEEE data in the other byte order is swapped and cast natively:
+    // libhdf5's soft converter (H5T__conv_f_f) rounds ties upward and drops
+    // the rounding carry for subnormal results, so mirroring it made a
+    // big-endian file narrow to different f32 values than a little-endian
+    // one holding the same numbers.
     let custom_ieee_width = source.layout.is_some() && matches!(source.size, 4 | 8);
-    let swapped_with_conversion =
-        byte_order_requires_swap(src_order) && (source.layout.is_some() || source.size > dst_size);
+    let swapped_with_conversion = byte_order_requires_swap(src_order) && source.layout.is_some();
     let software_layouts = (custom_ieee_width || swapped_with_conversion).then(|| {
         (
             source
@@ -1422,12 +1443,24 @@ fn convert_integer_to_float_bytes_into(
     validate_float_size(dst_size, "target")?;
     validate_conversion_buffers(bytes, src_size, out, dst_size, "source integer")?;
     for (idx, chunk) in bytes.chunks_exact(src_size).enumerate() {
-        let value = match source.decode(chunk, src_order) {
-            IntegerValue::Signed(value) => value as f64,
-            IntegerValue::Unsigned(value) => value as f64,
-        };
+        let value = source.decode(chunk, src_order);
         let dst = conversion_output_window(out, idx, dst_size)?;
-        write_float_ordered(dst, value, dst_order)?;
+        if dst_size == 4 {
+            // Cast straight to f32: going through f64 rounds twice and can
+            // land one ULP off for integers wider than 53 bits.
+            let value = match value {
+                IntegerValue::Signed(value) => value as f32,
+                IntegerValue::Unsigned(value) => value as f32,
+            };
+            dst.copy_from_slice(&value.to_ne_bytes());
+            maybe_swap_elements(dst, 4, dst_order);
+        } else {
+            let value = match value {
+                IntegerValue::Signed(value) => value as f64,
+                IntegerValue::Unsigned(value) => value as f64,
+            };
+            write_float_ordered(dst, value, dst_order)?;
+        }
     }
     Ok(())
 }

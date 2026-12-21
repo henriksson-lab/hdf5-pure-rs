@@ -180,12 +180,10 @@ with h5py.File(path, "r") as f:
     let raw = reordered.read_raw().unwrap();
     assert_eq!(raw[..4], 1.5f32.to_be_bytes());
     assert_eq!(raw[4..6], 7i16.to_be_bytes());
-    assert_eq!(
-        reordered.read::<u64>().unwrap(),
-        raw.chunks_exact(8)
-            .map(|record| u64::from_ne_bytes(record.try_into().unwrap()))
-            .collect::<Vec<_>>()
-    );
+    // A compound record is not a number: reading it as u64 must not hand
+    // back its raw bytes (libhdf5 has no compound -> integer conversion).
+    assert_eq!(raw.len() % 8, 0);
+    assert!(reordered.read::<u64>().is_err());
     let scalar = file.dataset("scalar").unwrap();
     assert_eq!(scalar.read_scalar::<Member>().unwrap(), expected[0]);
     let mut out = empty;

@@ -130,7 +130,16 @@ with h5py.File(path, "r") as f:
             .chunks_exact(8)
             .map(|bytes| f64::from_le_bytes(bytes.try_into().unwrap()))
             .collect();
-        let expected_f32 = std::fs::read(dir.path().join(format!("{name}.4"))).unwrap();
+        // libhdf5's soft float converter (used for byte-swapped f64 -> f32)
+        // rounds ties upward and drops subnormal carries; we deliberately
+        // narrow big-endian IEEE data like a native cast instead, so expect
+        // the little-endian (hard-conversion) result for it.
+        let f32_source = if name == "edge_f64_be" {
+            "edge_f64_le"
+        } else {
+            name
+        };
+        let expected_f32 = std::fs::read(dir.path().join(format!("{f32_source}.4"))).unwrap();
         let expected_f32: Vec<_> = expected_f32
             .chunks_exact(4)
             .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))

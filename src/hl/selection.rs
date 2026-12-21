@@ -1230,7 +1230,18 @@ impl Selection {
                 "point selection serialization has invalid length".into(),
             ));
         }
-        let mut points = Vec::with_capacity(count);
+        // With rank 0 the length check holds for any count, so it cannot
+        // bound the allocation below; reject that case and ranks beyond
+        // H5S_MAX_RANK.
+        if (rank == 0 && count > 0) || rank > 32 {
+            return Err(Error::InvalidFormat(format!(
+                "point selection has invalid rank {rank}"
+            )));
+        }
+        let mut points = Vec::new();
+        points.try_reserve_exact(count).map_err(|err| {
+            Error::InvalidFormat(format!("point selection allocation failed: {err}"))
+        })?;
         for _ in 0..count {
             let mut point = Vec::with_capacity(rank);
             for _ in 0..rank {
@@ -1585,7 +1596,7 @@ impl Selection {
 
         let mut projected: BTreeSet<Vec<u64>> = BTreeSet::new();
         self.visit_points(ds_shape, |point| {
-            projected.insert(kept_dims.iter().map(|&dim| point[dim]).collect());
+            projected.insert(project_point(point, kept_dims)?);
             Ok(())
         })?;
         Ok(points_to_selection(projected.into_iter().collect()))
@@ -1644,7 +1655,7 @@ impl Selection {
         let mut projected: BTreeSet<Vec<u64>> = BTreeSet::new();
         self.visit_points(ds_shape, |point| {
             if rhs.contains(point) {
-                projected.insert(kept_dims.iter().map(|&dim| point[dim]).collect());
+                projected.insert(project_point(point, kept_dims)?);
             }
             Ok(())
         })?;
@@ -2378,7 +2389,7 @@ impl Selection {
         self.bounded_materialized_point_count(ds_shape)?;
         let mut projected: BTreeSet<Vec<u64>> = BTreeSet::new();
         self.visit_points(ds_shape, |point| {
-            projected.insert(kept_dims.iter().map(|&dim| point[dim]).collect());
+            projected.insert(project_point(point, &kept_dims)?);
             Ok(())
         })?;
         u64::try_from(projected.len())
@@ -5256,4 +5267,20 @@ mod tests {
         assert_eq!(iter.len(), MAX_MATERIALIZED_SELECTION_POINTS + 1);
         assert_eq!(iter.select_iter_next_ref(), Some(&[0][..]));
     }
+}
+
+/// Keep the coordinates of `point` in `kept_dims`, failing (instead of
+/// panicking) when the point's rank does not cover a kept dimension.
+fn project_point(point: &[u64], kept_dims: &[usize]) -> Result<Vec<u64>> {
+    kept_dims
+        .iter()
+        .map(|&dim| {
+            point.get(dim).copied().ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "selection point of rank {} has no dimension {dim}",
+                    point.len()
+                ))
+            })
+        })
+        .collect()
 }

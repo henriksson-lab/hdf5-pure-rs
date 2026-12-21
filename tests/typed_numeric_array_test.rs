@@ -122,25 +122,17 @@ with h5py.File(path, "r") as f:
     assert_eq!(compound.read_field::<i32>("id").unwrap(), [10, 20]);
     let raw = compound.read_field_raw("integers").unwrap();
     assert_eq!(raw[0][..2], 56i16.to_be_bytes());
-    assert_eq!(
-        compound.read_field::<u64>("integers").unwrap(),
-        raw.iter()
-            .map(|bytes| u64::from_ne_bytes(bytes.as_slice().try_into().unwrap()))
-            .collect::<Vec<_>>()
-    );
+    // An array field is not a number: reading it as u64 must not hand back
+    // its raw bytes (libhdf5 has no array -> integer conversion).
+    assert_eq!(raw[0].len(), std::mem::size_of::<u64>());
+    assert!(compound.read_field::<u64>("integers").is_err());
 
     let whole = file.dataset("whole").unwrap();
     assert_eq!(whole.read::<Ints>().unwrap(), ints);
     assert_eq!(whole.read_slice::<Ints, _>(1..2).unwrap(), [ints[1]]);
     let combined_raw = whole.read_raw().unwrap();
     assert_eq!(combined_raw, raw.concat());
-    assert_eq!(
-        whole.read::<u64>().unwrap(),
-        combined_raw
-            .chunks_exact(8)
-            .map(|bytes| u64::from_ne_bytes(bytes.try_into().unwrap()))
-            .collect::<Vec<_>>()
-    );
+    assert!(whole.read::<u64>().is_err());
     assert_eq!(
         file.dataset("nested").unwrap().read::<Ints>().unwrap(),
         ints

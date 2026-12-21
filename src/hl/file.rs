@@ -1141,8 +1141,21 @@ impl File {
         path: &str,
         allow_parent_fallback: bool,
     ) -> Result<ResolvedObject> {
-        let mut path = absolute_path(path);
         let mut traversals = 0usize;
+        self.resolve_path_with_budget(path, allow_parent_fallback, &mut traversals)
+    }
+
+    /// Resolve `path`, charging every soft and external link followed to
+    /// the shared `traversals` budget. libhdf5 likewise counts both kinds
+    /// against one `nlinks` limit; resetting it per file let an external
+    /// link cycle recurse until the stack overflowed.
+    fn resolve_path_with_budget(
+        &self,
+        path: &str,
+        allow_parent_fallback: bool,
+        traversals: &mut usize,
+    ) -> Result<ResolvedObject> {
+        let mut path = absolute_path(path);
         let mut seen_paths = HashSet::new();
 
         'resolve: loop {
@@ -1183,7 +1196,7 @@ impl File {
                     is_last,
                     &parts[idx + 1..],
                     link,
-                    &mut traversals,
+                    traversals,
                     allow_parent_fallback,
                 )? {
                     PathStep::Resolved(resolved) => return Ok(resolved),
@@ -1266,13 +1279,21 @@ impl File {
                 filename,
                 object_path,
             } => {
+                *traversals += 1;
+                if *traversals > Self::MAX_SOFT_LINK_TRAVERSALS {
+                    return Err(Error::InvalidFormat(
+                        "external link traversal limit exceeded".into(),
+                    ));
+                }
                 let target_path =
                     append_path_parts(normalized_resolution_path(&object_path), remaining_parts);
                 let file_path = self.resolve_external_file_path(&filename)?;
                 let external_file = File::open(file_path)?;
-                Ok(PathStep::Resolved(
-                    external_file.resolve_path_inner(&target_path, allow_parent_fallback)?,
-                ))
+                Ok(PathStep::Resolved(external_file.resolve_path_with_budget(
+                    &target_path,
+                    allow_parent_fallback,
+                    traversals,
+                )?))
             }
             ResolvedLink::UserDefined(kind) => Err(Error::Unsupported(format!(
                 "user-defined link traversal is not supported for link type {kind}"

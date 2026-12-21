@@ -73,9 +73,9 @@ with h5py.File(sys.argv[1], "w") as f:
         assert!(partial.read_into(&mut unchanged).is_err());
         assert_eq!(unchanged, [Color::Green; 3]);
     }
+    // "Other" (-1) has no counterpart in Color; it must not be mapped to
+    // Max just because Max shares its numeric code (libhdf5 refuses the
+    // conversion).
     let signed = file.dataset("signed_partial").unwrap();
-    assert_eq!(
-        signed.read::<Color>().unwrap(),
-        [Color::Red, Color::Green, Color::Max]
-    );
+    assert!(signed.read::<Color>().is_err());
 }

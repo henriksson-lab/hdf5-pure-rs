@@ -27,6 +27,19 @@ fn encode_file_space_strategy(strategy: FileSpaceStrategy) -> u8 {
     }
 }
 
+/// File-creation layout options shared by the `create*` constructors.
+struct FileCreateLayout<'a> {
+    superblock_version: u8,
+    sizeof_addr: u8,
+    sizeof_size: u8,
+    file_space_strategy: FileSpaceStrategy,
+    file_space_persist: bool,
+    file_space_threshold: u64,
+    file_space_page_size: u64,
+    shared_mesg_indexes: &'a [crate::hl::plist::file_create::SharedMessageIndex],
+    shared_mesg_phase_change: (u32, u32),
+}
+
 impl WritableFile {
     /// Create a new HDF5 file (truncating if it exists).
     pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -102,33 +115,93 @@ impl WritableFile {
         shared_mesg_indexes: &[crate::hl::plist::file_create::SharedMessageIndex],
         shared_mesg_phase_change: (u32, u32),
     ) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let f = fs::File::create(&path)?;
+        Self::create_impl(
+            path.as_ref(),
+            false,
+            userblock,
+            FileCreateLayout {
+                superblock_version,
+                sizeof_addr,
+                sizeof_size,
+                file_space_strategy,
+                file_space_persist,
+                file_space_threshold,
+                file_space_page_size,
+                shared_mesg_indexes,
+                shared_mesg_phase_change,
+            },
+        )
+    }
+
+    /// Validate the layout options, then create (or, with `exclusive`,
+    /// atomically create-new) the file and write its initial structure.
+    /// Options are checked on an in-memory writer first so invalid options
+    /// never truncate an existing file, as H5Fcreate checks its property
+    /// lists before opening.
+    fn create_impl(
+        path: &Path,
+        exclusive: bool,
+        userblock: u64,
+        layout: FileCreateLayout<'_>,
+    ) -> Result<Self> {
+        let mut probe =
+            HdfFileWriter::new_with_base_addr(std::io::Cursor::new(Vec::new()), userblock);
+        Self::configure_writer(&mut probe, &layout)?;
+
+        let f = if exclusive {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("file already exists: {}", path.display()),
+                        ))
+                    } else {
+                        Error::Io(err)
+                    }
+                })?
+        } else {
+            fs::File::create(path)?
+        };
         let mut writer = HdfFileWriter::new_with_base_addr(f, userblock);
-        writer.set_superblock_version(superblock_version)?;
-        writer.set_file_size_widths(sizeof_addr, sizeof_size)?;
+        Self::configure_writer(&mut writer, &layout)?;
+        writer.begin()?;
+        writer.create_root_group()?;
+
+        Ok(Self {
+            writer,
+            path: path.to_path_buf(),
+            current_group: String::from("/"),
+        })
+    }
+
+    /// Apply the file-creation layout options to a writer.
+    fn configure_writer<W: std::io::Write + std::io::Seek>(
+        writer: &mut HdfFileWriter<W>,
+        layout: &FileCreateLayout<'_>,
+    ) -> Result<()> {
+        writer.set_superblock_version(layout.superblock_version)?;
+        writer.set_file_size_widths(layout.sizeof_addr, layout.sizeof_size)?;
         writer.set_file_space_info(
-            encode_file_space_strategy(file_space_strategy),
-            file_space_persist,
-            file_space_threshold,
-            file_space_page_size,
+            encode_file_space_strategy(layout.file_space_strategy),
+            layout.file_space_persist,
+            layout.file_space_threshold,
+            layout.file_space_page_size,
         )?;
-        let shared_mesg_indexes: Vec<_> = shared_mesg_indexes
+        let shared_mesg_indexes: Vec<_> = layout
+            .shared_mesg_indexes
             .iter()
             .map(|index| SharedMessageIndexConfig {
                 message_type_flags: index.message_type_flags,
                 minimum_message_size: index.minimum_message_size,
             })
             .collect();
-        writer.set_shared_message_info(&shared_mesg_indexes, shared_mesg_phase_change)?;
-        writer.begin()?;
-        writer.create_root_group()?;
-
-        Ok(Self {
-            writer,
-            path,
-            current_group: String::from("/"),
-        })
+        writer.set_shared_message_info(&shared_mesg_indexes, layout.shared_mesg_phase_change)?;
+        Ok(())
     }
 
     /// Create a new HDF5 file, failing if it already exists.
@@ -194,25 +267,21 @@ impl WritableFile {
         shared_mesg_indexes: &[crate::hl::plist::file_create::SharedMessageIndex],
         shared_mesg_phase_change: (u32, u32),
     ) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if path.exists() {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("file already exists: {}", path.display()),
-            )));
-        }
-        Self::create_with_options_and_shared_messages(
-            path,
+        Self::create_impl(
+            path.as_ref(),
+            true,
             userblock,
-            superblock_version,
-            sizeof_addr,
-            sizeof_size,
-            file_space_strategy,
-            file_space_persist,
-            file_space_threshold,
-            file_space_page_size,
-            shared_mesg_indexes,
-            shared_mesg_phase_change,
+            FileCreateLayout {
+                superblock_version,
+                sizeof_addr,
+                sizeof_size,
+                file_space_strategy,
+                file_space_persist,
+                file_space_threshold,
+                file_space_page_size,
+                shared_mesg_indexes,
+                shared_mesg_phase_change,
+            },
         )
     }
 
@@ -588,6 +657,13 @@ fn fixed_string_attr(
             padding: 1,
         }
     };
+    // A fixed-length string type needs a nonzero size (H5Tset_size
+    // rejects 0).
+    if len == 0 {
+        return Err(Error::InvalidFormat(
+            "fixed string length must be nonzero".into(),
+        ));
+    }
     let data_len = values.len().checked_mul(len).ok_or_else(|| {
         Error::InvalidFormat("fixed string attribute payload size overflow".into())
     })?;

@@ -716,6 +716,13 @@ impl<'a> DatasetBuilder<'a> {
             )));
         }
 
+        // A fixed-length string type needs a nonzero size (H5Tset_size
+        // rejects 0).
+        if len == 0 {
+            return Err(Error::InvalidFormat(
+                "fixed string length must be nonzero".into(),
+            ));
+        }
         let data_len = data.len().checked_mul(len).ok_or_else(|| {
             Error::InvalidFormat("fixed string dataset payload size overflow".into())
         })?;
@@ -1052,6 +1059,13 @@ fn fixed_string_attr(values: &[&str], len: usize, utf8: bool) -> Result<(DtypeSp
             padding: 1,
         }
     };
+    // A fixed-length string type needs a nonzero size (H5Tset_size
+    // rejects 0).
+    if len == 0 {
+        return Err(Error::InvalidFormat(
+            "fixed string length must be nonzero".into(),
+        ));
+    }
     let data_len = values.len().checked_mul(len).ok_or_else(|| {
         Error::InvalidFormat("fixed string attribute payload size overflow".into())
     })?;
