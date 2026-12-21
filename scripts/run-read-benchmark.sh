@@ -21,7 +21,7 @@ if [[ ! -f "$FILE" ]]; then
 fi
 
 echo "rust:"
-"$BIN" bench-read "$FILE" "$DURATION_SECONDS"
+"$BIN" bench-read "$FILE" data "$DURATION_SECONDS"
 
 if command -v python3 >/dev/null 2>&1; then
     echo "h5py:"

@@ -1,0 +1,1046 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index e9a48e044c0..ed04b6e6ae9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -20,6 +20,7 @@ set (H5_SOURCES
+     ${HDF5_SRC_DIR}/H5system.c
+     ${HDF5_SRC_DIR}/H5timer.c
+     ${HDF5_SRC_DIR}/H5trace.c
++    ${HDF5_SOURCE_DIR}/../tools/tracehash/c/tracehash_c.c
+ )
+ 
+ set (H5_PUBLIC_HDRS
+diff --git a/src/H5B2cache.c b/src/H5B2cache.c
+index 3f2b52b57ad..1b0331e8e91 100644
+--- a/src/H5B2cache.c
++++ b/src/H5B2cache.c
+@@ -35,6 +35,7 @@
+ #include "H5Fprivate.h"  /* Files                                    */
+ #include "H5FLprivate.h" /* Free Lists                               */
+ #include "H5MMprivate.h" /* Memory Management                        */
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -677,6 +678,17 @@ H5B2__cache_int_deserialize(const void *_image, size_t H5_ATTR_UNUSED len, void
+         else
+             int_node_ptr->all_nrec = int_node_ptr->node_nrec;
+ 
++        if (udata->hdr->cls->id == H5B2_CDSET_ID || udata->hdr->cls->id == H5B2_CDSET_FILT_ID) {
++            TH_CALL_N(th, "hdf5.chunk_index.btree2.internal_traverse");
++            TH_IN_U64_TO(&th, (uint64_t)udata->depth);
++            TH_IN_U64_TO(&th, (uint64_t)u);
++            TH_IN_U64_TO(&th, (uint64_t)int_node_ptr->addr);
++            TH_OUT_BOOL_TO(&th, 1);
++            TH_OUT_U64_TO(&th, (uint64_t)int_node_ptr->node_nrec);
++            TH_OUT_U64_TO(&th, (uint64_t)int_node_ptr->all_nrec);
++            TH_FINISH_TO(&th);
++        }
++
+         /* Move to next node pointer */
+         int_node_ptr++;
+     } /* end for */
+diff --git a/src/H5Dbtree.c b/src/H5Dbtree.c
+index 539ba1b3dfb..f4b86dbaf8b 100644
+--- a/src/H5Dbtree.c
++++ b/src/H5Dbtree.c
+@@ -35,6 +35,7 @@
+ #include "H5MMprivate.h" /* Memory management                    */
+ #include "H5Oprivate.h"  /* Object headers                       */
+ #include "H5Sprivate.h"  /* Dataspaces                           */
++#include "H5tracehash_probe.h"
+ #include "H5VMprivate.h" /* Vector and array functions           */
+ 
+ /****************/
+@@ -1007,7 +1008,9 @@ static herr_t
+ H5D__btree_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *udata)
+ {
+     bool   found;               /* Whether chunk was found */
++    unsigned u;                  /* Local index variable */
+     herr_t ret_value = SUCCEED; /* Return value */
++    TH_CALL_N(th, "hdf5.chunk_index.btree1.lookup");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -1018,13 +1021,26 @@ H5D__btree_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *udat
+     assert(idx_info->layout->u.chunk.ndims > 0);
+     assert(H5_addr_defined(idx_info->layout->storage.u.chunk.idx_addr));
+     assert(udata);
++    TH_IN_U64_TO(&th, (uint64_t)idx_info->layout->storage.u.chunk.idx_addr);
++    for (u = 0; u < (idx_info->layout->u.chunk.ndims - 1); u++)
++        TH_IN_U64_TO(&th, udata->common.scaled[u]);
+ 
+     /* Go get the chunk information from the B-tree */
+     found = false;
+     if (H5B_find(idx_info->f, H5B_BTREE, idx_info->layout->storage.u.chunk.idx_addr, &found, udata) < 0)
+         HGOTO_ERROR(H5E_DATASET, H5E_CANTFIND, FAIL, "can't check for chunk in B-tree");
++    if (!found) {
++        udata->chunk_block.offset = HADDR_UNDEF;
++        udata->chunk_block.length = 0;
++        udata->filter_mask        = 0;
++    }
+ 
+ done:
++    TH_OUT_BOOL_TO(&th, ret_value >= 0);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.offset);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.length);
++    TH_OUT_U64_TO(&th, udata->filter_mask);
++    TH_FINISH_TO(&th);
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* H5D__btree_idx_get_addr() */
+ 
+diff --git a/src/H5Dbtree2.c b/src/H5Dbtree2.c
+index 94188b53f39..d53296bba1c 100644
+--- a/src/H5Dbtree2.c
++++ b/src/H5Dbtree2.c
+@@ -31,6 +31,7 @@
+ #include "H5FLprivate.h" /* Free Lists                           */
+ #include "H5MFprivate.h" /* File space management                */
+ #include "H5MMprivate.h" /* Memory management                    */
++#include "H5tracehash_probe.h"
+ #include "H5VMprivate.h" /* Vector and array functions           */
+ 
+ /****************/
+@@ -411,6 +412,7 @@ H5D__bt2_unfilt_decode(const uint8_t *raw, void *_record, void *_ctx)
+ {
+     H5D_bt2_ctx_t   *ctx    = (H5D_bt2_ctx_t *)_ctx;      /* Callback context structure */
+     H5D_chunk_rec_t *record = (H5D_chunk_rec_t *)_record; /* The native record */
++    const uint8_t   *trace_raw = raw;                     /* Raw record start for tracehash */
+     unsigned         u;                                   /* Local index variable */
+ 
+     FUNC_ENTER_PACKAGE_NOERR
+@@ -425,6 +427,19 @@ H5D__bt2_unfilt_decode(const uint8_t *raw, void *_record, void *_ctx)
+     for (u = 0; u < ctx->ndims; u++)
+         UINT64DECODE(raw, record->scaled[u]);
+ 
++    {
++        TH_CALL_N(th, "hdf5.chunk_index.btree2.record_decode");
++        TH_IN_BYTES_TO(&th, trace_raw, (size_t)ctx->sizeof_addr + ((size_t)ctx->ndims * 8));
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)record->chunk_addr);
++        TH_OUT_U64_TO(&th, (uint64_t)record->nbytes);
++        TH_OUT_U64_TO(&th, (uint64_t)record->filter_mask);
++        TH_OUT_U64_TO(&th, (uint64_t)ctx->ndims);
++        for (u = 0; u < ctx->ndims; u++)
++            TH_OUT_U64_TO(&th, (uint64_t)record->scaled[u]);
++        TH_FINISH_TO(&th);
++    }
++
+     FUNC_LEAVE_NOAPI(SUCCEED)
+ } /* H5D__bt2_unfilt_decode() */
+ 
+@@ -514,6 +529,7 @@ H5D__bt2_filt_decode(const uint8_t *raw, void *_record, void *_ctx)
+ {
+     H5D_bt2_ctx_t   *ctx    = (H5D_bt2_ctx_t *)_ctx;      /* Callback context structure */
+     H5D_chunk_rec_t *record = (H5D_chunk_rec_t *)_record; /* The native record */
++    const uint8_t   *trace_raw = raw;                     /* Raw record start for tracehash */
+     unsigned         u;                                   /* Local index variable */
+ 
+     FUNC_ENTER_PACKAGE_NOERR
+@@ -533,6 +549,21 @@ H5D__bt2_filt_decode(const uint8_t *raw, void *_record, void *_ctx)
+     assert(H5_addr_defined(record->chunk_addr));
+     assert(0 != record->nbytes);
+ 
++    {
++        TH_CALL_N(th, "hdf5.chunk_index.btree2.record_decode");
++        TH_IN_BYTES_TO(&th, trace_raw,
++                       (size_t)ctx->sizeof_addr + (size_t)ctx->chunk_size_len + 4 +
++                           ((size_t)ctx->ndims * 8));
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)record->chunk_addr);
++        TH_OUT_U64_TO(&th, (uint64_t)record->nbytes);
++        TH_OUT_U64_TO(&th, (uint64_t)record->filter_mask);
++        TH_OUT_U64_TO(&th, (uint64_t)ctx->ndims);
++        for (u = 0; u < ctx->ndims; u++)
++            TH_OUT_U64_TO(&th, (uint64_t)record->scaled[u]);
++        TH_FINISH_TO(&th);
++    }
++
+     FUNC_LEAVE_NOAPI(SUCCEED)
+ } /* H5D__bt2_filt_decode() */
+ 
+@@ -1013,6 +1044,7 @@ H5D__bt2_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *udata)
+     unsigned        u;                   /* Local index variable */
+     bool            found;               /* Whether chunk was found */
+     herr_t          ret_value = SUCCEED; /* Return value */
++    TH_CALL_N(th, "hdf5.chunk_index.btree2.lookup");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -1024,6 +1056,7 @@ H5D__bt2_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *udata)
+     assert(idx_info->layout->u.chunk.ndims > 0);
+     assert(H5_addr_defined(idx_info->layout->storage.u.chunk.idx_addr));
+     assert(udata);
++    TH_IN_U64_TO(&th, (uint64_t)idx_info->layout->storage.u.chunk.idx_addr);
+ 
+     /* Check if the v2 B-tree is open yet */
+     if (!H5D_BT2_IDX_IS_OPEN(idx_info)) {
+@@ -1050,6 +1083,8 @@ H5D__bt2_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *udata)
+     /* Set the chunk offset to be searched for */
+     for (u = 0; u < (idx_info->layout->u.chunk.ndims - 1); u++)
+         bt2_udata.rec.scaled[u] = udata->common.scaled[u];
++    for (u = 0; u < (idx_info->layout->u.chunk.ndims - 1); u++)
++        TH_IN_U64_TO(&th, bt2_udata.rec.scaled[u]);
+ 
+     /* Go get chunk information from v2 B-tree */
+     found = false;
+@@ -1081,6 +1116,11 @@ H5D__bt2_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *udata)
+     } /* end else */
+ 
+ done:
++    TH_OUT_BOOL_TO(&th, ret_value >= 0);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.offset);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.length);
++    TH_OUT_U64_TO(&th, udata->filter_mask);
++    TH_FINISH_TO(&th);
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* H5D__bt2_idx_get_addr() */
+ 
+diff --git a/src/H5Dearray.c b/src/H5Dearray.c
+index 7c9d0bd1e5f..67878d71b0a 100644
+--- a/src/H5Dearray.c
++++ b/src/H5Dearray.c
+@@ -33,6 +33,7 @@
+ #include "H5FLprivate.h" /* Free Lists                           */
+ #include "H5MFprivate.h" /* File space management                */
+ #include "H5MMprivate.h" /* Memory management                    */
++#include "H5tracehash_probe.h"
+ #include "H5VMprivate.h" /* Vector functions                     */
+ 
+ /****************/
+@@ -1131,6 +1132,7 @@ H5D__earray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+     H5EA_t *ea;                  /* Pointer to extensible array structure */
+     hsize_t idx;                 /* Array index of chunk */
+     herr_t  ret_value = SUCCEED; /* Return value */
++    TH_CALL_N(th, "hdf5.chunk_index.extensible_array.lookup");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -1141,6 +1143,7 @@ H5D__earray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+     assert(idx_info->layout);
+     assert(H5_addr_defined(idx_info->layout->storage.u.chunk.idx_addr));
+     assert(udata);
++    TH_IN_U64_TO(&th, (uint64_t)idx_info->layout->storage.u.chunk.idx_addr);
+ 
+     /* Check if the extensible array is open yet */
+     if (!H5D_EARRAY_IDX_IS_OPEN(idx_info)) {
+@@ -1177,6 +1180,7 @@ H5D__earray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+     } /* end else */
+ 
+     udata->chunk_idx = idx;
++    TH_IN_U64_TO(&th, idx);
+ 
+     /* Check for filters on chunks */
+     if (idx_info->pline->nused > 0) {
+@@ -1205,6 +1209,11 @@ H5D__earray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+         udata->chunk_block.length = 0;
+ 
+ done:
++    TH_OUT_BOOL_TO(&th, ret_value >= 0);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.offset);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.length);
++    TH_OUT_U64_TO(&th, udata->filter_mask);
++    TH_FINISH_TO(&th);
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* H5D__earray_idx_get_addr() */
+ 
+diff --git a/src/H5Dfarray.c b/src/H5Dfarray.c
+index 3c92f11aa53..f12b0fb7e38 100644
+--- a/src/H5Dfarray.c
++++ b/src/H5Dfarray.c
+@@ -31,6 +31,7 @@
+ #include "H5FAprivate.h" /* Fixed arrays                 */
+ #include "H5FLprivate.h" /* Free Lists                   */
+ #include "H5MFprivate.h" /* File space management        */
++#include "H5tracehash_probe.h"
+ #include "H5VMprivate.h" /* Vector functions             */
+ 
+ /****************/
+@@ -1078,6 +1079,7 @@ H5D__farray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+     H5FA_t *fa;                  /* Pointer to fixed array structure */
+     hsize_t idx;                 /* Array index of chunk */
+     herr_t  ret_value = SUCCEED; /* Return value */
++    TH_CALL_N(th, "hdf5.chunk_index.fixed_array.lookup");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -1088,6 +1090,7 @@ H5D__farray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+     assert(idx_info->layout);
+     assert(H5_addr_defined(idx_info->layout->storage.u.chunk.idx_addr));
+     assert(udata);
++    TH_IN_U64_TO(&th, (uint64_t)idx_info->layout->storage.u.chunk.idx_addr);
+ 
+     /* Check if the fixed array is open yet */
+     if (!H5D_FARRAY_IDX_IS_OPEN(idx_info)) {
+@@ -1106,6 +1109,7 @@ H5D__farray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+                                 idx_info->layout->u.chunk.max_down_chunks, udata->common.scaled);
+ 
+     udata->chunk_idx = idx;
++    TH_IN_U64_TO(&th, idx);
+ 
+     /* Check for filters on chunks */
+     if (idx_info->pline->nused > 0) {
+@@ -1134,6 +1138,11 @@ H5D__farray_idx_get_addr(const H5D_chk_idx_info_t *idx_info, H5D_chunk_ud_t *uda
+         udata->chunk_block.length = 0;
+ 
+ done:
++    TH_OUT_BOOL_TO(&th, ret_value >= 0);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.offset);
++    TH_OUT_U64_TO(&th, (uint64_t)udata->chunk_block.length);
++    TH_OUT_U64_TO(&th, udata->filter_mask);
++    TH_FINISH_TO(&th);
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* H5D__farray_idx_get_addr() */
+ 
+diff --git a/src/H5HF.c b/src/H5HF.c
+index fa5fa19f884..42b4d0ea84f 100644
+--- a/src/H5HF.c
++++ b/src/H5HF.c
+@@ -38,6 +38,7 @@
+ #include "H5FLprivate.h" /* Free Lists                               */
+ #include "H5HFpkg.h"     /* Fractal heaps			*/
+ #include "H5MMprivate.h" /* Memory management			*/
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -494,6 +495,7 @@ H5HF_read(H5HF_t *fh, const void *_id, void *obj /*out*/)
+     const uint8_t *id = (const uint8_t *)_id; /* Object ID */
+     uint8_t        id_flags;                  /* Heap ID flag bits */
+     herr_t         ret_value = SUCCEED;       /* Return value */
++    TH_CALL_N(th, "hdf5.fractal_heap.read");
+ 
+     FUNC_ENTER_NOAPI(FAIL)
+ 
+@@ -503,6 +505,8 @@ H5HF_read(H5HF_t *fh, const void *_id, void *obj /*out*/)
+     assert(fh);
+     assert(id);
+     assert(obj);
++    TH_IN_U64_TO(&th, (uint64_t)fh->hdr->heap_addr);
++    TH_IN_BYTES_TO(&th, id, fh->hdr->sizeof_size + 1);
+ 
+     /* Get the ID flags */
+     id_flags = *id;
+@@ -536,6 +540,8 @@ H5HF_read(H5HF_t *fh, const void *_id, void *obj /*out*/)
+     } /* end else */
+ 
+ done:
++    TH_OUT_BOOL_TO(&th, ret_value >= 0);
++    TH_FINISH_TO(&th);
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* end H5HF_read() */
+ 
+diff --git a/src/H5HFhuge.c b/src/H5HFhuge.c
+index b7216363394..415a25d327a 100644
+--- a/src/H5HFhuge.c
++++ b/src/H5HFhuge.c
+@@ -33,6 +33,7 @@
+ #include "H5HFpkg.h"     /* Fractal heaps			*/
+ #include "H5MFprivate.h" /* File memory management		*/
+ #include "H5MMprivate.h" /* Memory management			*/
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -47,6 +48,13 @@
+ /* Local Typedefs */
+ /******************/
+ 
++typedef struct H5HF_tracehash_huge_seen_t {
++    uint64_t heap_addr;
++    uint64_t obj_addr;
++    uint64_t stored_size;
++    uint64_t obj_size;
++} H5HF_tracehash_huge_seen_t;
++
+ /********************/
+ /* Package Typedefs */
+ /********************/
+@@ -59,10 +67,6 @@
+ static herr_t H5HF__huge_bt2_create(H5HF_hdr_t *hdr);
+ 
+ /* Local 'huge' object support routines */
+-static hsize_t H5HF__huge_new_id(H5HF_hdr_t *hdr);
+-static herr_t  H5HF__huge_op_real(H5HF_hdr_t *hdr, const uint8_t *id, bool is_read, H5HF_operator_t op,
+-                                  void *op_data);
+-
+ /*********************/
+ /* Package Variables */
+ /*********************/
+@@ -71,6 +75,35 @@ static herr_t  H5HF__huge_op_real(H5HF_hdr_t *hdr, const uint8_t *id, bool is_re
+ /* Library Private Variables */
+ /*****************************/
+ 
++static bool
++H5HF__tracehash_huge_seen(uint64_t heap_addr, uint64_t obj_addr, uint64_t stored_size, uint64_t obj_size)
++{
++    enum { H5HF_TRACEHASH_HUGE_SEEN_MAX = 1024 };
++    static H5HF_tracehash_huge_seen_t *seen  = NULL;
++    static size_t                     nseen = 0;
++    size_t                            u;
++
++    if (!seen)
++        if (NULL == (seen = (H5HF_tracehash_huge_seen_t *)H5MM_calloc(
++                         H5HF_TRACEHASH_HUGE_SEEN_MAX * sizeof(H5HF_tracehash_huge_seen_t))))
++            return false;
++
++    for (u = 0; u < nseen; u++)
++        if (seen[u].heap_addr == heap_addr && seen[u].obj_addr == obj_addr &&
++            seen[u].stored_size == stored_size && seen[u].obj_size == obj_size)
++            return true;
++
++    if (nseen < H5HF_TRACEHASH_HUGE_SEEN_MAX) {
++        seen[nseen].heap_addr   = heap_addr;
++        seen[nseen].obj_addr    = obj_addr;
++        seen[nseen].stored_size = stored_size;
++        seen[nseen].obj_size    = obj_size;
++        nseen++;
++    }
++
++    return false;
++}
++
+ /*******************/
+ /* Local Variables */
+ /*******************/
+@@ -643,8 +676,10 @@ static herr_t
+ H5HF__huge_op_real(H5HF_hdr_t *hdr, const uint8_t *id, bool is_read, H5HF_operator_t op, void *op_data)
+ {
+     void    *read_buf = NULL;       /* Pointer to buffer for reading */
++    const uint8_t *trace_id = id;    /* Heap ID start for tracehash */
+     haddr_t  obj_addr;              /* Object's address in the file */
+     size_t   obj_size    = 0;       /* Object's size in the file */
++    size_t   stored_size = 0;        /* Object's stored size in the file */
+     unsigned filter_mask = 0;       /* Filter mask for object (only used for filtered objects) */
+     herr_t   ret_value   = SUCCEED; /* Return value */
+ 
+@@ -732,6 +767,7 @@ H5HF__huge_op_real(H5HF_hdr_t *hdr, const uint8_t *id, bool is_read, H5HF_operat
+ 
+     /* Read the object's (possibly filtered) data from the file */
+     /* (reads directly into application's buffer if no filters are present) */
++    stored_size = obj_size;
+     if (H5F_block_read(hdr->f, H5FD_MEM_FHEAP_HUGE_OBJ, obj_addr, (size_t)obj_size, read_buf) < 0)
+         HGOTO_ERROR(H5E_HEAP, H5E_READERROR, FAIL, "can't read 'huge' object's data from the file");
+ 
+@@ -771,6 +807,20 @@ H5HF__huge_op_real(H5HF_hdr_t *hdr, const uint8_t *id, bool is_read, H5HF_operat
+         } /* end if */
+     }     /* end if */
+ 
++    if (!H5HF__tracehash_huge_seen((uint64_t)hdr->heap_addr, (uint64_t)obj_addr, (uint64_t)stored_size,
++                                   (uint64_t)obj_size)) {
++        TH_CALL_N(th, "hdf5.fractal_heap.huge_object");
++        TH_IN_U64_TO(&th, (uint64_t)hdr->heap_addr);
++        TH_IN_BYTES_TO(&th, trace_id, hdr->id_len);
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)obj_addr);
++        TH_OUT_U64_TO(&th, (uint64_t)stored_size);
++        TH_OUT_U64_TO(&th, (uint64_t)obj_size);
++        TH_OUT_U64_TO(&th, (uint64_t)filter_mask);
++        TH_OUT_BOOL_TO(&th, hdr->filter_len > 0);
++        TH_FINISH_TO(&th);
++    }
++
+ done:
+     /* Release the buffer for reading */
+     if (read_buf && read_buf != op_data)
+diff --git a/src/H5HFman.c b/src/H5HFman.c
+index 5c13939c0fa..9898d23342a 100644
+--- a/src/H5HFman.c
++++ b/src/H5HFman.c
+@@ -32,6 +32,7 @@
+ #include "H5Eprivate.h"  /* Error handling		  	*/
+ #include "H5HFpkg.h"     /* Fractal heaps			*/
+ #include "H5MMprivate.h" /* Memory management			*/
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -54,6 +55,13 @@
+ /* Local Typedefs */
+ /******************/
+ 
++typedef struct H5HF_tracehash_man_seen_t {
++    uint64_t heap_addr;
++    uint64_t dblock_addr;
++    uint64_t blk_off;
++    uint64_t obj_len;
++} H5HF_tracehash_man_seen_t;
++
+ /********************/
+ /* Package Typedefs */
+ /********************/
+@@ -63,6 +71,8 @@
+ /********************/
+ static herr_t H5HF__man_op_real(H5HF_hdr_t *hdr, const uint8_t *id, H5HF_operator_t op, void *op_data,
+                                 unsigned op_flags);
++static bool   H5HF__tracehash_man_seen(uint64_t heap_addr, uint64_t dblock_addr, uint64_t blk_off,
++                                       uint64_t obj_len);
+ 
+ /*********************/
+ /* Package Variables */
+@@ -72,6 +82,35 @@ static herr_t H5HF__man_op_real(H5HF_hdr_t *hdr, const uint8_t *id, H5HF_operato
+ /* Library Private Variables */
+ /*****************************/
+ 
++static bool
++H5HF__tracehash_man_seen(uint64_t heap_addr, uint64_t dblock_addr, uint64_t blk_off, uint64_t obj_len)
++{
++    enum { H5HF_TRACEHASH_MAN_SEEN_MAX = 8192 };
++    static H5HF_tracehash_man_seen_t *seen  = NULL;
++    static size_t                    nseen = 0;
++    size_t                           u;
++
++    if (!seen)
++        if (NULL == (seen = (H5HF_tracehash_man_seen_t *)H5MM_calloc(
++                         H5HF_TRACEHASH_MAN_SEEN_MAX * sizeof(H5HF_tracehash_man_seen_t))))
++            return false;
++
++    for (u = 0; u < nseen; u++)
++        if (seen[u].heap_addr == heap_addr && seen[u].dblock_addr == dblock_addr && seen[u].blk_off == blk_off &&
++            seen[u].obj_len == obj_len)
++            return true;
++
++    if (nseen < H5HF_TRACEHASH_MAN_SEEN_MAX) {
++        seen[nseen].heap_addr   = heap_addr;
++        seen[nseen].dblock_addr = dblock_addr;
++        seen[nseen].blk_off     = blk_off;
++        seen[nseen].obj_len     = obj_len;
++        nseen++;
++    }
++
++    return false;
++}
++
+ /*******************/
+ /* Local Variables */
+ /*******************/
+@@ -288,6 +327,7 @@ H5HF__man_op_real(H5HF_hdr_t *hdr, const uint8_t *id, H5HF_operator_t op, void *
+     size_t   blk_off;                   /* Offset of object in block */
+     uint8_t *p;                         /* Temporary pointer to obj info in block */
+     herr_t   ret_value = SUCCEED;       /* Return value */
++    TH_CALL_N(th, "hdf5.fractal_heap.managed_object");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -398,6 +438,22 @@ H5HF__man_op_real(H5HF_hdr_t *hdr, const uint8_t *id, H5HF_operator_t op, void *
+     /* Point to location for object */
+     p = dblock->blk + blk_off;
+ 
++    if (!H5HF__tracehash_man_seen((uint64_t)hdr->heap_addr, (uint64_t)dblock_addr, (uint64_t)blk_off,
++                                  (uint64_t)obj_len)) {
++        TH_IN_U64_TO(&th, (uint64_t)hdr->heap_addr);
++        TH_IN_U64_TO(&th, (uint64_t)dblock_addr);
++        TH_IN_U64_TO(&th, (uint64_t)blk_off);
++        TH_IN_U64_TO(&th, (uint64_t)obj_len);
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)dblock_addr);
++        TH_OUT_U64_TO(&th, (uint64_t)dblock_size);
++        TH_OUT_U64_TO(&th, (uint64_t)blk_off);
++        TH_OUT_U64_TO(&th, (uint64_t)obj_len);
++        TH_OUT_U64_TO(&th, 0);
++        TH_OUT_BOOL_TO(&th, hdr->filter_len > 0);
++        TH_FINISH_TO(&th);
++    }
++
+     /* Call the user's 'op' callback */
+     if (op(p, obj_len, op_data) < 0)
+         HGOTO_ERROR(H5E_HEAP, H5E_CANTOPERATE, FAIL, "application's callback failed");
+diff --git a/src/H5HFtiny.c b/src/H5HFtiny.c
+index a7a674066a7..a3cd8637878 100644
+--- a/src/H5HFtiny.c
++++ b/src/H5HFtiny.c
+@@ -32,6 +32,7 @@
+ #include "H5Eprivate.h"  /* Error handling           */
+ #include "H5HFpkg.h"     /* Fractal heaps            */
+ #include "H5MMprivate.h" /* Memory management			*/
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -216,8 +217,9 @@ H5HF__tiny_get_obj_len(H5HF_hdr_t *hdr, const uint8_t *id, size_t *obj_len_p)
+ static herr_t
+ H5HF__tiny_op_real(H5HF_hdr_t *hdr, const uint8_t *id, H5HF_operator_t op, void *op_data)
+ {
+-    size_t enc_obj_size;        /* Encoded object size */
+-    herr_t ret_value = SUCCEED; /* Return value */
++    const uint8_t *trace_id = id;       /* Heap ID start for tracehash */
++    size_t         enc_obj_size;        /* Encoded object size */
++    herr_t         ret_value = SUCCEED; /* Return value */
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -247,6 +249,15 @@ H5HF__tiny_op_real(H5HF_hdr_t *hdr, const uint8_t *id, H5HF_operator_t op, void
+     if (op(id, enc_obj_size, op_data) < 0)
+         HGOTO_ERROR(H5E_HEAP, H5E_CANTOPERATE, FAIL, "application's callback failed");
+ 
++    {
++        TH_CALL_N(th, "hdf5.fractal_heap.tiny_object");
++        TH_IN_U64_TO(&th, (uint64_t)hdr->heap_addr);
++        TH_IN_BYTES_TO(&th, trace_id, hdr->id_len);
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)enc_obj_size);
++        TH_FINISH_TO(&th);
++    }
++
+ done:
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* end H5HF__tiny_op_real() */
+diff --git a/src/H5HG.c b/src/H5HG.c
+index 0354489f28d..f7d4699acfa 100644
+--- a/src/H5HG.c
++++ b/src/H5HG.c
+@@ -47,6 +47,7 @@
+ #include "H5HGpkg.h"     /* Global heaps				*/
+ #include "H5MFprivate.h" /* File memory management		*/
+ #include "H5MMprivate.h" /* Memory management			*/
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -582,6 +583,16 @@ H5HG_read(H5F_t *f, H5HG_t *hobj, void *object /*out*/, size_t *buf_size)
+         HGOTO_ERROR(H5E_RESOURCE, H5E_NOSPACE, NULL, "memory allocation failed");
+     H5MM_memcpy(object, p, size);
+ 
++    {
++        TH_CALL_N(th, "hdf5.global_heap.deref");
++        TH_IN_U64_TO(&th, (uint64_t)hobj->addr);
++        TH_IN_U64_TO(&th, (uint64_t)hobj->idx);
++        TH_OUT_BOOL_TO(&th, true);
++        TH_OUT_U64_TO(&th, (uint64_t)size);
++        TH_OUT_BYTES_TO(&th, object, size);
++        TH_FINISH_TO(&th);
++    }
++
+     /*
+      * Advance the heap in the CWFS list. We might have done this already
+      * with the H5AC_protect(), but it won't hurt to do it twice.
+diff --git a/src/H5Ocache.c b/src/H5Ocache.c
+index 8f0928f290e..3642ce33a9a 100644
+--- a/src/H5Ocache.c
++++ b/src/H5Ocache.c
+@@ -33,6 +33,7 @@
+ #include "H5FLprivate.h" /* Free lists                  */
+ #include "H5MMprivate.h" /* Memory management           */
+ #include "H5Opkg.h"      /* Object headers              */
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -267,6 +268,7 @@ H5O__cache_deserialize(const void *image, size_t len, void *_udata, bool *dirty)
+     H5O_t          *oh        = NULL;                     /* Object header read in */
+     H5O_cache_ud_t *udata     = (H5O_cache_ud_t *)_udata; /* User data for callback */
+     void           *ret_value = NULL;
++    TH_CALL_N(th, "hdf5.object_header.read");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -277,6 +279,7 @@ H5O__cache_deserialize(const void *image, size_t len, void *_udata, bool *dirty)
+     assert(udata->common.cont_msg_info);
+     assert(dirty);
+     assert(udata->oh == NULL);
++    TH_IN_U64_TO(&th, (uint64_t)udata->common.addr);
+ 
+     if (H5O__prefix_deserialize((const uint8_t *)image, len, udata) < 0)
+         HGOTO_ERROR(H5E_OHDR, H5E_CANTDECODE, NULL, "can't deserialize object header prefix");
+@@ -310,8 +313,23 @@ H5O__cache_deserialize(const void *image, size_t len, void *_udata, bool *dirty)
+ 
+     /* Set return value */
+     ret_value = oh;
++    size_t trace_nmesgs = 0;
++    for (size_t u = 0; u < oh->nmesgs; u++)
++        if (oh->mesg[u].type->id != H5O_NULL_ID && oh->mesg[u].type->id != H5O_CONT_ID)
++            trace_nmesgs++;
++    TH_OUT_U64_TO(&th, oh->version);
++    TH_OUT_U64_TO(&th, oh->version == H5O_VERSION_1 ? 0 : oh->flags);
++    TH_OUT_U64_TO(&th, oh->version == H5O_VERSION_1 ? oh->nlink : 1);
++    TH_OUT_U64_TO(&th, trace_nmesgs);
++    for (size_t u = 0; u < oh->nmesgs; u++) {
++        if (oh->mesg[u].type->id == H5O_NULL_ID || oh->mesg[u].type->id == H5O_CONT_ID)
++            continue;
++        TH_OUT_U64_TO(&th, oh->mesg[u].type->id);
++        TH_OUT_U64_TO(&th, oh->mesg[u].raw_size);
++    }
+ 
+ done:
++    TH_FINISH_TO(&th);
+     /* Release the [possibly partially initialized] object header on errors */
+     if (!ret_value && oh)
+         if (H5O__free(oh, false) < 0)
+diff --git a/src/H5Odtype.c b/src/H5Odtype.c
+index 7e04a3cf09c..da5e34b2dc2 100644
+--- a/src/H5Odtype.c
++++ b/src/H5Odtype.c
+@@ -21,6 +21,7 @@
+ #include "H5MMprivate.h" /* Memory management    */
+ #include "H5Opkg.h"      /* Object headers       */
+ #include "H5Tpkg.h"      /* Datatypes            */
++#include "H5tracehash_probe.h"
+ #include "H5VMprivate.h" /* Vectors and arrays   */
+ 
+ /* PRIVATE PROTOTYPES */
+@@ -1494,12 +1495,19 @@ H5O__dtype_decode(H5F_t *f, H5O_t *open_oh, unsigned H5_ATTR_UNUSED mesg_flags,
+     bool           skip;
+     H5T_t         *dt        = NULL;
+     const uint8_t *p_end     = NULL;
++    const uint8_t *trace_p   = p;
+     void          *ret_value = NULL;
++    TH_CALL_N(th, "hdf5.datatype.decode");
++    TH_CALL_N(th_props, "hdf5.datatype.properties");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+     assert(f);
+     assert(p);
++    if (p_size != SIZE_MAX) {
++        TH_IN_BYTES_TO(&th, trace_p, p_size);
++        TH_IN_BYTES_TO(&th_props, trace_p, p_size);
++    }
+ 
+     /* Allocate datatype message */
+     if (NULL == (dt = H5T__alloc()))
+@@ -1533,8 +1541,29 @@ H5O__dtype_decode(H5F_t *f, H5O_t *open_oh, unsigned H5_ATTR_UNUSED mesg_flags,
+ 
+     /* Set return value */
+     ret_value = dt;
++    TH_OUT_BOOL_TO(&th, 1);
++    TH_OUT_U64_TO(&th, (uint64_t)dt->shared->type);
++    if (p_size != SIZE_MAX && p_size >= 8) {
++        uint32_t trace_size = ((uint32_t)trace_p[4]) | ((uint32_t)trace_p[5] << 8) |
++                              ((uint32_t)trace_p[6] << 16) | ((uint32_t)trace_p[7] << 24);
++
++        TH_OUT_BOOL_TO(&th_props, 1);
++        TH_OUT_U64_TO(&th_props, (uint64_t)((trace_p[0] >> 4) & 0x0f));
++        TH_OUT_U64_TO(&th_props, (uint64_t)(trace_p[0] & 0x0f));
++        TH_OUT_BYTES_TO(&th_props, trace_p + 1, 3);
++        TH_OUT_U64_TO(&th_props, (uint64_t)trace_size);
++        TH_OUT_BYTES_TO(&th_props, trace_p + 8, p_size - 8);
++    }
++    else
++        TH_OUT_BOOL_TO(&th_props, 0);
+ 
+ done:
++    if (!ret_value) {
++        TH_OUT_BOOL_TO(&th, 0);
++        TH_OUT_BOOL_TO(&th_props, 0);
++    }
++    TH_FINISH_TO(&th);
++    TH_FINISH_TO(&th_props);
+     /* Cleanup on error */
+     if (!ret_value)
+         /* Free dt */
+diff --git a/src/H5Ofill.c b/src/H5Ofill.c
+index 7f111bfbf66..e07154e176e 100644
+--- a/src/H5Ofill.c
++++ b/src/H5Ofill.c
+@@ -25,6 +25,7 @@
+ #include "H5Opkg.h"      /* Object headers       */
+ #include "H5Pprivate.h"  /* Property lists       */
+ #include "H5Sprivate.h"  /* Dataspaces           */
++#include "H5tracehash_probe.h"
+ 
+ static void  *H5O__fill_old_decode(H5F_t *f, H5O_t *open_oh, unsigned mesg_flags, unsigned *ioflags,
+                                    size_t p_size, const uint8_t *p);
+@@ -191,8 +192,10 @@ H5O__fill_new_decode(H5F_t H5_ATTR_UNUSED *f, H5O_t H5_ATTR_UNUSED *open_oh,
+                      const uint8_t *p)
+ {
+     H5O_fill_t    *fill      = NULL;
++    const uint8_t *trace_p   = p;
+     const uint8_t *p_end     = p + p_size - 1; /* End of the p buffer */
+     void          *ret_value = NULL;           /* Return value */
++    TH_CALL_N(th, "hdf5.fill_value.decode");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -305,6 +308,22 @@ H5O__fill_new_decode(H5F_t H5_ATTR_UNUSED *f, H5O_t H5_ATTR_UNUSED *open_oh,
+ 
+     /* Set return value */
+     ret_value = (void *)fill;
++    TH_IN_BYTES_TO(&th, trace_p, p_size);
++    TH_OUT_BOOL_TO(&th, 1);
++    TH_OUT_U64_TO(&th, (uint64_t)fill->version);
++    TH_OUT_U64_TO(&th, (uint64_t)fill->alloc_time);
++    TH_OUT_U64_TO(&th, (uint64_t)fill->fill_time);
++    TH_OUT_BOOL_TO(&th, fill->fill_defined);
++    if (fill->buf && fill->size > 0) {
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)fill->size);
++        TH_OUT_BYTES_TO(&th, fill->buf, (size_t)fill->size);
++    }
++    else {
++        TH_OUT_BOOL_TO(&th, 0);
++        TH_OUT_U64_TO(&th, 0);
++    }
++    TH_FINISH_TO(&th);
+ 
+ done:
+     if (!ret_value && fill) {
+@@ -331,8 +350,10 @@ H5O__fill_old_decode(H5F_t *f, H5O_t *open_oh, unsigned H5_ATTR_UNUSED mesg_flag
+     H5O_fill_t    *fill      = NULL; /* Decoded fill value message */
+     htri_t         exists    = false;
+     H5T_t         *dt        = NULL;
++    const uint8_t *trace_p   = p;
+     const uint8_t *p_end     = p + p_size - 1; /* End of the p buffer */
+     void          *ret_value = NULL;           /* Return value */
++    TH_CALL_N(th, "hdf5.fill_value.decode");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -381,6 +402,22 @@ H5O__fill_old_decode(H5F_t *f, H5O_t *open_oh, unsigned H5_ATTR_UNUSED mesg_flag
+ 
+     /* Set return value */
+     ret_value = (void *)fill;
++    TH_IN_BYTES_TO(&th, trace_p, p_size);
++    TH_OUT_BOOL_TO(&th, 1);
++    TH_OUT_U64_TO(&th, 0);
++    TH_OUT_U64_TO(&th, (uint64_t)fill->alloc_time);
++    TH_OUT_U64_TO(&th, (uint64_t)fill->fill_time);
++    TH_OUT_BOOL_TO(&th, fill->fill_defined);
++    if (fill->buf && fill->size > 0) {
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)fill->size);
++        TH_OUT_BYTES_TO(&th, fill->buf, (size_t)fill->size);
++    }
++    else {
++        TH_OUT_BOOL_TO(&th, 0);
++        TH_OUT_U64_TO(&th, 0);
++    }
++    TH_FINISH_TO(&th);
+ 
+ done:
+     if (dt)
+diff --git a/src/H5Olayout.c b/src/H5Olayout.c
+index d230feb9925..1e29c265a9f 100644
+--- a/src/H5Olayout.c
++++ b/src/H5Olayout.c
+@@ -23,6 +23,7 @@
+ #include "H5FLprivate.h" /* Free Lists                               */
+ #include "H5MMprivate.h" /* Memory management                        */
+ #include "H5Opkg.h"      /* Object headers                           */
++#include "H5tracehash_probe.h"
+ 
+ /* Local macros */
+ 
+@@ -86,11 +87,13 @@ H5O__layout_decode(H5F_t *f, H5O_t H5_ATTR_UNUSED *open_oh, unsigned H5_ATTR_UNU
+     const uint8_t *p_end     = p + p_size - 1; /* End of the p buffer */
+     H5O_layout_t  *mesg      = NULL;
+     void          *ret_value = NULL;
++    TH_CALL_N(th, "hdf5.data_layout.decode");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+     assert(f);
+     assert(p);
++    TH_IN_BYTES_TO(&th, p, p_size);
+ 
+     if (NULL == (mesg = H5FL_CALLOC(H5O_layout_t)))
+         HGOTO_ERROR(H5E_RESOURCE, H5E_CANTALLOC, NULL, "memory allocation failed");
+@@ -563,8 +566,15 @@ H5O__layout_decode(H5F_t *f, H5O_t H5_ATTR_UNUSED *open_oh, unsigned H5_ATTR_UNU
+ 
+     /* Set return value */
+     ret_value = mesg;
++    TH_OUT_BOOL_TO(&th, 1);
++    TH_OUT_U64_TO(&th, mesg->version);
++    TH_OUT_U64_TO(&th, (uint64_t)mesg->type);
++    TH_OUT_U64_TO(&th, (uint64_t)(mesg->type == H5D_CHUNKED ? mesg->storage.u.chunk.idx_type : 0));
+ 
+ done:
++    if (!ret_value)
++        TH_OUT_BOOL_TO(&th, 0);
++    TH_FINISH_TO(&th);
+     if (ret_value == NULL) {
+         if (mesg) {
+             if (mesg->type == H5D_VIRTUAL)
+diff --git a/src/H5Opline.c b/src/H5Opline.c
+index d0b5322dd97..3a84ca1efcd 100644
+--- a/src/H5Opline.c
++++ b/src/H5Opline.c
+@@ -22,6 +22,7 @@
+ #include "H5FLprivate.h" /* Free Lists                   */
+ #include "H5MMprivate.h" /* Memory management            */
+ #include "H5Opkg.h"      /* Object headers               */
++#include "H5tracehash_probe.h"
+ #include "H5Zpkg.h"      /* Data filters                 */
+ 
+ /* PRIVATE PROTOTYPES */
+@@ -115,11 +116,13 @@ H5O__pline_decode(H5F_t H5_ATTR_UNUSED *f, H5O_t H5_ATTR_UNUSED *open_oh, unsign
+     size_t             i;                          /* Local index variable */
+     const uint8_t     *p_end     = p + p_size - 1; /* End of the p buffer */
+     void              *ret_value = NULL;
++    TH_CALL_N(th, "hdf5.filter_pipeline.decode");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+     assert(f);
+     assert(p);
++    TH_IN_BYTES_TO(&th, p, p_size);
+ 
+     /* Allocate space for I/O pipeline message */
+     if (NULL == (pline = H5FL_CALLOC(H5O_pline_t)))
+@@ -244,8 +247,14 @@ H5O__pline_decode(H5F_t H5_ATTR_UNUSED *f, H5O_t H5_ATTR_UNUSED *open_oh, unsign
+ 
+     /* Set return value */
+     ret_value = pline;
++    TH_OUT_BOOL_TO(&th, 1);
++    TH_OUT_U64_TO(&th, pline->version);
++    TH_OUT_U64_TO(&th, pline->nused);
+ 
+ done:
++    if (!ret_value)
++        TH_OUT_BOOL_TO(&th, 0);
++    TH_FINISH_TO(&th);
+     if (!ret_value && pline) {
+         H5O__pline_reset(pline);
+         H5O__pline_free(pline);
+diff --git a/src/H5Osdspace.c b/src/H5Osdspace.c
+index 7c2fc52c496..8e593a48174 100644
+--- a/src/H5Osdspace.c
++++ b/src/H5Osdspace.c
+@@ -19,6 +19,7 @@
+ #include "H5FLprivate.h" /* Free lists                           */
+ #include "H5Opkg.h"      /* Object headers		  	*/
+ #include "H5Spkg.h"      /* Dataspaces 				*/
++#include "H5tracehash_probe.h"
+ 
+ /* PRIVATE PROTOTYPES */
+ static void  *H5O__sdspace_decode(H5F_t *f, H5O_t *open_oh, unsigned mesg_flags, unsigned *ioflags,
+@@ -106,10 +107,12 @@ H5O__sdspace_decode(H5F_t *f, H5O_t H5_ATTR_UNUSED *open_oh, unsigned H5_ATTR_UN
+                     unsigned H5_ATTR_UNUSED *ioflags, size_t p_size, const uint8_t *p)
+ {
+     const uint8_t *p_end = p + p_size - 1; /* End of the p buffer */
++    const uint8_t *trace_p = p;            /* Original raw message buffer */
+     H5S_extent_t  *sdim  = NULL;           /* New extent dimensionality structure */
+     unsigned       flags, version;
+     unsigned       i;
+     void          *ret_value = NULL; /* Return value */
++    TH_CALL_N(th, "hdf5.dataspace.extent");
+ 
+     FUNC_ENTER_PACKAGE
+ 
+@@ -217,6 +220,22 @@ H5O__sdspace_decode(H5F_t *f, H5O_t H5_ATTR_UNUSED *open_oh, unsigned H5_ATTR_UN
+ 
+     /* Set return value */
+     ret_value = (void *)sdim;
++    TH_IN_BYTES_TO(&th, trace_p, p_size);
++    TH_OUT_BOOL_TO(&th, 1);
++    TH_OUT_U64_TO(&th, (uint64_t)sdim->version);
++    TH_OUT_U64_TO(&th, (uint64_t)sdim->rank);
++    TH_OUT_U64_TO(&th, (uint64_t)flags);
++    TH_OUT_U64_TO(&th, (uint64_t)sdim->type);
++    TH_OUT_U64_TO(&th, (uint64_t)sdim->rank);
++    for (i = 0; i < sdim->rank; i++)
++        TH_OUT_U64_TO(&th, (uint64_t)sdim->size[i]);
++    TH_OUT_BOOL_TO(&th, (sdim->max != NULL));
++    if (sdim->max) {
++        TH_OUT_U64_TO(&th, (uint64_t)sdim->rank);
++        for (i = 0; i < sdim->rank; i++)
++            TH_OUT_U64_TO(&th, (uint64_t)sdim->max[i]);
++    }
++    TH_FINISH_TO(&th);
+ 
+ done:
+     if (!ret_value && sdim) {
+diff --git a/src/H5Sselect.c b/src/H5Sselect.c
+index e8f3ae4a206..10c42c5ef1a 100644
+--- a/src/H5Sselect.c
++++ b/src/H5Sselect.c
+@@ -31,6 +31,7 @@
+ #include "H5MMprivate.h" /* Memory management                    */
+ #include "H5Spkg.h"      /* Dataspaces 				*/
+ #include "H5VMprivate.h" /* Vector and array functions		*/
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -525,8 +526,10 @@ H5S_select_deserialize(H5S_t **space, const uint8_t **p, const size_t p_size)
+ {
+     uint32_t       sel_type;         /* Pointer to the selection type */
+     herr_t         ret_value = FAIL; /* Return value */
++    const uint8_t *trace_p   = *p;   /* Original serialized selection buffer */
+     const uint8_t *p_end     = NULL; /* Pointer to last valid byte in buffer */
+     bool           skip      = false;
++    TH_CALL_N(th, "hdf5.selection.deserialize");
+ 
+     FUNC_ENTER_NOAPI(FAIL)
+ 
+@@ -570,6 +573,12 @@ H5S_select_deserialize(H5S_t **space, const uint8_t **p, const size_t p_size)
+ 
+     if (ret_value < 0)
+         HGOTO_ERROR(H5E_DATASPACE, H5E_CANTLOAD, FAIL, "can't deserialize selection");
++    if (!skip) {
++        TH_IN_BYTES_TO(&th, trace_p, (size_t)(*p - trace_p));
++        TH_OUT_BOOL_TO(&th, 1);
++        TH_OUT_U64_TO(&th, (uint64_t)sel_type);
++        TH_FINISH_TO(&th);
++    }
+ 
+ done:
+     FUNC_LEAVE_NOAPI(ret_value)
+diff --git a/src/H5Tvlen.c b/src/H5Tvlen.c
+index fc0ff4b18a8..a0574b405d5 100644
+--- a/src/H5Tvlen.c
++++ b/src/H5Tvlen.c
+@@ -31,6 +31,7 @@
+ #include "H5MMprivate.h" /* Memory management    */
+ #include "H5Tpkg.h"      /* Datatypes            */
+ #include "H5VLprivate.h" /* Virtual Object Layer                     */
++#include "H5tracehash_probe.h"
+ 
+ /****************/
+ /* Local Macros */
+@@ -839,6 +840,14 @@ H5T__vlen_disk_read(H5VL_object_t *file, void *_vl, void *buf, size_t len)
+     if (H5VL_blob_get(file, vl, buf, len, NULL) < 0)
+         HGOTO_ERROR(H5E_DATATYPE, H5E_CANTGET, FAIL, "unable to get blob");
+ 
++    {
++        TH_CALL_N(th, "hdf5.vlen.read");
++        TH_IN_U64_TO(&th, (uint64_t)len);
++        TH_OUT_BOOL_TO(&th, true);
++        TH_OUT_BYTES_TO(&th, buf, len);
++        TH_FINISH_TO(&th);
++    }
++
+ done:
+     FUNC_LEAVE_NOAPI(ret_value)
+ } /* end H5T__vlen_disk_read() */
+diff --git a/src/H5Z.c b/src/H5Z.c
+index 76c71885593..7e100d071e9 100644
+--- a/src/H5Z.c
++++ b/src/H5Z.c
+@@ -22,6 +22,7 @@
+ #include "H5Pprivate.h"  /* Property lists      */
+ #include "H5PLprivate.h" /* Plugins             */
+ #include "H5Sprivate.h"  /* Dataspace functions */
++#include "H5tracehash_probe.h"
+ #include "H5Zpkg.h"      /* Data filters        */
+ 
+ #ifdef H5_HAVE_SZLIB_H
+@@ -1374,6 +1375,7 @@ H5Z_pipeline(const H5O_pline_t *pline, unsigned flags, unsigned *filter_mask /*i
+     unsigned tmp_flags;
+     size_t   i;
+     herr_t   ret_value = SUCCEED; /* Return value */
++    TH_CALL_N(th, "hdf5.filter_pipeline.apply");
+ 
+     FUNC_ENTER_NOAPI(FAIL)
+ 
+@@ -1383,6 +1385,10 @@ H5Z_pipeline(const H5O_pline_t *pline, unsigned flags, unsigned *filter_mask /*i
+     assert(buf_size && *buf_size > 0);
+     assert(buf && *buf);
+     assert(!pline || pline->nused < H5Z_MAX_NFILTERS);
++    TH_IN_U64_TO(&th, pline ? pline->nused : 0);
++    TH_IN_U64_TO(&th, flags);
++    TH_IN_U64_TO(&th, *filter_mask);
++    TH_IN_U64_TO(&th, *nbytes);
+ 
+     /* clang-format off */
+ 
+@@ -1564,6 +1570,10 @@ H5Z_pipeline(const H5O_pline_t *pline, unsigned flags, unsigned *filter_mask /*i
+     *filter_mask = failed;
+ 
+ done:
++    TH_OUT_BOOL_TO(&th, ret_value >= 0);
++    TH_OUT_U64_TO(&th, filter_mask ? *filter_mask : 0);
++    TH_OUT_U64_TO(&th, nbytes ? *nbytes : 0);
++    TH_FINISH_TO(&th);
+     FUNC_LEAVE_NOAPI(ret_value)
+ 
+ /* clang-format on */

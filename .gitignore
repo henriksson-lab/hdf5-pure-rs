@@ -5,6 +5,7 @@ derive/Cargo.lock
 .codex
 scripts/__pycache__/
 hdf5/
+hdf5-target/
 tools/tracehash/
 *.h5
 !hdf5-pure-rust/tests/data/**/*.h5
