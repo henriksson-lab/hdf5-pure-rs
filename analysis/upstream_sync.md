@@ -166,7 +166,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | a3cf1ea82c | 2026-09-25 | Fix CVE issues related to Nbit/Fletcher32 decode paths (#6497) | B3 | ported | already present: nbit rejects short/mismatched cd_values, zero size, size overflow, and bounds every parameter and stream read via slices; fletcher32 rejects short input | |
 | 33f5120a82 | 2026-09-29 | Update VS version for Windows ARM64 builds (#6688) | - | N/A | no src/: .github | |
 | 0761c9ee2b | 2026-10-01 | Mask h5ls tintascii test reference output (#6682) | - | N/A | no src/: tools | |
-| 6fd5deec90 | 2026-10-01 | Fix the page buffer's metadata reservation and page-count accounting (#6686) | B6 | todo |  | |
+| 6fd5deec90 | 2026-10-01 | Fix the page buffer's metadata reservation and page-count accounting (#6686) | B6 | N/A | raw/meta page-count accounting; engine/page_buffer.rs keeps one untyped page pool and sect_small_merge never evicts page-buffer entries | |
 | cf75680f44 | 2026-10-01 | Enable zlib and szip in CI jobs that were building without them (#6696) | - | N/A | no src/: .github | |
 | d3a1945695 | 2026-10-02 | build(deps): bump the github-actions group with 10 updates (#6713) | - | N/A | no src/: .github | |
 | 91fc37c332 | 2026-10-03 | Fix NULL pointer dereferences in H5HL_protect and H5HL_unprotect (#6377) | B1 | N/A | NULL-pointer/cache-pin guard in H5HL_unprotect; Rust local heap has no pinned raw pointers | |
@@ -262,10 +262,10 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 22da06e2fc | 2026-11-23 | Require approval from every manually requested reviewer in the review checklist (#6904) | - | N/A | no src/: .github | |
 | 415f6393a8 | 2026-11-23 | Set up Intel oneAPI on Windows as Intel's oneapi-ci does (#6828) | - | N/A | no src/: .gitattributes, .github | |
 | 31715cc6d3 | 2026-11-24 | Fix always-true comparison warning in H5Znbit.c (#6773) | B3 | N/A | compiler warning in nbit parameter checks | |
-| 89bb7204fb | 2026-11-24 | Fix incorrect page buffer error checks (#6889) | B6 | todo |  | |
+| 89bb7204fb | 2026-11-24 | Fix incorrect page buffer error checks (#6889) | B6 | N/A | dead herr_t comparison fix in H5PB/H5Centry error paths; no counterpart | |
 | a73e26f9a9 | 2026-11-24 | Modify H5_API_INTLOCK/H5_API_INTUNLOCK to only unlock the mutex if it was successfully locked (#6894) | B8 | todo |  | |
 | b32cc3c776 | 2026-11-24 | Set H5_DEFAULT_PLUGINDIR for Windows Intel and MacOS Clang binaries (#6908) | - | N/A | no src/: .github | |
-| a72c646d82 | 2026-11-25 | Fix typo in NDEBUG preprocessor directive (#6910) | B6 | todo |  | |
+| a72c646d82 | 2026-11-25 | Fix typo in NDEBUG preprocessor directive (#6910) | B6 | N/A | NDEBUG typo in H5Centry.c debug code | |
 | 849ded9d6c | 2026-11-25 | Disable SZ3 for cygwin and openmpi workflows. (#6907) | - | N/A | no src/: .github | |
 | 9e1645bfdb | 2026-11-30 | Add contente of CHANGELOG.md from the HDF5 2.3.0 release. (#6913) | - | N/A | no src/: release_docs | |
 | 978fd2c3c1 | 2026-11-30 | fix(h5diff): bound strlen on fixed-length null-terminated strings (#6888) | - | N/A | no src/: release_docs, tools | |
@@ -289,7 +289,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 0714529e0a | 2026-12-10 | Add an AI tool use policy to CONTRIBUTING.md (#6806) | - | N/A | no src/: .github, CONTRIBUTING.md | |
 | 7d3f2397e2 | 2026-12-14 | Check VDS source selections against the source dataset's extent (#6936) | B4 | ported | check_virtual_source_rank / check_virtual_source_selection on source read and projection (hl/dataset/virtual_dataset.rs); nested-VDS out-of-extent reads now fail like libhdf5; regression test in tests/upstream_sync_test.rs | |
 | 76cccacb2d | 2026-12-16 | Free allocated point list on failure in H5S_select_elements() (#6970) | B1 | N/A | memory leak on failure path; Rust frees by ownership | |
-| 1a319c511a | 2026-12-16 | Close file free space manager on error in H5MF_get_free_sections (#6959) | B6 | todo |  | |
+| 1a319c511a | 2026-12-16 | Close file free space manager on error in H5MF_get_free_sections (#6959) | B6 | N/A | close free-space manager on error in H5MF_get_free_sections; Rust get_free_sections borrows an always-open in-memory manager and cannot fail | |
 | 74a794c230 | 2026-12-16 | Remove All Graphviz Installs from Workflows (#6990) | - | N/A | no src/: .github | |
 | 68c1cd072f | 2026-12-16 | Track major, minor and patch releases in the README progress badges (#6992) | - | N/A | no src/: .github, README.md | |
 | 26c0c87455 | 2026-12-17 | Fix propagation of library-private compile definitions (#6983) | - | N/A | CMake | |
