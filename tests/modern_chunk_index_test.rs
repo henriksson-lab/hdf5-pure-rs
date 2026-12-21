@@ -1057,3 +1057,33 @@ fn test_scaleoffset_float_parity_vectors() {
         assert!((*actual - expected).abs() < 0.0011);
     }
 }
+
+/// Layout message version 5 (`H5O_LAYOUT_VERSION_5`, libhdf5 2.x with the
+/// V200 low bound): filtered chunk sizes in the fixed-array, extensible-array
+/// and v2 B-tree indexes are "size of lengths" wide. The fixture was written
+/// with h5py and rewritten by libhdf5 2.4.0 (`h5repack --low=5 --high=5` with
+/// `-f` filter options so the datasets are recreated); `plain` keeps layout v4
+/// because it is unfiltered. libhdf5 1.14 cannot open the v5 datasets.
+#[test]
+fn layout_v5_chunk_indexes_read() {
+    let file = File::open("tests/data/hdf5_ref/layout_v5_chunk_indexes.h5").unwrap();
+    let expected = (0..23 * 11).map(|i| i * 7 - 50).collect::<Vec<i32>>();
+    for (name, version, index) in [
+        ("farray", 5, ChunkIndexType::FixedArray),
+        ("earray", 5, ChunkIndexType::ExtensibleArray),
+        ("btree2", 5, ChunkIndexType::BTreeV2),
+        ("single", 5, ChunkIndexType::SingleChunk),
+        ("plain", 4, ChunkIndexType::FixedArray),
+    ] {
+        let ds = file.dataset(name).unwrap();
+        let info = ds.info().unwrap();
+        assert_eq!(info.layout.version, version, "{name}");
+        assert_eq!(info.layout.chunk_index_type, Some(index), "{name}");
+        assert_eq!(ds.read::<i32>().unwrap(), expected, "{name}");
+        assert_eq!(
+            ds.read_slice::<i32, _>((20..23, 9..11)).unwrap(),
+            [1553, 1560, 1630, 1637, 1707, 1714],
+            "{name} slice"
+        );
+    }
+}

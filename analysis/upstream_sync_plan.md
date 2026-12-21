@@ -236,7 +236,11 @@ B9/B10 → Phase 2.
   width in the fixed-array, extensible-array and v2 B-tree chunk indexes
   (`H5F_SIZEOF_SIZE` instead of the v4 formula `1 + bytes(chunk size)`).
   Not an upstream commit in range, so it is tracked here, not in
-  upstream_sync.md.
+  upstream_sync.md. **Resolved 2026-12-21**: the decoder accepts versions
+  up to `H5O_LAYOUT_VERSION_LATEST` (5); the index readers already used the
+  "size of lengths" width for `version > 4`. Fixture
+  `tests/data/hdf5_ref/layout_v5_chunk_indexes.h5` (written by libhdf5 2.4.0)
+  covers fixed array, extensible array, v2 B-tree and single chunk.
 
 ## Batch results (2026-12-21)
 

@@ -158,7 +158,9 @@ impl DataLayoutMessage {
         let ss = usize::from(sizeof_size);
         match version {
             1 | 2 => Self::decode_v1_v2(data, version, sa),
-            3 | 4 => Self::decode_v3_v4(data, version, sa, ss),
+            // Versions 4 and 5 (H5O_LAYOUT_VERSION_LATEST) share an encoding; v5 only
+            // widens the filtered chunk-size field of the chunk indexes.
+            3..=5 => Self::decode_v3_v4(data, version, sa, ss),
             _ => Err(Error::InvalidFormat(format!(
                 "data layout message version {version}"
             ))),
