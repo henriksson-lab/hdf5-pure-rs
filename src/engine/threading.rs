@@ -607,6 +607,67 @@ pub fn atomic_init_usize(value: usize) -> AtomicUsize {
     AtomicUsize::new(value)
 }
 
+/// Worker count of the global internal thread pool (`H5TS_pool_g`); 0 when
+/// no pool exists. Rust spawns scoped workers for each concurrent section
+/// instead of keeping threads parked, so the pool is just its size.
+static H5TS_POOL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// `H5TS_currently_concurrent_g`: set while a concurrent section runs, so a
+/// second section does not start inside or alongside it.
+static H5TS_CURRENTLY_CONCURRENT: AtomicBool = AtomicBool::new(false);
+
+/// `H5TSset_internal_threads` (upstream 1d946c7028, c0679f6bf5): set the
+/// number of threads the library may use to accelerate parallelizable
+/// operations, currently raw data reads of chunked datasets. A value of 0 or
+/// 1 destroys the pool and disables internal multithreading; a single worker
+/// has no benefit over the serial algorithm.
+#[allow(non_snake_case)]
+pub fn H5TSset_internal_threads(num_threads: u32) -> crate::error::Result<()> {
+    let threads = if num_threads > 1 {
+        usize::try_from(num_threads).map_err(|_| {
+            crate::error::Error::InvalidFormat("internal thread count overflows usize".into())
+        })?
+    } else {
+        0
+    };
+    H5TS_POOL_THREADS.store(threads, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Number of worker threads in the global pool, or 0 when it does not exist.
+#[allow(non_snake_case)]
+pub fn H5TS_pool_threads() -> usize {
+    H5TS_POOL_THREADS.load(Ordering::SeqCst)
+}
+
+/// Whether a concurrent section is currently running.
+#[allow(non_snake_case)]
+pub fn H5TS_currently_concurrent() -> bool {
+    H5TS_CURRENTLY_CONCURRENT.load(Ordering::SeqCst)
+}
+
+/// Guard for a concurrent section; clears `H5TS_currently_concurrent` on drop.
+pub struct H5TSConcurrentSection {
+    _private: (),
+}
+
+impl H5TSConcurrentSection {
+    /// Enter a concurrent section, or return `None` when one is already
+    /// running.
+    pub fn enter() -> Option<Self> {
+        H5TS_CURRENTLY_CONCURRENT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self { _private: () })
+    }
+}
+
+impl Drop for H5TSConcurrentSection {
+    fn drop(&mut self) {
+        H5TS_CURRENTLY_CONCURRENT.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

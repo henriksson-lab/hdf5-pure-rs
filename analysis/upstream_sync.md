@@ -150,11 +150,11 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 355f67ac37 | 2026-09-11 | Close datatype IDs derived from memory type in the JNI translation helpers (#6594) | - | N/A | no src/: java, release_docs | |
 | 10f1af5528 | 2026-09-12 | check object header message size after decoding its header (#6589) | B1 | ported | already present: object_header/msg.rs checks payload end from data_start (after message header) for v1 and v2 | |
 | 7489f285be | 2026-09-12 | Fix clang-format-fix.yml: give EndBug/add-and-commit its own push token (#6669) | - | N/A | no src/: .github | |
-| 1d946c7028 | 2026-09-15 | Implement internally concurrent multithreading for chunk dataset I/O reads (#6645) | B8 | todo |  | |
+| 1d946c7028 | 2026-09-15 | Implement internally concurrent multithreading for chunk dataset I/O reads (#6645) | B8 | ported | engine::threading::H5TSset_internal_threads, DatasetAccess/DataTransfer io_threads, Dataset::chunk_may_use_threading + chunk_read_threaded/chunk_thread_read (hl/dataset/chunk_read.rs); full chunked reads use the selected-chunk path when threads are on; tests/internal_threads_test.rs | |
 | 31d9d3c322 | 2026-09-15 | Fix release-progress badges to read native issue-level Priority field (#6668) | - | N/A | no src/: .github, README.md, release_docs | |
 | 46323c29b8 | 2026-09-15 | review-checklist: ping assignee(s) and label PRs once fully signed off (#6672) | - | N/A | no src/: .github | |
 | 13ee717432 | 2026-09-18 | Increase characters for Priority. (#6676) | - | N/A | no src/: .github | |
-| 74728d39d3 | 2026-09-22 | Delay allocating chunk buffer until threaded section during threaded chunk reads (#6674) | B8 | todo |  | |
+| 74728d39d3 | 2026-09-22 | Delay allocating chunk buffer until threaded section during threaded chunk reads (#6674) | B8 | ported | each worker allocates its chunk buffer itself (one reused Vec per worker) | |
 | ae8919a117 | 2026-09-23 | Changes blank issue template to non-security issue (#6678) | - | N/A | no src/: .github | |
 | b3291056e0 | 2026-09-23 | Fix enum ASCII claim and compound Name copy-paste error in format spec (#6610) (#6680) | - | N/A | no src/: docs | |
 | 3e023fa22d | 2026-09-23 | Fix Group/Link Info Status wording and undocumented defaults (#6616) (#6681) | - | N/A | no src/: docs | |
@@ -184,12 +184,12 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 4ab9223de4 | 2026-10-12 | ci: update NVHPC version to 26.9 (#6726) | - | N/A | no src/: .github | |
 | c8f58d6f8b | 2026-10-13 | ci: fix clang-format auto-fix workflow failing to push (#6729) | - | N/A | no src/: .github | |
 | 89490d928e | 2026-10-15 | ci: update AOCC to 5.2.0 and OpenMPI to 5.0.11 (#6730) | - | N/A | no src/: .github | |
-| ab5df5526c | 2026-10-15 | Separate internal threading from API thread safety (#6675) | B8 | todo |  | |
+| ab5df5526c | 2026-10-15 | Separate internal threading from API thread safety (#6675) | B8 | N/A | separates internal threading from the global API lock; Rust has no API lock, workers only take the file reader lock | |
 | 183c895ba1 | 2026-10-20 | Document that static library may need the threads library (#6752) | - | N/A | no src/: release_docs | |
 | 7e2c2967e7 | 2026-10-20 | Fixes heap buffer over-read in scale-offset decode (#6718) | B3 | ported | full-precision payload length checked before the output allocation (filters/scaleoffset.rs); other bounds already present | |
 | 07129ce4eb | 2026-10-21 | Validate metadata cache load sizes before allocation (#6506) | B1 | ported | explicit undefined-address and addr+size overflow errors in continuation decode (object_header/chunk.rs, engine H5O__cont_decode*); load-size-vs-EOA check already effectively present: reader bounds allocations by file size | |
 | 761c5e8726 | 2026-10-21 | Detect filtered chunk size overflow with small size of sizes (#6518) | B2 | ported | already present: writer append_encoded_size rejects a filtered single-chunk size that does not fit sizeof_size; layout v5 not written by Rust | |
-| d3f4586b45 | 2026-10-21 | Implement thread-safe filters (#6710) | B8 | todo |  | |
+| d3f4586b45 | 2026-10-21 | Implement thread-safe filters (#6710) | B8 | ported | filters run concurrently on workers; all Rust filters are built in and thread-safe, there is no user filter registration, so no H5Z_FEAT_FILTER_THREADSAFE flag is needed | |
 | cdb13c4de9 | 2026-10-21 | Bound filter header reads to the stored chunk length (#6585) | B3 | ported | fletcher32 now rejects a chunk of exactly 4 bytes; scale-offset reads already bounded by the stored chunk slice; szip has no Rust decoder | |
 | fdacdf2244 | 2026-10-21 | Skip dsets missing-filter test for non-default-compatible VFDs (#6763) | - | N/A | no src/: test | |
 | d42a2383dc | 2026-10-21 | Do not push an error when a driver has no info block (#6652) | B7 | already present | FileAccess::driver_info returns None with no error for drivers without an info block | |
@@ -206,7 +206,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 62c5dd259c | 2026-10-23 | Fix ttsafe rwlock writer starvation and two big-endian test failures (#6744) | - | N/A | no src/: HDF5Examples, test | |
 | bee3442edb | 2026-10-24 | Fixed Release Package Description for FFM (#6714) | - | N/A | no src/: .github, java, release_docs | |
 | 5d1d4f9900 | 2026-10-26 | Moves the EOL series to below the Release Progress (#6783) | - | N/A | no src/: README.md | |
-| 5bfabd5bba | 2026-10-26 | Remove API lock for memory management wrappers (#6775) | B8 | todo |  | |
+| 5bfabd5bba | 2026-10-26 | Remove API lock for memory management wrappers (#6775) | B8 | N/A | API lock removal for H5allocate_memory etc.; no API lock in Rust | |
 | f586739f09 | 2026-10-26 | Fix Fortran subfiling test failure with Open MPI 5.0.x before 5.0.9 (#6786) | - | N/A | no src/: fortran | |
 | e170b318a1 | 2026-10-26 | Remove max cache entry size assertion (#6781) | B1 | N/A | Rust metadata cache never had H5C_MAX_ENTRY_SIZE; nothing to remove | |
 | 21e852529e | 2026-10-26 | Fix set_local and filter callbacks being called for filters whose can_apply callback returns false (#6782) | B3 | N/A | universal filter mask for optional filters whose can_apply is false: the Rust writer has no optional-filter can_apply/set_local prelude (built-in filters are mandatory and fail on unsuitable types); reader already honors per-chunk filter masks | |
@@ -248,10 +248,10 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | da7ad41c58 | 2026-11-09 | Fix CI main.yml builds and list each matrix configuration once (#6854) | - | N/A | no src/: .github | |
 | 348d507bdb | 2026-11-09 | ci: downgrade implicit-int/int-conversion errors when building HDF-EOS5 (#6868) | - | N/A | no src/: .github | |
 | fc0a663977 | 2026-11-09 | test: split test_basic_io() in vds.c to fix -Wframe-larger-than (#6737) | - | N/A | no src/: test | |
-| c0679f6bf5 | 2026-11-10 | Avoid creating a thread pool with H5TSset_internal_threads when num_threads==1 (#6867) | B8 | todo |  | |
-| 78c25cf819 | 2026-11-10 | Free uncached chunks in H5D__chunk_thread_read() (#6871) | B8 | todo |  | |
-| 55e183236f | 2026-11-10 | Allow plugins that report they do not reenter the HDF5 API to call H5E functions (#6870) | B8 | todo |  | |
-| 643def42d1 | 2026-11-11 | Disable errors on internal child threads when disabled on the parent thread (#6872) | B8 | todo |  | |
+| c0679f6bf5 | 2026-11-10 | Avoid creating a thread pool with H5TSset_internal_threads when num_threads==1 (#6867) | B8 | ported | H5TSset_internal_threads(0 or 1) leaves no pool | |
+| 78c25cf819 | 2026-11-10 | Free uncached chunks in H5D__chunk_thread_read() (#6871) | B8 | ported | uncached chunk buffers are not held until the end of the read; no chunk cache in the Rust read path | |
+| 55e183236f | 2026-11-10 | Allow plugins that report they do not reenter the HDF5 API to call H5E functions (#6870) | B8 | N/A | plugins calling H5E functions under the API lock; no dynamic plugins or API lock in Rust | |
+| 643def42d1 | 2026-11-11 | Disable errors on internal child threads when disabled on the parent thread (#6872) | B8 | N/A | pausing error printing on workers; Rust workers return their error to the caller and never print an error stack | |
 | fd4a660098 | 2026-11-11 | Update macos os in workflows. (#6873) | - | N/A | no src/: .github | |
 | 0bb09e0344 | 2026-11-11 | Set default plugin path for Windows binary builds (#6874) | - | N/A | no src/: .github | |
 | fffcabb3ef | 2026-11-16 | Update develop version to 2.4.0 (#6879) | B5 | N/A | H5_VERS_MINOR bump; see 4b1ffa68a8 | |
@@ -263,7 +263,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 415f6393a8 | 2026-11-23 | Set up Intel oneAPI on Windows as Intel's oneapi-ci does (#6828) | - | N/A | no src/: .gitattributes, .github | |
 | 31715cc6d3 | 2026-11-24 | Fix always-true comparison warning in H5Znbit.c (#6773) | B3 | N/A | compiler warning in nbit parameter checks | |
 | 89bb7204fb | 2026-11-24 | Fix incorrect page buffer error checks (#6889) | B6 | N/A | dead herr_t comparison fix in H5PB/H5Centry error paths; no counterpart | |
-| a73e26f9a9 | 2026-11-24 | Modify H5_API_INTLOCK/H5_API_INTUNLOCK to only unlock the mutex if it was successfully locked (#6894) | B8 | todo |  | |
+| a73e26f9a9 | 2026-11-24 | Modify H5_API_INTLOCK/H5_API_INTUNLOCK to only unlock the mutex if it was successfully locked (#6894) | B8 | N/A | H5_API_INTLOCK macro fix | |
 | b32cc3c776 | 2026-11-24 | Set H5_DEFAULT_PLUGINDIR for Windows Intel and MacOS Clang binaries (#6908) | - | N/A | no src/: .github | |
 | a72c646d82 | 2026-11-25 | Fix typo in NDEBUG preprocessor directive (#6910) | B6 | N/A | NDEBUG typo in H5Centry.c debug code | |
 | 849ded9d6c | 2026-11-25 | Disable SZ3 for cygwin and openmpi workflows. (#6907) | - | N/A | no src/: .github | |
@@ -278,7 +278,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 818e0b5367 | 2026-12-01 | Update CHANGELOG.md (remove HDF5 2.3.0 entries) (#6922) | - | N/A | no src/: release_docs | |
 | 9040574a3e | 2026-12-02 | Fix and update GitHub Actions SHA pins (#6925) | - | N/A | no src/: .github | |
 | 9ca2e240e8 | 2026-12-02 | Fix library install_name path on MacOS (#6884) | - | N/A | no src/: config | |
-| 77c856b333 | 2026-12-02 | Detect pthread cancellation support at configure time (#6916) | B8 | todo |  | |
+| 77c856b333 | 2026-12-02 | Detect pthread cancellation support at configure time (#6916) | B8 | N/A | configure-time pthread cancellation detection | |
 | c8cc1110e7 | 2026-12-04 | Fix crashes in the JNI binary export of variable-length strings (#6882) | - | N/A | no src/: java, release_docs | |
 | 9f6e03133e | 2026-12-04 | Fix conversion of small negative floats to signed integers (#6738) | B5 | already present | Rust clamp_float_to_integer truncates toward zero; regression test small_negative_floats_convert_to_zero (1.14.5 returns INT_MIN for big-endian -0.25) | |
 | 0078fc52ad | 2026-12-05 | test: scale the serial vds test's version-bound loop by the TestExpress level (#6809) | - | N/A | no src/: test | |

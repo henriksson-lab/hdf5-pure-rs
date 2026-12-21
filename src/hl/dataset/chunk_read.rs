@@ -42,6 +42,19 @@ struct ChunkRead {
     size: usize,
 }
 
+/// The parts of a chunked hyperslab read that every worker shares
+/// (`H5D_threaded_io_info_t`).
+struct ThreadedChunkIo<'a> {
+    info: &'a DatasetInfo,
+    chunk_dims: &'a [u64],
+    shape: &'a [u64],
+    sel_start: &'a [usize],
+    sel_end: &'a [usize],
+    out_shape: &'a [usize],
+    elem_size: usize,
+    chunk_bytes: usize,
+}
+
 struct ChunkGather {
     offsets: Vec<(usize, usize)>,
     storage: Option<(u64, u64, u32)>,
@@ -238,6 +251,7 @@ impl Dataset {
         dims: &[crate::hl::selection::HyperslabDim],
         elem_size: usize,
         raw_out: &mut [u8],
+        io_threads: bool,
     ) -> Result<bool> {
         if info.layout.layout_class != LayoutClass::Chunked
             || dims.len() != shape.len()
@@ -326,6 +340,25 @@ impl Dataset {
         }
 
         let chunk_bytes = Self::chunk_byte_len(raw_chunk_dims, chunk_dims, elem_size)?;
+        // H5D__chunk_read: only use threads if more than one chunk is selected.
+        if reads.len() > 1 {
+            if let Some(workers) = Self::chunk_may_use_threading(info, chunk_bytes, io_threads) {
+                if let Some(_section) = crate::engine::threading::H5TSConcurrentSection::enter() {
+                    let io = ThreadedChunkIo {
+                        info,
+                        chunk_dims,
+                        shape,
+                        sel_start: &sel_start,
+                        sel_end: &sel_end,
+                        out_shape: &out_shape,
+                        elem_size,
+                        chunk_bytes,
+                    };
+                    self.chunk_read_threaded(&io, &reads, workers.min(reads.len()), raw_out)?;
+                    return Ok(true);
+                }
+            }
+        }
         let mut guard = self.inner.lock();
         let mut chunk_scratch = Vec::new();
         for read in reads {
@@ -377,6 +410,122 @@ impl Dataset {
             )?;
         }
         Ok(true)
+    }
+
+    /// `H5D__chunk_may_use_threading` (upstream 1d946c7028): the global thread
+    /// pool must exist, no concurrent section may be running, and the
+    /// transfer must allow I/O threads. The Rust file drivers and filters never
+    /// re-enter the library and there is no MPI driver, so those checks always
+    /// pass. As in `H5D__chunk_read`, an unfiltered chunk is only read on a
+    /// worker when it fits in the chunk cache; larger ones are read straight
+    /// into the application buffer by the serial path.
+    fn chunk_may_use_threading(
+        info: &DatasetInfo,
+        chunk_bytes: usize,
+        io_threads: bool,
+    ) -> Option<usize> {
+        let workers = crate::engine::threading::H5TS_pool_threads();
+        if workers == 0 || crate::engine::threading::H5TS_currently_concurrent() || !io_threads {
+            return None;
+        }
+        let filtered = info
+            .filter_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| !pipeline.filters.is_empty());
+        if !filtered && chunk_bytes > crate::engine::file_api::H5F_rdcc_nbytes() {
+            return None;
+        }
+        Some(workers)
+    }
+
+    /// Run `H5D__chunk_thread_read` for every selected chunk on `workers`
+    /// threads. Each worker takes the next chunk until none remain. As in
+    /// libhdf5, a failed chunk does not stop the others; the read then fails
+    /// with the first error reported.
+    fn chunk_read_threaded(
+        &self,
+        io: &ThreadedChunkIo<'_>,
+        reads: &[ChunkRead],
+        workers: usize,
+        raw_out: &mut [u8],
+    ) -> Result<()> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let output = parking_lot::Mutex::new(raw_out);
+        let first_error = parking_lot::Mutex::new(None::<Error>);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut chunk = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(read) = reads.get(index) else {
+                            break;
+                        };
+                        if let Err(err) = self.chunk_thread_read(io, read, &mut chunk, &output) {
+                            first_error.lock().get_or_insert(err);
+                        }
+                    }
+                });
+            }
+        });
+        match first_error.into_inner() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// `H5D__chunk_thread_read`: read one chunk from the file while holding
+    /// the file lock, run the filter pipeline without it, then scatter the
+    /// chunk into the application buffer under the output lock.
+    fn chunk_thread_read(
+        &self,
+        io: &ThreadedChunkIo<'_>,
+        read: &ChunkRead,
+        chunk: &mut Vec<u8>,
+        output: &parking_lot::Mutex<&mut [u8]>,
+    ) -> Result<()> {
+        {
+            let mut guard = self.inner.lock();
+            guard.reader.seek(read.addr)?;
+            chunk.resize(read.size, 0);
+            guard.reader.read_exact(chunk)?;
+        }
+
+        let unfiltered;
+        let data: &[u8] = match io.info.filter_pipeline {
+            Some(ref pipeline)
+                if !pipeline.filters.is_empty()
+                    && !chunk_skips_filters(
+                        io.info.layout.chunk_flags,
+                        &io.info.dataspace.dims,
+                        io.chunk_dims,
+                        &read.coords,
+                    ) =>
+            {
+                unfiltered = filters::apply_pipeline_reverse_with_mask_expected(
+                    chunk,
+                    pipeline,
+                    io.elem_size,
+                    read.filter_mask,
+                    io.chunk_bytes,
+                )?;
+                &unfiltered
+            }
+            _ => chunk,
+        };
+
+        let mut out = output.lock();
+        Self::copy_chunk_hyperslab_intersection(
+            data,
+            &read.coords,
+            io.chunk_dims,
+            io.shape,
+            io.sel_start,
+            io.sel_end,
+            io.out_shape,
+            io.elem_size,
+            &mut out,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

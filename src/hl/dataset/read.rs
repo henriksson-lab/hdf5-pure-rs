@@ -97,6 +97,37 @@ impl Dataset {
             )));
         }
 
+        // With internal threads enabled, a whole-dataset chunked read takes the
+        // selected-chunk path, which can read and unfilter the chunks
+        // concurrently (H5D__chunk_read, upstream 1d946c7028).
+        if info.layout.layout_class == LayoutClass::Chunked
+            && total_bytes != 0
+            && access.io_threads()
+            && crate::engine::threading::H5TS_pool_threads() != 0
+        {
+            let dims = info
+                .dataspace
+                .dims
+                .iter()
+                .map(|&extent| crate::hl::selection::HyperslabDim {
+                    start: 0,
+                    stride: 1,
+                    count: 1,
+                    block: extent,
+                })
+                .collect::<Vec<_>>();
+            if self.read_chunked_hyperslab_direct_into(
+                info,
+                &info.dataspace.dims,
+                &dims,
+                element_size,
+                out,
+                true,
+            )? {
+                return Ok(());
+            }
+        }
+
         let mut guard = self.inner.lock();
         match info.layout.layout_class {
             LayoutClass::Compact => {

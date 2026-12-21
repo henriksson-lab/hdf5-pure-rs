@@ -11,6 +11,7 @@ pub struct DataTransfer {
     btree_ratios: (u64, u64, u64),
     hyper_vector_size: usize,
     modify_write_buf: bool,
+    io_threads: bool,
 }
 
 impl Default for DataTransfer {
@@ -26,6 +27,7 @@ impl Default for DataTransfer {
             btree_ratios: (0.1f64.to_bits(), 0.5f64.to_bits(), 0.9f64.to_bits()),
             hyper_vector_size: 1024,
             modify_write_buf: false,
+            io_threads: true,
         }
     }
 }
@@ -141,6 +143,18 @@ impl DataTransfer {
     /// Set whether write buffers may be modified.
     pub fn set_modify_write_buf(&mut self, enabled: bool) {
         self.modify_write_buf = enabled;
+    }
+
+    /// Whether the library may use internal multithreading to accelerate I/O
+    /// (`H5Pget_io_threads`). Defaults to `true`.
+    pub fn io_threads(&self) -> bool {
+        self.io_threads
+    }
+
+    /// Set whether the library may use internal multithreading to accelerate
+    /// I/O (`H5Pset_io_threads`).
+    pub fn set_io_threads(&mut self, enabled: bool) {
+        self.io_threads = enabled;
     }
 
     /// Actual MPI chunk optimization mode. MPI is intentionally not used.

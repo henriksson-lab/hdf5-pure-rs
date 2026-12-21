@@ -77,6 +77,7 @@ impl Dataset {
                 dims,
                 source_elem_size,
                 &mut raw,
+                true,
             )? {
                 return conversion.bytes_to_vec(raw);
             }
@@ -210,9 +211,9 @@ impl Dataset {
                     return Err(Error::Other("zero-size type".into()));
                 }
                 let raw_out = crate::hl::types::slice_as_bytes_mut(out);
-                if self
-                    .read_chunked_hyperslab_direct_into(&info, shape, dims, elem_size, raw_out)?
-                {
+                if self.read_chunked_hyperslab_direct_into(
+                    &info, shape, dims, elem_size, raw_out, true,
+                )? {
                     conversion.convert_bytes_in_place(raw_out);
                     return Ok(());
                 }
@@ -231,6 +232,7 @@ impl Dataset {
                 dims,
                 source_elem_size,
                 &mut raw,
+                true,
             )? {
                 conversion.bytes_into_slice(&raw, out)?;
                 return Ok(());

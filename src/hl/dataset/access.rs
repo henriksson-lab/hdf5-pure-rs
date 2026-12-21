@@ -25,6 +25,7 @@ pub struct DatasetAccess {
     pub(super) virtual_missing_source_policy: VdsMissingSourcePolicy,
     append_flush: bool,
     efile_prefix: Option<PathBuf>,
+    io_threads: bool,
 }
 
 impl Default for DatasetAccess {
@@ -35,6 +36,7 @@ impl Default for DatasetAccess {
             virtual_missing_source_policy: VdsMissingSourcePolicy::Error,
             append_flush: false,
             efile_prefix: None,
+            io_threads: true,
         }
     }
 }
@@ -106,5 +108,18 @@ impl DatasetAccess {
     /// Set external raw-storage file prefix.
     pub fn set_efile_prefix<P: Into<PathBuf>>(&mut self, prefix: Option<P>) {
         self.efile_prefix = prefix.map(Into::into);
+    }
+
+    /// Whether reads may use internal multithreading (`H5Pget_io_threads`).
+    /// Defaults to `true`; threads are only used once
+    /// `engine::threading::H5TSset_internal_threads` has created a pool.
+    pub fn io_threads(&self) -> bool {
+        self.io_threads
+    }
+
+    /// Allow or forbid internal multithreading for reads made with these
+    /// properties (`H5Pset_io_threads`).
+    pub fn set_io_threads(&mut self, enabled: bool) {
+        self.io_threads = enabled;
     }
 }
