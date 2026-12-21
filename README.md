@@ -2,10 +2,11 @@
 
 Pure Rust implementation of the HDF5 file format. 
 
-Based on HDF5 C library commit [`62701c4`](https://github.com/HDFGroup/hdf5/commit/62701c4c79775d267deedd15ed14d4c09571e792) (2026-04-10, v1.14.x branch).
+Based on HDF5 C library commit [`e31c05781f`](https://github.com/HDFGroup/hdf5/commit/e31c05781f01a0add394e7ba5e06c2695f3663c0) (2026-12-20, `develop` branch, version 2.4.0-dev). The upstream commits since the previous base `62701c4` are tracked one by one in `analysis/upstream_sync.md`.
 
 **Available as early release for testers. Due to the risk of data corruption, be especially vigilant if you use this crate.**
 
+* 2026-12-21: Synced with upstream libhdf5 `develop` (`e31c05781f`, 2.4.0-dev): metadata, chunk, filter and virtual dataset hardening; optional internal threads for chunked reads; optional plugin signature verification
 * 2026-12-09: Large audit, many small fixes (at least one error in reading). update strongly advised
 * 2026-08-01: CI added
 * 2026-06-29: Added LZ4 support; fixed RSS divergence
@@ -162,8 +163,11 @@ These numbers are for local development only. They are intended to guide
 translation work and performance regressions, not to make broad claims about
 general HDF5 performance.
 
-Original benchmark baseline: the vendored HDFGroup/hdf5 source is commit
-`62701c4c7977` (`git describe`: `62701c4-dirty`).
+Original benchmark baseline: the vendored HDFGroup/hdf5 source was commit
+`62701c4c7977` (`git describe`: `62701c4-dirty`) when the numbers below were
+taken. The crate now tracks `e31c05781f`; rerunning
+`scripts/run-read-benchmark.sh` after the sync gave read times within noise of
+the pre-sync runs.
 
 Current local read baselines after the recent chunked-read optimizations:
 
@@ -184,6 +188,13 @@ filtered chunks through the raw data chunk cache and applies `H5Z_pipeline`
 serially per chunk in a process. The serial libhdf5 behavior remains the
 semantic baseline for filter masks, reverse filter order, fill/missing chunks,
 output placement, and error handling.
+
+libhdf5 2.3 added its own opt-in internal threading for chunked reads, and this
+crate ports it: after
+`hdf5_pure_rust::engine::threading::H5TSset_internal_threads(n)` with `n > 1`,
+reads that select more than one chunk read, unfilter and scatter chunks on `n`
+worker threads. `DatasetAccess::set_io_threads(false)` turns this off for a
+single read. It is off by default, as in libhdf5.
 
 1. Large 1D `f64` dataset, `32,000,000` elements, chunked `(1,000,000)`,
    gzip/deflate level `1`, no shuffle:
@@ -278,6 +289,7 @@ struct Measurement {
 |---------|---------|-------------|
 | `derive` | yes | `#[derive(H5Type)]` proc macro |
 | `blosc`  | no  | Blosc decompression via [`blosc2-pure-rs`](https://crates.io/crates/blosc2-pure-rs). Manually verified with `cargo test --features blosc blosc`. |
+| `plugin-signatures` | no | Digital signature verification for plugins, as in libhdf5's `HDF5_REQUIRE_SIGNED_PLUGINS` build option (pure-Rust RSA via [`rsa`](https://crates.io/crates/rsa)). Keys come from `HDF5_PLUGIN_KEYSTORE`. |
 | `tracehash` | no | Internal trace probe hooks for local debugging. The old Rust-vs-HDF5-C corpus runner has been retired because it no longer matched the current crate surface. Not needed for normal builds. |
 
 ## Test Suite

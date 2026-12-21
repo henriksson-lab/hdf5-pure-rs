@@ -198,11 +198,24 @@ fn H5PL__create_public_RSA_from_file(file_path: &Path) -> Option<RsaPublicKey> {
 /// `H5PL__process_key_file`.
 fn H5PL__process_key_file(keystore: &mut H5PLKeystore, file_path: &Path) {
     if let Some(key) = H5PL__create_public_RSA_from_file(file_path) {
-        keystore.keys.push(H5PLKeystoreEntry {
-            key,
-            source: file_path.to_path_buf(),
-        });
+        H5PL__add_key_to_keystore(keystore, key, file_path);
     }
+}
+
+/// `H5PL__add_key_to_keystore`: add a key, remembering the file it came from.
+fn H5PL__add_key_to_keystore(keystore: &mut H5PLKeystore, key: RsaPublicKey, source: &Path) {
+    keystore.keys.push(H5PLKeystoreEntry {
+        key,
+        source: source.to_path_buf(),
+    });
+}
+
+/// `H5PL__compare_signature_hashes`: order of the sorted revocation list.
+fn H5PL__compare_signature_hashes(
+    a: &[u8; H5PL_SIGNATURE_HASH_SIZE],
+    b: &[u8; H5PL_SIGNATURE_HASH_SIZE],
+) -> std::cmp::Ordering {
+    a.cmp(b)
 }
 
 /// `H5PL__load_keys_from_directory`: load every `.pem` file of the directory.
@@ -277,7 +290,9 @@ fn H5PL__load_revoked_signatures(keystore: &mut H5PLKeystore, keystore_dir: &Pat
             keystore.revoked.push(hash);
         }
     }
-    keystore.revoked.sort_unstable();
+    keystore
+        .revoked
+        .sort_unstable_by(H5PL__compare_signature_hashes);
 }
 
 /// The build-time keystore directory (`H5PL_KEYSTORE_DIR`).
@@ -320,7 +335,10 @@ fn H5PL__init_keystore() -> Result<H5PLKeystore> {
 /// in the revocation list.
 fn H5PL__is_signature_revoked(keystore: &H5PLKeystore, signature: &[u8]) -> bool {
     let hash: [u8; H5PL_SIGNATURE_HASH_SIZE] = Sha256::digest(signature).into();
-    keystore.revoked.binary_search(&hash).is_ok()
+    keystore
+        .revoked
+        .binary_search_by(|entry| H5PL__compare_signature_hashes(entry, &hash))
+        .is_ok()
 }
 
 fn hash_file_with<D: Digest>(file: &mut File, binary_size: u64, path: &Path) -> Result<Vec<u8>> {
@@ -514,6 +532,11 @@ pub fn H5PL__verify_signature_appended(plugin_path: &Path) -> Result<()> {
 /// `H5PL__cleanup_signature_resources`: drop the keystore and revocation
 /// list; the next verification loads them again.
 pub fn H5PL__cleanup_signature_resources() {
+    H5PL__free_keystore();
+}
+
+/// `H5PL__free_keystore`: release all keys and revocation entries.
+fn H5PL__free_keystore() {
     if let Ok(mut guard) = H5PL_KEYSTORE.lock() {
         *guard = None;
     }

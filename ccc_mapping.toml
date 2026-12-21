@@ -14359,3 +14359,45 @@ other = "H5D__none_idx_iterate"
 rust = "main"
 rust_path = "bin/tracehash_corpus.rs"
 other = "H5_main"
+
+# Upstream sync 62701c4 → e31c05781f (analysis/upstream_sync.md)
+
+[[entries]]
+rust = "io_threads"
+rust_path = "hl/plist/data_transfer.rs"
+rust_class = "DataTransfer"
+other = "H5Pget_io_threads"
+
+[[entries]]
+rust = "set_io_threads"
+rust_path = "hl/plist/data_transfer.rs"
+rust_class = "DataTransfer"
+other = "H5Pset_io_threads"
+
+[[entries]]
+rust = "io_threads"
+rust_path = "hl/dataset/access.rs"
+rust_class = "DatasetAccess"
+other = "H5CX_get_io_threads"
+
+[[entries]]
+rust = "chunk_may_use_threading"
+rust_path = "hl/dataset/chunk_read.rs"
+other = "H5D__chunk_may_use_threading"
+
+[[entries]]
+rust = "chunk_thread_read"
+rust_path = "hl/dataset/chunk_read.rs"
+other = "H5D__chunk_thread_read"
+
+[[entries]]
+rust = "set_fapl_ros3_block_caching"
+rust_path = "hl/plist/file_access.rs"
+rust_class = "FileAccess"
+other = "H5Pset_fapl_ros3_block_caching"
+
+[[entries]]
+rust = "fapl_ros3_block_caching"
+rust_path = "hl/plist/file_access.rs"
+rust_class = "FileAccess"
+other = "H5Pget_fapl_ros3_block_caching"

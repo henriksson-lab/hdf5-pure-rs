@@ -1,12 +1,15 @@
 # Upstream sync plan: 62701c4 → HDFGroup/hdf5 `develop`
 
-Status: plan (2026-12-21). Nothing ported yet.
+Status: done (2026-12-21). All 291 commits in range are accounted for in
+`analysis/upstream_sync.md` (27 ported, 3 already present, 261 N/A); the crate
+tracks `e31c05781f`. Results per phase are below.
 
 ## Scope
 
 | | |
 |---|---|
-| Current base | `62701c4c7977` (develop, 2026-04-10) — README wrongly says "v1.14.x branch" |
+| Previous base | `62701c4c7977` (develop, 2026-04-10) |
+| Current base | `e31c05781f` (develop, 2026-12-20, 2.4.0-dev) |
 | Target | `e31c05781f` (develop tip, 2026-12-20), pinned now; re-swept at the end |
 | Commits in range | 291 total, 90 touch `src/`, 50 touch `test/`, 6 touch `hl/src` |
 | Not targeted | tag `2.3.0` (release branch, not an ancestor of develop). We stay on develop, as the original base was. |
@@ -42,7 +45,7 @@ still listed in the tracking table so the full range is accounted for.
 2. **Preserve the local libhdf5 patches.** `hdf5/` has uncommitted tracehash
    instrumentation in 20 `src/` files (H5Dchunk-adjacent: H5Dbtree*, H5Dearray,
    H5Dfarray, H5HF*, H5O*, H5Z.c, H5B2cache.c, …).
-   - `git -C hdf5 diff > tools/patches/libhdf5-tracehash-62701c4.patch`
+   - `git -C hdf5 diff > tools/patches/libhdf5-tracehash-62701c4.patch` (replaced by the e31c05781f patch in Phase 2; still in git history)
    - Branch `hdf5/port-62701c4` holding the patch as a commit; later rebase it
      onto each batch's target sha (expect conflicts in H5Z.c, H5Dchunk.c,
      H5B2cache.c, H5Ocache.c, H5Olayout.c, H5Odtype.c).
@@ -213,7 +216,7 @@ B9/B10 → Phase 2.
   deflate-1 avg 167.5 ms / best 147.5 ms; no filter avg 299.4 ms / best 263.0 ms.
   The script's `bench-read` call was fixed to pass the dataset name.
 - Local libhdf5 instrumentation saved as
-  `tools/patches/libhdf5-tracehash-62701c4.patch` and as branch `port-62701c4`
+  `tools/patches/libhdf5-tracehash-62701c4.patch` (replaced by the e31c05781f patch in Phase 2; still in git history) and as branch `port-62701c4`
   in `hdf5/` (the tracehash corpus workflow itself is retired, see
   `tracehash_divergence.md`).
 - Reference build of the target: `git -C hdf5 worktree add ../hdf5-target e31c05781f`,
@@ -234,3 +237,50 @@ B9/B10 → Phase 2.
   (`H5F_SIZEOF_SIZE` instead of the v4 formula `1 + bytes(chunk size)`).
   Not an upstream commit in range, so it is tracked here, not in
   upstream_sync.md.
+
+## Batch results (2026-12-21)
+
+| Batch | Rust commit | Outcome |
+|---|---|---|
+| B1 metadata hardening | 8c221ab | ported (superblock, layout, continuation, group B-tree level checks) |
+| B2 chunk I/O | a54c8ce | ported (chunk encoding width, vlen fill reads) |
+| B3 filters | 041f62f | ported (scale-offset, fletcher32, nbit, deflate checks) |
+| B4 VDS | a55dd0a | ported; nested VDS sources selecting beyond the source extent now fail, as in libhdf5 2.4.0 (vds_nested_test updated) |
+| B5 datatype/API | 4289d37 | float→int fix already present (regression test); rest N/A |
+| B6 page buffer/file space | 69f0e97 | N/A |
+| B7 error stack | 4133448 | N/A / already present |
+| B8 threading | 643e991 | ported: `H5TSset_internal_threads`, `io_threads`, threaded chunk reads (off by default) |
+| B9 plugin signatures | 8cfc332 | ported behind `plugin-signatures` (rsa + sha2), off by default |
+| B10 VFDs | 7689efd | ROS3 block-caching FAPL ported; driver I/O, MPI N/A |
+
+## Phase 2 results (2026-12-21)
+
+1. `hdf5/` is on branch `port-e31c05781f`: `e31c05781f` plus the tracehash
+   instrumentation commit (conflicts in `H5Olayout.c`, `H5Sselect.c`, `H5Z.c`
+   resolved by keeping upstream's code and adding the probes). The probe header
+   `src/H5tracehash_probe.h`, untracked before, is now part of the commit. The
+   patched library builds (no-op probe mode). Saved as
+   `tools/patches/libhdf5-tracehash-e31c05781f.patch`; branch `port-62701c4`
+   is kept.
+2. Sweep: the local `origin/develop` is `e31c05781f` (0 newer commits); the
+   target stays pinned there.
+3. README: base commit, branch and version, changelog line, threading note
+   and the `plugin-signatures` feature. `analysis/ccc_missing_roadmap.md` is an
+   untracked working note and was left alone.
+4. `ccc-rs missing` against the old and new C trees: 255 → 274 missing after
+   mapping the new Rust functions (`ccc_mapping.toml`). The new names are
+   ROS3 driver internals (`H5FD__ros3_close/cmp/determine_io_reqs`,
+   `H5FD__s3comms_get_aws_endpoint`), libhdf5's API/internal lock machinery
+   (`H5TS_internal_lock/unlock`, `H5TS_first_thread_init`,
+   `H5E_errors_disabled`), built-in filter registration helpers from
+   93b877bb70/d3f4586b45 (`H5Z__*_register`, `H5Z_can_apply`, `H5Z_set_local`,
+   `H5Z__find_idx_load`), and names that moved between matches when new C
+   functions competed for the same Rust names (e.g. `H5B2__cache_hdr_serialize`,
+   whose mapping points at a renamed `cache_hdr_serialize_into`). Parser
+   artifacts also show up (`H5Zregister` and `H5Z__prelude_callback` exist in
+   both trees). None is an untranslated upstream behaviour change.
+5. Read benchmark after the sync, interleaved A/B against the Phase 0 commit
+   (73beb91) on the same loaded machine, unfiltered 32M f64, 4 s per run:
+   base avg 305/310/314 ms, synced avg 304/304/310 ms (best 278/285/280 vs
+   275/273/279). Deflate: 161 ms avg / 144 ms best vs 167.5 / 147.5 at Phase 0.
+   No regression.
