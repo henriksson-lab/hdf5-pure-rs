@@ -222,3 +222,15 @@ B9/B10 → Phase 2.
 - Tooling: `scripts/upstream-impact.py` (changed C function → Rust function),
   `scripts/upstream-sync-table.py` (table generator), `scripts/upstream-sync-mark.py`
   (row status updates, rust-commit fill).
+
+## Gaps found during the sync (predating 62701c4)
+
+- **G1. Layout message version 5.** libhdf5 already wrote layout v5 at the
+  base commit (`H5O_LAYOUT_VERSION_LATEST`, used for `H5F_LIBVER_V200`/latest
+  bounds), and the Rust decoder rejects it ("data layout message version 5"):
+  a chunked dataset written by libhdf5 2.x with `libver=latest` cannot be read.
+  v5 is encoded like v4; the difference is the filtered chunk-size field
+  width in the fixed-array, extensible-array and v2 B-tree chunk indexes
+  (`H5F_SIZEOF_SIZE` instead of the v4 formula `1 + bytes(chunk size)`).
+  Not an upstream commit in range, so it is tracked here, not in
+  upstream_sync.md.
