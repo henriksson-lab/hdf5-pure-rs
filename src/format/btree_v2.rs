@@ -465,7 +465,9 @@ pub fn collect_all_records_into<R: Read + Seek>(
 ) -> Result<()> {
     let mut next = Vec::new();
     visit_all_records(reader, header_addr, |record| {
-        next.try_reserve_exact(1).map_err(|err| {
+        // try_reserve (amortised growth), not try_reserve_exact(1), which
+        // reallocated on every push.
+        next.try_reserve(1).map_err(|err| {
             Error::InvalidFormat(format!("v2 B-tree record list allocation failed: {err}"))
         })?;
         next.push(copy_record(record)?);
@@ -615,6 +617,7 @@ impl BTreeV2InternalNodeImage {
 struct BTreeV2TraversalScratch {
     internal_nodes: Vec<BTreeV2InternalNodeImage>,
     leaf_record: Vec<u8>,
+    visited_nodes: std::collections::HashSet<u64>,
 }
 
 impl BTreeV2TraversalScratch {
@@ -622,7 +625,22 @@ impl BTreeV2TraversalScratch {
         Self {
             internal_nodes: Vec::new(),
             leaf_record: Vec::with_capacity(record_size),
+            visited_nodes: std::collections::HashSet::new(),
         }
+    }
+
+    /// Record that the node at `addr` is being visited. In a well-formed
+    /// tree every node has exactly one parent, so a second visit means the
+    /// file shares a subtree between parents. libhdf5 does not check this
+    /// and re-walks the shared subtree, which a crafted file can turn into
+    /// an exponential traversal; reject it instead.
+    fn enter_node(&mut self, addr: u64) -> Result<()> {
+        if !self.visited_nodes.insert(addr) {
+            return Err(Error::InvalidFormat(format!(
+                "v2 B-tree node {addr} is referenced more than once"
+            )));
+        }
+        Ok(())
     }
 
     fn internal_node(
@@ -1318,6 +1336,7 @@ fn visit_child_records<R: Read + Seek>(
     scratch: &mut BTreeV2TraversalScratch,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    scratch.enter_node(child.0)?;
     if depth == 0 {
         visit_leaf_records_with_buffer(
             reader,
@@ -1346,6 +1365,7 @@ fn visit_matching_child_records<R: Read + Seek>(
     compare: &mut dyn FnMut(&[u8]) -> Ordering,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    scratch.enter_node(child.0)?;
     if depth == 0 {
         visit_matching_leaf_records(
             reader, header, node_info, child.0, child.1, scratch, compare, visit,
@@ -1485,26 +1505,6 @@ fn visit_leaf_records_with_buffer<R: Read + Seek>(
 ) -> Result<()> {
     let nrecords_usize = usize::from(nrecords);
     let record_size = usize::from(header.record_size);
-    let record_bytes = nrecords_usize
-        .checked_mul(record_size)
-        .ok_or_else(|| Error::InvalidFormat("v2 B-tree leaf record bytes overflow".into()))?;
-    let compact_image_len =
-        checked_usize_sum(&[6, record_bytes, 4], "v2 B-tree leaf image length")?;
-    let mut node_image = vec![0; compact_image_len];
-    reader.seek(addr).map_err(|err| {
-        Error::InvalidFormat(format!("failed to seek to v2 B-tree leaf {addr}: {err}"))
-    })?;
-    reader.read_bytes_into(&mut node_image)?;
-    let mut image_reader = image_reader(&node_image, reader);
-
-    let mut magic = [0; 4];
-    image_reader.read_bytes_into(&mut magic)?;
-    if magic != B2LF_MAGIC {
-        return Err(Error::InvalidFormat("invalid v2 B-tree leaf magic".into()));
-    }
-
-    validate_node_prefix(&mut image_reader, header.tree_type, "v2 B-tree leaf")?;
-
     if header.record_size == 0 {
         return Err(Error::InvalidFormat(
             "v2 B-tree leaf record size must be positive".into(),
@@ -1516,13 +1516,18 @@ fn visit_leaf_records_with_buffer<R: Read + Seek>(
             nrecords, node_info[0].max_nrec
         )));
     }
-
-    record.clear();
-    record.resize(record_size, 0);
-    for _ in 0..nrecords {
-        image_reader.read_bytes_into(record)?;
-        visit(record)?;
-    }
+    let record_bytes = nrecords_usize
+        .checked_mul(record_size)
+        .ok_or_else(|| Error::InvalidFormat("v2 B-tree leaf record bytes overflow".into()))?;
+    let compact_image_len =
+        checked_usize_sum(&[6, record_bytes, 4], "v2 B-tree leaf image length")?;
+    let mut node_image = vec![0; compact_image_len];
+    reader.seek(addr).map_err(|err| {
+        Error::InvalidFormat(format!("failed to seek to v2 B-tree leaf {addr}: {err}"))
+    })?;
+    reader.read_bytes_into(&mut node_image)?;
+    // Verify the checksum before handing any record to `visit`, as
+    // H5B2__cache_leaf_verify_chksum runs before deserialization.
     verify_compact_or_padded_node_image(
         reader,
         &mut node_image,
@@ -1530,6 +1535,22 @@ fn visit_leaf_records_with_buffer<R: Read + Seek>(
             .map_err(|_| Error::InvalidFormat("v2 B-tree leaf node size is too large".into()))?,
         "v2 B-tree leaf",
     )?;
+    let mut image_reader = image_reader(&node_image, reader);
+
+    let mut magic = [0; 4];
+    image_reader.read_bytes_into(&mut magic)?;
+    if magic != B2LF_MAGIC {
+        return Err(Error::InvalidFormat("invalid v2 B-tree leaf magic".into()));
+    }
+
+    validate_node_prefix(&mut image_reader, header.tree_type, "v2 B-tree leaf")?;
+
+    record.clear();
+    record.resize(record_size, 0);
+    for _ in 0..nrecords {
+        image_reader.read_bytes_into(record)?;
+        visit(record)?;
+    }
 
     Ok(())
 }
@@ -2578,8 +2599,15 @@ mod tests {
         let mut image = Vec::new();
         leaf.cache_leaf_serialize_into(10, 2, &mut image).unwrap();
 
+        let reseal = |image: &mut Vec<u8>| {
+            let split = image.len() - 4;
+            let checksum = super::checksum_metadata(&image[..split]);
+            image[split..].copy_from_slice(&checksum.to_le_bytes());
+        };
+
         let mut bad_version = image.clone();
         bad_version[4] = 1;
+        reseal(&mut bad_version);
         let mut reader = HdfReader::new(Cursor::new(bad_version));
         let err = read_leaf_records(&mut reader, &header, &node_info, 0, 1, &mut Vec::new())
             .expect_err("bad leaf version should fail");
@@ -2587,6 +2615,7 @@ mod tests {
 
         let mut bad_type = image.clone();
         bad_type[5] = 11;
+        reseal(&mut bad_type);
         let mut reader = HdfReader::new(Cursor::new(bad_type));
         let err = read_leaf_records(&mut reader, &header, &node_info, 0, 1, &mut Vec::new())
             .expect_err("bad leaf type should fail");

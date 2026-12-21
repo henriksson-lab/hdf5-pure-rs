@@ -812,7 +812,7 @@ impl Group {
         F: FnMut(&str, u64) -> Result<()>,
     {
         let heap = LocalHeap::read_at(reader, heap_addr)?;
-        let mut visited = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         Self::visit_v1_btree_members(
             reader,
             btree_addr,
@@ -829,7 +829,7 @@ impl Group {
         btree_addr: u64,
         depth: usize,
         expected_level: Option<u8>,
-        visited: &mut Vec<u64>,
+        visited: &mut std::collections::HashSet<u64>,
         heap: &LocalHeap,
         visitor: &mut F,
     ) -> Result<()>
@@ -849,21 +849,19 @@ impl Group {
                 "v1 group B-tree address is undefined".into(),
             ));
         }
-        if visited.contains(&btree_addr) {
+        // Reject any node reached twice (shared subtrees as well as cycles).
+        if !visited.insert(btree_addr) {
             return Err(Error::InvalidFormat(
-                "v1 group B-tree traversal cycle detected".into(),
+                "v1 group B-tree node is referenced more than once".into(),
             ));
         }
-        visited.push(btree_addr);
 
         let node = BTreeV1Node::read_at(reader, btree_addr)?;
         if node.node_type != BTreeType::Group {
-            visited.pop();
             return Err(Error::InvalidFormat("expected group B-tree".into()));
         }
         // H5B__iterate_helper (upstream 5933130b61)
         if expected_level.is_some_and(|expected| expected != node.level) {
-            visited.pop();
             return Err(Error::InvalidFormat(
                 "B-tree node level is not as expected, possibly corrupted".into(),
             ));
@@ -899,8 +897,6 @@ impl Group {
                 )?;
             }
         }
-
-        visited.pop();
         Ok(())
     }
 

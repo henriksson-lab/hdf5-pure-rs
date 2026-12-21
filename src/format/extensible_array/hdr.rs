@@ -334,9 +334,16 @@ pub(crate) fn read_header_core<R: Read + Seek>(
     let max_index_set_pos = reader.position()?;
     let max_index_set = reader.read_length()?;
     let max_index_count = super::usize_from_u64(max_index_set, "extensible array max index")?;
-    if max_index_count > MAX_EXTENSIBLE_ARRAY_ELEMENTS {
+    // libhdf5 puts no limit on the index. The reader materialises one entry
+    // per index, so bound it by what the file could plausibly hold: at
+    // least MAX_EXTENSIBLE_ARRAY_ELEMENTS, or one element of
+    // `raw_element_size` bytes per byte of file, whichever is larger.
+    let file_len = reader.len()?;
+    let file_bound = usize::try_from(file_len / raw_element_size as u64).unwrap_or(usize::MAX);
+    let max_supported = MAX_EXTENSIBLE_ARRAY_ELEMENTS.max(file_bound);
+    if max_index_count > max_supported {
         return Err(Error::InvalidFormat(format!(
-            "extensible array max index {max_index_count} exceeds supported maximum {MAX_EXTENSIBLE_ARRAY_ELEMENTS}"
+            "extensible array max index {max_index_count} exceeds what a {file_len}-byte file can hold"
         )));
     }
     let realized_elements_pos = reader.position()?;

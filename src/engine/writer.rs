@@ -6371,9 +6371,15 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             Error::InvalidFormat("managed heap indirect address space overflow".into())
         })?;
         let max_heap_size_bits = managed_heap_max_size_bits_for_block(heap_span)?;
-        let block_data_capacity = block_size.checked_sub(header_len).ok_or_else(|| {
-            Error::InvalidFormat("managed heap filtered direct block capacity underflow".into())
-        })?;
+        // Each direct block covers `block_size` bytes of heap address space,
+        // header included (H5HF__man_dblock_new), so block k starts at heap
+        // offset k * block_size and objects sit at their byte position in
+        // the block image.
+        if block_size < header_len {
+            return Err(Error::InvalidFormat(
+                "managed heap filtered direct block capacity underflow".into(),
+            ));
+        }
         let filter_pipeline = encode_managed_heap_filter_pipeline()?;
         let heap_header_len =
             self.minimal_fractal_heap_header_len_with_filter(filter_pipeline.len())?;
@@ -6391,11 +6397,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut heap_ids = vec![Vec::new(); payloads.len()];
         for (block_index, payload_range) in block_layout.iter().enumerate() {
             let block_start = u64_from_usize_writer(
-                block_index
-                    .checked_mul(block_data_capacity)
-                    .ok_or_else(|| {
-                        Error::InvalidFormat("managed heap indirect block offset overflow".into())
-                    })?,
+                block_index.checked_mul(block_size).ok_or_else(|| {
+                    Error::InvalidFormat("managed heap indirect block offset overflow".into())
+                })?,
                 "managed heap indirect block offset",
             )?;
             let mut direct =
@@ -6454,12 +6458,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         self.write_at(indirect_addr, &indirect)?;
 
         let managed_alloc_size = u64_from_usize_writer(
-            block_layout
-                .len()
-                .checked_mul(block_data_capacity)
-                .ok_or_else(|| {
-                    Error::InvalidFormat("fractal heap managed allocated size overflow".into())
-                })?,
+            block_layout.len().checked_mul(block_size).ok_or_else(|| {
+                Error::InvalidFormat("fractal heap managed allocated size overflow".into())
+            })?,
             "fractal heap managed allocated size",
         )?;
         let heap = self.encode_minimal_fractal_heap(

@@ -218,8 +218,11 @@ impl FractalHeapHeader {
         let length_window = heap_id
             .get(len_start..)
             .ok_or_else(|| Error::InvalidFormat("heap ID too short for length".into()))?;
-        let length =
-            read_le_u64_prefix(length_window, length_window.len().min(8), "heap ID length")?;
+        let len_size = self.heap_id_length_bytes();
+        if length_window.len() < len_size {
+            return Err(Error::InvalidFormat("heap ID too short for length".into()));
+        }
+        let length = read_le_u64_prefix(length_window, len_size, "heap ID length")?;
 
         if self.max_heap_size < 64 && offset >= (1u64 << self.max_heap_size) {
             return Err(Error::InvalidFormat(format!(
@@ -522,15 +525,6 @@ impl FractalHeapHeader {
         length: u64,
     ) -> Result<Vec<u8>> {
         let width = usize::from(self.table_width);
-        let dblock_header_size = checked_add_heap_offset(
-            checked_add_heap_offset(5, u64::from(self.sizeof_addr))?,
-            checked_add_heap_offset(
-                u64::try_from(iblock.block_offset_bytes).map_err(|_| {
-                    Error::InvalidFormat("filtered indirect block offset width overflow".into())
-                })?,
-                if self.has_checksum { 4 } else { 0 },
-            )?,
-        )?;
         let mut current_heap_offset = 0u64;
         let mut entry_index = 0usize;
 
@@ -541,9 +535,10 @@ impl FractalHeapHeader {
                 continue;
             }
 
-            let data_capacity = block_size.checked_sub(dblock_header_size).ok_or_else(|| {
-                Error::InvalidFormat("fractal heap direct block header exceeds block size".into())
-            })?;
+            // A direct block covers `block_size` bytes of heap address
+            // space, header included (H5HF__man_dblock_locate), exactly as
+            // in the unfiltered walk.
+            let data_capacity = block_size;
             for _ in 0..width {
                 let entry = iblock.entries.get(entry_index).ok_or_else(|| {
                     Error::InvalidFormat(
@@ -591,15 +586,6 @@ impl FractalHeapHeader {
         F: FnOnce(&[u8]) -> Result<T>,
     {
         let width = usize::from(self.table_width);
-        let dblock_header_size = checked_add_heap_offset(
-            checked_add_heap_offset(5, u64::from(self.sizeof_addr))?,
-            checked_add_heap_offset(
-                u64::try_from(iblock.block_offset_bytes).map_err(|_| {
-                    Error::InvalidFormat("filtered indirect block offset width overflow".into())
-                })?,
-                if self.has_checksum { 4 } else { 0 },
-            )?,
-        )?;
         let mut current_heap_offset = 0u64;
         let mut entry_index = 0usize;
 
@@ -610,9 +596,10 @@ impl FractalHeapHeader {
                 continue;
             }
 
-            let data_capacity = block_size.checked_sub(dblock_header_size).ok_or_else(|| {
-                Error::InvalidFormat("fractal heap direct block header exceeds block size".into())
-            })?;
+            // A direct block covers `block_size` bytes of heap address
+            // space, header included (H5HF__man_dblock_locate), exactly as
+            // in the unfiltered walk.
+            let data_capacity = block_size;
             for _ in 0..width {
                 let entry = iblock.entries.get(entry_index).ok_or_else(|| {
                     Error::InvalidFormat(
@@ -698,6 +685,25 @@ impl FractalHeapHeader {
 
 /// Number of bytes used to encode a managed heap-ID offset, derived from
 /// `max_heap_size` (in bits). Rejects widths beyond 8 bytes.
+impl FractalHeapHeader {
+    /// Width of the length field in a managed-object heap ID
+    /// (`hdr->heap_len_size` = MIN(max_dir_blk_off_size,
+    /// H5VM_limit_enc_size(max_man_size)) in `H5HF__hdr_finish_init_phase1`).
+    fn heap_id_length_bytes(&self) -> usize {
+        // H5HF_SIZEOF_OFFSET_LEN(max_direct_size); the size is a power of two.
+        let max_dir_blk_off_size = (self.max_direct_block_size.max(1).ilog2() as usize).div_ceil(8);
+        // H5VM_limit_enc_size: floor(log2(limit)) / 8 + 1.
+        let max_man = u64::from(self.max_managed_obj_size);
+        let limit_enc_size = (if max_man == 0 {
+            0
+        } else {
+            max_man.ilog2() as usize
+        }) / 8
+            + 1;
+        max_dir_blk_off_size.min(limit_enc_size)
+    }
+}
+
 fn managed_heap_offset_bytes(max_heap_size: u16) -> Result<usize> {
     let bytes = usize::from(max_heap_size).div_ceil(8);
     if bytes > 8 {

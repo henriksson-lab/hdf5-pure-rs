@@ -98,6 +98,21 @@ impl<R: Read + Seek> HdfReader<R> {
         })
     }
 
+    /// Fail unless `[addr, addr + len)` lies within the logical stream.
+    /// Used before allocating buffers sized by on-disk lengths so a hostile
+    /// size cannot trigger a huge allocation.
+    pub fn ensure_range_in_file(&mut self, addr: u64, len: u64, context: &str) -> Result<()> {
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidFormat(format!("{context} address range overflows")))?;
+        if end > self.len()? {
+            return Err(Error::InvalidFormat(format!(
+                "{context} extends beyond end of file"
+            )));
+        }
+        Ok(())
+    }
+
     /// Return whether the logical HDF5 stream is empty.
     pub fn is_empty(&mut self) -> Result<bool> {
         Ok(self.len()? == 0)

@@ -26,38 +26,27 @@ impl FractalHeapHeader {
     }
 
     /// Compute the size covered by a span of entries in an indirect block.
-    /// Mirrors `H5HF_dtable_span_size`, recursing through nested indirect
-    /// rows once direct rows are exhausted.
+    /// Mirrors `H5HF_dtable_span_size`: every row, direct or indirect,
+    /// covers `row_block_size * width` bytes of heap space (a child indirect
+    /// block at row `r` spans exactly `row_block_size(r)`, as libhdf5's
+    /// precomputed `row_block_size` table encodes). Computed without
+    /// recursing into child rows, which cost exponential time.
     pub(super) fn indirect_data_span<R: Read + Seek>(
         &self,
-        reader: &HdfReader<R>,
+        _reader: &HdfReader<R>,
         nrows: usize,
     ) -> Result<u64> {
         let width = u64::from(self.table_width);
-        let max_direct_rows = self.max_direct_rows_checked()?;
         let mut span = 0u64;
 
         for row in 0..nrows {
-            if row < max_direct_rows {
-                let row_span = self
-                    .checked_row_block_size(row)?
-                    .checked_mul(width)
-                    .ok_or_else(|| Error::InvalidFormat("fractal heap row span overflow".into()))?;
-                span = span
-                    .checked_add(row_span)
-                    .ok_or_else(|| Error::InvalidFormat("fractal heap span overflow".into()))?;
-            } else {
-                let child_rows = self.child_indirect_rows(row)?;
-                let child_span = self
-                    .indirect_data_span(reader, child_rows)?
-                    .checked_mul(width)
-                    .ok_or_else(|| {
-                        Error::InvalidFormat("fractal heap child span overflow".into())
-                    })?;
-                span = span
-                    .checked_add(child_span)
-                    .ok_or_else(|| Error::InvalidFormat("fractal heap span overflow".into()))?;
-            }
+            let row_span = self
+                .checked_row_block_size(row)?
+                .checked_mul(width)
+                .ok_or_else(|| Error::InvalidFormat("fractal heap row span overflow".into()))?;
+            span = span
+                .checked_add(row_span)
+                .ok_or_else(|| Error::InvalidFormat("fractal heap span overflow".into()))?;
         }
 
         Ok(span)

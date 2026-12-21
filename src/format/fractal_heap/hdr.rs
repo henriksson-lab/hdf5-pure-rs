@@ -130,6 +130,13 @@ fn validate_doubling_table_geometry(
             "fractal heap table width must be nonzero".into(),
         ));
     }
+    // libhdf5 only asserts this (H5HF__dtable_init); its row arithmetic
+    // assumes a power-of-two width, so reject anything else.
+    if !table_width.is_power_of_two() {
+        return Err(Error::InvalidFormat(
+            "fractal heap table width must be a power of two".into(),
+        ));
+    }
     if start_block_size == 0 || !start_block_size.is_power_of_two() {
         return Err(Error::InvalidFormat(
             "fractal heap start block size must be a nonzero power of two".into(),

@@ -734,6 +734,7 @@ impl CachedGlobalHeapCollection {
             "global heap header length",
         )?;
         let image_len = heap_object_len(header.collection_size, "global heap collection size")?;
+        reader.ensure_range_in_file(addr, header.collection_size, "global heap collection")?;
         let mut image = vec![0u8; image_len];
         reader.seek(addr)?;
         reader.read_bytes_into(&mut image)?;

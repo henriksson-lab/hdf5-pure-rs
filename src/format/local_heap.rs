@@ -252,7 +252,14 @@ impl LocalHeap {
         encoded.push(0);
         encoded.extend_from_slice(&[0, 0, 0]);
         encode_var(&mut encoded, prefix.data_size, length_size)?;
-        encode_optional_length(&mut encoded, prefix.free_list_offset, length_size)?;
+        // An undefined free-list head is written as H5HL_FREE_NULL, the
+        // value libhdf5 expects.
+        let free_list_offset = if prefix.free_list_offset == UNDEF_ADDR {
+            H5HL_FREE_NULL
+        } else {
+            prefix.free_list_offset
+        };
+        encode_optional_length(&mut encoded, free_list_offset, length_size)?;
         encode_addr(&mut encoded, prefix.data_addr, addr_size)?;
         *out = encoded;
         Ok(())
@@ -433,8 +440,13 @@ impl LocalHeap {
 
         // Free list head offset
         let free_list_offset = reader.read_length()?;
+        // libhdf5 marks an empty free list with H5HL_FREE_NULL (1). An
+        // all-ones value is also tolerated as "no free list".
         let free_list_null = undefined_length(reader.sizeof_size())?;
-        if free_list_offset != free_list_null && free_list_offset >= data_size {
+        if free_list_offset != H5HL_FREE_NULL
+            && free_list_offset != free_list_null
+            && free_list_offset >= data_size
+        {
             return Err(Error::InvalidFormat(
                 "local heap free-list offset is out of bounds".into(),
             ));
@@ -597,6 +609,9 @@ fn encode_addr(out: &mut Vec<u8>, value: u64, size: usize) -> Result<()> {
 
 /// Encode an optional length field, writing the all-ones sentinel for
 /// `UNDEF_ADDR` (the free-list "no head" marker).
+/// Free-list head value meaning "no free blocks" (`H5HL_FREE_NULL`).
+pub const H5HL_FREE_NULL: u64 = 1;
+
 fn encode_optional_length(out: &mut Vec<u8>, value: u64, size: usize) -> Result<()> {
     if size == 0 || size > 8 {
         return Err(Error::InvalidFormat(
@@ -686,7 +701,8 @@ mod tests {
         let prefix = LocalHeap::prfx_new(16, u64::MAX, UNDEF_ADDR);
         let mut encoded = Vec::new();
         LocalHeap::cache_prefix_serialize_into(&prefix, 4, 4, &mut encoded).unwrap();
-        assert_eq!(&encoded[12..16], &[0xff; 4]);
+        // Undefined free-list head is encoded as H5HL_FREE_NULL (1).
+        assert_eq!(&encoded[12..16], &1u32.to_le_bytes());
         assert_eq!(&encoded[16..20], &[0xff; 4]);
 
         let too_large_size = LocalHeap::prfx_new(u64::from(u32::MAX) + 1, 0, 128);
@@ -713,7 +729,7 @@ mod tests {
         reader.set_sizeof_addr(4);
         reader.set_sizeof_size(4);
         let decoded = LocalHeap::decode_prefix(&mut reader, 0).unwrap();
-        assert_eq!(decoded.free_list_offset, u64::from(u32::MAX));
+        assert_eq!(decoded.free_list_offset, H5HL_FREE_NULL);
         assert_eq!(decoded.data_addr, UNDEF_ADDR);
 
         let prefix = LocalHeap::prfx_new(1, u64::MAX, UNDEF_ADDR);

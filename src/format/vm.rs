@@ -28,9 +28,11 @@ pub fn vector_inc(values: &mut [u64], dims: &[u64]) -> bool {
         return false;
     }
     for index in (0..values.len()).rev() {
-        values[index] += 1;
-        if values[index] < dims[index] {
-            return true;
+        if let Some(next) = values[index].checked_add(1) {
+            if next < dims[index] {
+                values[index] = next;
+                return true;
+            }
         }
         values[index] = 0;
     }
@@ -333,7 +335,19 @@ pub fn chunk_index_scaled_into(
     scaled_dims: &mut [u64],
 ) -> Result<u64> {
     chunk_scaled_into(coords, chunk_dims, scaled)?;
-    chunk_scaled_into(dims, chunk_dims, scaled_dims)?;
+    // The chunk grid has ceil(dim / chunk) chunks per dimension; rounding
+    // down would drop the partial edge chunk.
+    if dims.len() != scaled_dims.len() || dims.len() != chunk_dims.len() {
+        return Err(Error::InvalidFormat(
+            "chunk scaled dimension mismatch".into(),
+        ));
+    }
+    for ((out, &dim), &chunk) in scaled_dims.iter_mut().zip(dims).zip(chunk_dims) {
+        if chunk == 0 {
+            return Err(Error::InvalidFormat("chunk dimension is zero".into()));
+        }
+        *out = dim.div_ceil(chunk);
+    }
     chunk_index(scaled, scaled_dims)
 }
 

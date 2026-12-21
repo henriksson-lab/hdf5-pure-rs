@@ -2524,8 +2524,9 @@ fn test_filtered_huge_fractal_heap_direct_object_read() {
 fn test_filtered_fractal_heap_direct_object_read() {
     let heap = test_fractal_heap(8);
     let payload = b"filtered heap object".to_vec();
+    let block = direct_block_with_payload(&heap, &payload);
     let mut filtered = Vec::new();
-    hdf5_pure_rust::filters::deflate::compress_into(&payload, 6, &mut filtered).unwrap();
+    hdf5_pure_rust::filters::deflate::compress_into(&block, 6, &mut filtered).unwrap();
     let mut file_bytes = vec![0u8; 64];
     file_bytes.extend_from_slice(&filtered);
 
@@ -2543,7 +2544,7 @@ fn test_filtered_fractal_heap_direct_object_read() {
     });
 
     let mut id = vec![0x00];
-    id.extend_from_slice(&0u32.to_le_bytes());
+    id.extend_from_slice(&(DIRECT_BLOCK_PREFIX_LEN as u32).to_le_bytes());
     id.extend_from_slice(&(payload.len() as u64).to_le_bytes());
 
     let mut reader = HdfReader::new(Cursor::new(file_bytes));
@@ -2591,8 +2592,9 @@ fn test_fractal_heap_direct_block_checksum_corruption_fails() {
 fn test_filtered_fractal_heap_direct_object_read_fletcher32() {
     let heap = test_fractal_heap(8);
     let payload = b"fletcher filtered heap object".to_vec();
-    let mut filtered = payload.clone();
-    filtered.extend_from_slice(&hdf5_fletcher32(&payload).to_le_bytes());
+    let mut filtered = direct_block_with_payload(&heap, &payload);
+    let fletcher = hdf5_fletcher32(&filtered);
+    filtered.extend_from_slice(&fletcher.to_le_bytes());
     let mut file_bytes = vec![0u8; 64];
     file_bytes.extend_from_slice(&filtered);
 
@@ -2610,7 +2612,7 @@ fn test_filtered_fractal_heap_direct_object_read_fletcher32() {
     });
 
     let mut id = vec![0x00];
-    id.extend_from_slice(&0u32.to_le_bytes());
+    id.extend_from_slice(&(DIRECT_BLOCK_PREFIX_LEN as u32).to_le_bytes());
     id.extend_from_slice(&(payload.len() as u64).to_le_bytes());
 
     let mut reader = HdfReader::new(Cursor::new(file_bytes));
@@ -2650,6 +2652,20 @@ fn hdf5_fletcher32(data: &[u8]) -> u32 {
     sum2 = (sum2 & 0xffff) + (sum2 >> 16);
 
     (sum2 << 16) | sum1
+}
+
+/// Direct block prefix length for `test_fractal_heap`: signature, version,
+/// 8-byte heap address, 4-byte block offset (no checksum).
+const DIRECT_BLOCK_PREFIX_LEN: usize = 4 + 1 + 8 + 4;
+
+/// Unfiltered image of a direct block holding `payload` right after the
+/// prefix, as libhdf5 lays it out before applying the heap's filters.
+fn direct_block_with_payload(heap: &FractalHeapHeader, payload: &[u8]) -> Vec<u8> {
+    let mut block = b"FHDB\0".to_vec();
+    block.extend_from_slice(&heap.heap_addr.to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    block.extend_from_slice(payload);
+    block
 }
 
 fn test_fractal_heap(io_filter_len: u16) -> FractalHeapHeader {

@@ -187,6 +187,7 @@ impl DatatypeMessage {
     /// (fixed-point/bitfield bit ranges, floating-point sign/exponent/mantissa
     /// positions, opaque tag, reference type, vlen subtype, array sizing).
     fn decode_impl(data: &[u8]) -> Result<Self> {
+        let _depth = DatatypeNestingGuard::enter()?;
         if data.len() < 8 {
             return Err(Error::InvalidFormat("datatype message too short".into()));
         }
@@ -1409,11 +1410,46 @@ impl Iterator for ArrayDims<'_> {
 
 impl ExactSizeIterator for ArrayDims<'_> {}
 
+/// Deepest nesting of compound/array/enum/vlen datatypes accepted while
+/// decoding. libhdf5 recurses without a limit, which lets a crafted message
+/// exhaust the stack; real files nest only a few levels.
+const MAX_DATATYPE_NESTING: u32 = 64;
+
+thread_local! {
+    static DATATYPE_NESTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII counter of the current datatype decode recursion depth on this
+/// thread; `enter` fails once `MAX_DATATYPE_NESTING` is exceeded.
+struct DatatypeNestingGuard;
+
+impl DatatypeNestingGuard {
+    fn enter() -> Result<Self> {
+        DATATYPE_NESTING.with(|depth| {
+            let next = depth.get() + 1;
+            if next > MAX_DATATYPE_NESTING {
+                return Err(Error::InvalidFormat(
+                    "datatype message nesting is too deep".into(),
+                ));
+            }
+            depth.set(next);
+            Ok(DatatypeNestingGuard)
+        })
+    }
+}
+
+impl Drop for DatatypeNestingGuard {
+    fn drop(&mut self) {
+        DATATYPE_NESTING.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
 /// Compute the encoded length of the datatype message at the head of
 /// `data`, dispatching to class-specific helpers for the variable-length
 /// classes (compound, enum, vlen, array, opaque). Mirrors the size half of
 /// libhdf5's `H5O__dtype_size` family.
 fn datatype_encoded_len(data: &[u8]) -> Result<usize> {
+    let _depth = DatatypeNestingGuard::enter()?;
     if data.len() < 8 {
         return Err(Error::InvalidFormat("datatype message too short".into()));
     }
@@ -1657,20 +1693,13 @@ fn datatype_advance_compound_member(
         .ok_or_else(|| Error::InvalidFormat("compound datatype size overflow".into()))
 }
 
-/// Compute the encoded byte length of a variable-length datatype message,
-/// handling both the tight layout (header + base) and the legacy layout
-/// with a 4-byte metadata block before the base datatype.
+/// Compute the encoded byte length of a variable-length datatype message:
+/// the 8-byte header followed by the base datatype, as `H5O__dtype_size`
+/// computes it. Only this layout is accepted; probing alternative base
+/// offsets made nested vlen types cost exponential time.
 fn datatype_vlen_encoded_len(data: &[u8]) -> Result<usize> {
-    if let Ok(base_len) = datatype_encoded_len(&data[8..]) {
-        return checked_usize_add(8, base_len, "vlen datatype size");
-    }
-    if data.len() < 12 {
-        return Err(Error::InvalidFormat(
-            "variable-length datatype metadata is truncated".into(),
-        ));
-    }
-    let base_len = datatype_encoded_len(&data[12..])?;
-    checked_usize_add(12, base_len, "vlen datatype size")
+    let base_len = datatype_encoded_len(&data[8..])?;
+    checked_usize_add(8, base_len, "vlen datatype size")
 }
 
 /// Compute the encoded byte length of an array datatype message: rank +
@@ -2068,5 +2097,41 @@ mod tests {
     fn datatype_image_sizing_helpers_reject_overflow() {
         assert!(checked_usize_sum(&[usize::MAX, 1], "datatype test sum").is_err());
         assert!(checked_usize_add(usize::MAX, 1, "datatype test add").is_err());
+    }
+
+    /// Nested array datatype message `depth` levels deep around a 32-bit
+    /// integer, each level a 1-element array (datatype message version 3).
+    fn nested_array_message(depth: usize) -> Vec<u8> {
+        let mut msg = vec![0x10, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0];
+        for _ in 0..depth {
+            let mut outer = vec![0x3a, 0, 0, 0, 4, 0, 0, 0, 1, 1, 0, 0, 0];
+            outer.extend_from_slice(&msg);
+            msg = outer;
+        }
+        msg
+    }
+
+    #[test]
+    fn nested_datatypes_are_depth_limited() {
+        DatatypeMessage::decode(&nested_array_message(8)).expect("shallow nesting decodes");
+        let err = DatatypeMessage::decode(&nested_array_message(5000))
+            .expect_err("pathological nesting should be rejected");
+        assert!(
+            err.to_string().contains("too deep"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Every 4-byte position of this array base parses as a vlen header; the
+    /// old tight-then-legacy probing took exponential time on it.
+    #[test]
+    fn vlen_length_walk_is_not_exponential() {
+        let mut msg = vec![0x3a, 0, 0, 0, 25, 0, 0, 0, 1, 1, 0, 0, 0];
+        for _ in 0..200 {
+            msg.extend_from_slice(&[0x19, 0, 0, 0]);
+        }
+        let start = std::time::Instant::now();
+        assert!(DatatypeMessage::decode(&msg).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -708,7 +708,7 @@ impl Dataset {
         addr: u64,
         ndims: usize,
     ) -> Result<Vec<ChunkBTreeRecord>> {
-        let mut visited = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         Self::collect_btree_v1_chunks_inner(reader, addr, ndims, 0, None, &mut visited)
     }
 
@@ -718,7 +718,7 @@ impl Dataset {
         ndims: usize,
         depth: usize,
         expected_level: Option<u8>,
-        visited: &mut Vec<u64>,
+        visited: &mut std::collections::HashSet<u64>,
     ) -> Result<Vec<ChunkBTreeRecord>> {
         if depth > MAX_CHUNK_BTREE_V1_RECURSION {
             return Err(Error::InvalidFormat(
@@ -730,12 +730,14 @@ impl Dataset {
                 "v1 chunk B-tree node address is undefined".into(),
             ));
         }
-        if visited.contains(&addr) {
+        // Reject any node reached twice, not just cycles on the current
+        // path: libhdf5 re-walks shared subtrees, which a crafted file can
+        // turn into an exponential traversal.
+        if !visited.insert(addr) {
             return Err(Error::InvalidFormat(
-                "v1 chunk B-tree traversal cycle detected".into(),
+                "v1 chunk B-tree node is referenced more than once".into(),
             ));
         }
-        visited.push(addr);
 
         let node = Self::decode_chunk_btree_node(reader, addr, ndims)?;
         let node_level = match &node {
@@ -743,7 +745,6 @@ impl Dataset {
         };
         if let Some(expected_level) = expected_level {
             if node_level != expected_level {
-                visited.pop();
                 return Err(Error::InvalidFormat(format!(
                     "v1 chunk B-tree child level {node_level} does not match expected {expected_level}"
                 )));
@@ -769,8 +770,6 @@ impl Dataset {
                 Ok(all_chunks)
             }
         };
-
-        visited.pop();
         result
     }
 

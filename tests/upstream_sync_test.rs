@@ -154,3 +154,31 @@ fn ros3_block_caching_fapl_parameters() {
     fapl.set_fapl_ros3_block_caching(4096, 0, true).unwrap();
     assert_eq!(fapl.fapl_ros3_block_caching().unwrap().block_size, 4096);
 }
+
+/// Dense link storage whose fractal heap is deflate-filtered and has grown an
+/// indirect root block (written by libhdf5 2.4.0, `H5Pset_deflate` on the
+/// gcpl plus `H5Pset_link_phase_change(0, 0)`, 3000 links). Objects past the
+/// first direct block must be located at their real heap offsets.
+#[test]
+fn filtered_dense_links_with_indirect_root_read() {
+    let file = hdf5_pure_rust::File::open("tests/data/hdf5_ref/filtered_dense_links.h5").unwrap();
+    let group = file.group("filtered_links").unwrap();
+    let mut names = Vec::new();
+    group
+        .visit_member_names(|name| {
+            names.push(name.to_string());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(names.len(), 3000);
+    names.sort();
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(
+            name,
+            &format!("link_{i:05}_padding_to_make_names_long_enough")
+        );
+    }
+    assert!(group
+        .group("link_02999_padding_to_make_names_long_enough")
+        .is_ok());
+}

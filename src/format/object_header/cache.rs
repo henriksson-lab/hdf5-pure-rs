@@ -10,7 +10,7 @@ use crate::format::checksum::checksum_metadata;
 use crate::io::reader::HdfReader;
 
 use super::chunk::read_v1_continuation;
-use super::chunk::read_v2_continuation;
+use super::chunk::{next_chunk_index, read_v2_continuation};
 use super::msg::{read_v1_messages, read_v2_messages};
 use super::{
     decode_refcount_message, MessageLocationCollector, ObjectHeader, HDR_ATTR_CRT_ORDER_TRACKED,
@@ -73,19 +73,24 @@ impl ObjectHeader {
             collector,
         )?;
 
-        // Process continuation chunks
+        // Process continuation chunks in discovery order, as H5O_protect
+        // walks its continuation list; chunks are numbered in that order.
+        let mut pending: std::collections::VecDeque<(u64, u64)> = continuations.into();
         let mut continuation_scratch = Vec::new();
-        for (cont_addr, cont_len) in continuations {
+        let mut chunk_index = 0u16;
+        while let Some((cont_addr, cont_len)) = pending.pop_front() {
+            chunk_index = next_chunk_index(chunk_index)?;
             read_v1_continuation(
                 reader,
                 cont_addr,
                 cont_len,
                 &mut messages,
                 &mut chunk_ranges,
-                1,
+                chunk_index,
                 &mut continuation_scratch,
                 collector,
             )?;
+            pending.extend(continuation_scratch.drain(..));
         }
 
         // The v1 spec says the stored message count is an upper bound on the
@@ -229,9 +234,12 @@ impl ObjectHeader {
             collector,
         )?;
 
-        // Process continuation chunks
+        // Process continuation chunks in discovery order (see the v1 path).
+        let mut pending: std::collections::VecDeque<(u64, u64)> = continuations.into();
         let mut continuation_scratch = Vec::new();
-        for (cont_addr, cont_len) in continuations {
+        let mut chunk_index = 0u16;
+        while let Some((cont_addr, cont_len)) = pending.pop_front() {
+            chunk_index = next_chunk_index(chunk_index)?;
             read_v2_continuation(
                 reader,
                 cont_addr,
@@ -239,11 +247,12 @@ impl ObjectHeader {
                 has_crt_order,
                 &mut messages,
                 &mut chunk_ranges,
-                1,
+                chunk_index,
                 &mut continuation_scratch,
                 &mut checksum_scratch,
                 collector,
             )?;
+            pending.extend(continuation_scratch.drain(..));
         }
 
         let refcount = messages

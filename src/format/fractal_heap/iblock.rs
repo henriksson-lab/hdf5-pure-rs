@@ -33,7 +33,6 @@ pub(super) struct FilteredIndirectEntry {
 #[derive(Debug, Clone)]
 pub(super) struct FilteredIndirectBlock {
     pub(super) nrows: usize,
-    pub(super) block_offset_bytes: usize,
     pub(super) direct_rows: usize,
     pub(super) entries: Vec<FilteredIndirectEntry>,
 }
@@ -78,7 +77,9 @@ impl FractalHeapHeader {
         let total_entries = nrows
             .checked_mul(width)
             .ok_or_else(|| Error::InvalidFormat("fractal heap entry count overflow".into()))?;
-        if self.has_checksum {
+        // Indirect blocks always carry a checksum (H5HF__cache_iblock_verify_chksum);
+        // the header's checksum flag only covers direct blocks.
+        {
             let checksum_span = 4usize
                 .checked_add(1)
                 .and_then(|n| n.checked_add(usize::from(self.sizeof_addr)))
@@ -149,7 +150,8 @@ impl FractalHeapHeader {
 
         let nrows = usize::from(self.current_root_rows);
         let width = usize::from(self.table_width);
-        if self.has_checksum {
+        // Indirect blocks always carry a checksum; see decode_indirect_block.
+        {
             let mut entry_bytes = 0usize;
             for row in 0..nrows {
                 let block_size = self.checked_row_block_size(row)?;
@@ -224,7 +226,6 @@ impl FractalHeapHeader {
         }
         Ok(FilteredIndirectBlock {
             nrows,
-            block_offset_bytes,
             direct_rows,
             entries,
         })

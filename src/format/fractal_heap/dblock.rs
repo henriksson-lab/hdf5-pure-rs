@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::io::reader::HdfReader;
 
 use super::{
-    heap_object_len, new_heap_buffer_zeroed, verify_direct_block_checksum, DirectBlockCacheKey,
-    FractalHeapHeader, FractalHeapManagedObjectCache,
+    heap_object_len, new_heap_buffer_zeroed, DirectBlockCacheKey, FractalHeapHeader,
+    FractalHeapManagedObjectCache,
 };
 
 impl FractalHeapHeader {
@@ -67,6 +67,11 @@ impl FractalHeapHeader {
         )?;
 
         if let Some(filtered_size) = filtered_size {
+            reader.ensure_range_in_file(
+                block_addr,
+                filtered_size,
+                "filtered fractal heap block",
+            )?;
             reader.seek(block_addr)?;
             let mut filtered = new_heap_buffer_zeroed(
                 heap_object_len(filtered_size, "filtered fractal heap block size")?,
@@ -85,6 +90,7 @@ impl FractalHeapHeader {
                 filter_mask,
                 &mut decoded,
             )?;
+            self.validate_direct_block_image(&mut decoded)?;
             if range.start == 0 && range.end == decoded.len() {
                 out.try_reserve_exact(decoded.len()).map_err(|err| {
                     Error::InvalidFormat(format!("fractal heap object allocation failed: {err}"))
@@ -116,9 +122,29 @@ impl FractalHeapHeader {
             return Ok(());
         }
 
-        if self.has_checksum && self.heap_addr == 0 {
-            verify_direct_block_checksum(reader, block_addr, self.max_heap_size, block_size)?;
+        if self.has_checksum {
+            // The checksum covers the whole block, so read and validate all
+            // of it, then copy the object out.
+            reader.ensure_range_in_file(block_addr, block_size, "fractal heap direct block")?;
+            reader.seek(block_addr)?;
+            let mut block = new_heap_buffer_zeroed(
+                heap_object_len(block_size, "fractal heap direct block size")?,
+                "fractal heap direct block",
+            )?;
+            reader.read_bytes_into(&mut block)?;
+            self.validate_direct_block_image(&mut block)?;
+            out.try_reserve_exact(range.len()).map_err(|err| {
+                Error::InvalidFormat(format!("fractal heap object allocation failed: {err}"))
+            })?;
+            out.clear();
+            out.extend_from_slice(&block[range]);
+            self.trace_managed_object(block_addr, block_size, offset, length, 0, false);
+            return Ok(());
         }
+        let mut prefix = vec![0u8; self.direct_block_prefix_len()?];
+        reader.seek(block_addr)?;
+        reader.read_bytes_into(&mut prefix)?;
+        self.validate_direct_block_prefix(&prefix)?;
         let addr = block_addr
             .checked_add(offset)
             .ok_or_else(|| Error::InvalidFormat("fractal heap object address overflow".into()))?;
@@ -167,6 +193,11 @@ impl FractalHeapHeader {
             let data = match cache.direct_blocks.entry(key) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
+                    reader.ensure_range_in_file(
+                        block_addr,
+                        filtered_size,
+                        "filtered fractal heap block",
+                    )?;
                     reader.seek(block_addr)?;
                     let mut filtered = new_heap_buffer_zeroed(
                         heap_object_len(filtered_size, "filtered fractal heap block size")?,
@@ -184,6 +215,7 @@ impl FractalHeapHeader {
                         filter_mask,
                         &mut data,
                     )?;
+                    self.validate_direct_block_image(&mut data)?;
                     entry.insert(data)
                 }
             };
@@ -194,18 +226,17 @@ impl FractalHeapHeader {
             return Ok(slice);
         }
 
-        if self.has_checksum && self.heap_addr == 0 {
-            verify_direct_block_checksum(reader, block_addr, self.max_heap_size, block_size)?;
-        }
         let block = match cache.direct_blocks.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
+                reader.ensure_range_in_file(block_addr, block_size, "fractal heap direct block")?;
                 reader.seek(block_addr)?;
                 let mut data = new_heap_buffer_zeroed(
                     heap_object_len(block_size, "fractal heap direct block size")?,
                     "fractal heap direct block",
                 )?;
                 reader.read_bytes_into(&mut data)?;
+                self.validate_direct_block_image(&mut data)?;
                 entry.insert(data)
             }
         };
@@ -266,14 +297,26 @@ mod tests {
         }
     }
 
+    /// A 32-byte direct block image for `test_header()`: the 14-byte prefix
+    /// (signature, version, owner address 0, 1-byte block offset) followed
+    /// by `payload`, zero-padded.
+    fn direct_block_image(payload: &[u8]) -> Vec<u8> {
+        let mut image = b"FHDB\0".to_vec();
+        image.extend_from_slice(&0u64.to_le_bytes());
+        image.push(0);
+        image.extend_from_slice(payload);
+        image.resize(32, 0);
+        image
+    }
+
     #[test]
     fn direct_block_into_reuses_output_buffer() {
         let header = test_header();
-        let mut reader = HdfReader::new(Cursor::new(b"0123456789abcdef".to_vec()));
+        let mut reader = HdfReader::new(Cursor::new(direct_block_image(b"0123456789abcdef")));
         let mut out = Vec::with_capacity(32);
 
         header
-            .read_from_direct_block_into(&mut reader, 0, 16, None, 0, 4, 6, &mut out)
+            .read_from_direct_block_into(&mut reader, 0, 32, None, 0, 14 + 4, 6, &mut out)
             .unwrap();
 
         assert_eq!(out, b"456789");
@@ -299,13 +342,63 @@ mod tests {
     #[test]
     fn cached_direct_block_slice_borrows_cached_payload() {
         let header = test_header();
-        let mut reader = HdfReader::new(Cursor::new(b"abcdefghijklmnop".to_vec()));
+        let mut reader = HdfReader::new(Cursor::new(direct_block_image(b"abcdefghijklmnop")));
         let mut cache = FractalHeapManagedObjectCache::new();
 
         let slice = header
-            .read_from_direct_block_cached_slice(&mut reader, 0, 16, None, 0, 2, 5, &mut cache)
+            .read_from_direct_block_cached_slice(&mut reader, 0, 32, None, 0, 14 + 2, 5, &mut cache)
             .unwrap();
 
         assert_eq!(slice, b"cdefg");
+    }
+
+    #[test]
+    fn direct_block_rejects_bad_signature_and_owner() {
+        let header = test_header();
+        let mut bad_magic = direct_block_image(b"abcdefghijklmnop");
+        bad_magic[0] = b'X';
+        let mut reader = HdfReader::new(Cursor::new(bad_magic));
+        let err = header
+            .read_from_direct_block(&mut reader, 0, 32, None, 0, 16, 5)
+            .expect_err("bad direct block signature should fail");
+        assert!(err.to_string().contains("signature"));
+
+        let mut bad_owner = direct_block_image(b"abcdefghijklmnop");
+        bad_owner[5] = 1;
+        let mut reader = HdfReader::new(Cursor::new(bad_owner));
+        let err = header
+            .read_from_direct_block(&mut reader, 0, 32, None, 0, 16, 5)
+            .expect_err("wrong owner address should fail");
+        assert!(err.to_string().contains("heap header address"));
+    }
+
+    #[test]
+    fn checksummed_direct_block_covers_whole_block() {
+        let header = FractalHeapHeader {
+            has_checksum: true,
+            ..test_header()
+        };
+        // Prefix is now 18 bytes: checksum follows the block offset.
+        let mut image = b"FHDB\0".to_vec();
+        image.extend_from_slice(&0u64.to_le_bytes());
+        image.push(0);
+        image.extend_from_slice(&[0; 4]);
+        image.extend_from_slice(b"abcdefghijklmn");
+        let checksum = crate::format::checksum::checksum_metadata(&image);
+        image[14..18].copy_from_slice(&checksum.to_le_bytes());
+
+        let mut reader = HdfReader::new(Cursor::new(image.clone()));
+        let data = header
+            .read_from_direct_block(&mut reader, 0, 32, None, 0, 18, 3)
+            .unwrap();
+        assert_eq!(data, b"abc");
+
+        let mut corrupt = image;
+        corrupt[31] ^= 0xff;
+        let mut reader = HdfReader::new(Cursor::new(corrupt));
+        let err = header
+            .read_from_direct_block(&mut reader, 0, 32, None, 0, 18, 3)
+            .expect_err("payload corruption should fail the checksum");
+        assert!(err.to_string().contains("checksum mismatch"));
     }
 }

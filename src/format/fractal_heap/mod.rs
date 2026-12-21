@@ -2474,6 +2474,13 @@ pub(super) fn verify_metadata_checksum<R: Read + Seek>(
 ) -> Result<()> {
     let restore = reader.position()?;
     let check_len_usize = heap_object_len(check_len, context)?;
+    reader.ensure_range_in_file(
+        start,
+        check_len
+            .checked_add(4)
+            .ok_or_else(|| Error::InvalidFormat(format!("{context} checksum span overflow")))?,
+        context,
+    )?;
     reader.seek(start)?;
     let mut bytes = vec![0; check_len_usize];
     reader.read_bytes_into(&mut bytes)?;
@@ -2488,48 +2495,73 @@ pub(super) fn verify_metadata_checksum<R: Read + Seek>(
     Ok(())
 }
 
-/// Verify the checksum on a fractal-heap direct block. Mirrors
-/// libhdf5's `H5HF__cache_dblock_verify_chksum`: accepts several
-/// historical hashing strategies (header-only, header+zeroed-checksum,
-/// header+payload) to match different libhdf5 writer versions.
-pub(super) fn verify_direct_block_checksum<R: Read + Seek>(
-    reader: &mut HdfReader<R>,
-    start: u64,
-    max_heap_size: u16,
-    block_size: u64,
-) -> Result<()> {
-    let restore = reader.position()?;
-    let block_offset_bytes = usize::from(max_heap_size).div_ceil(8);
-    let check_len = 4usize
-        .checked_add(1)
-        .and_then(|n| n.checked_add(usize::from(reader.sizeof_addr())))
-        .and_then(|n| n.checked_add(block_offset_bytes))
-        .ok_or_else(|| {
-            Error::InvalidFormat("fractal heap direct block checksum span overflow".into())
-        })?;
-    reader.seek(start)?;
-    let mut bytes = vec![0; check_len];
-    reader.read_bytes_into(&mut bytes)?;
-    let stored = reader.read_u32()?;
-    let payload_len = heap_object_len(block_size, "fractal heap direct block size")?;
-    let mut payload = vec![0; payload_len];
-    reader.read_bytes_into(&mut payload)?;
-    reader.seek(restore)?;
-
-    let computed = checksum_metadata(&bytes);
-    let mut with_zero_checksum = bytes.clone();
-    with_zero_checksum.extend_from_slice(&0u32.to_le_bytes());
-    let computed_with_zero_checksum = checksum_metadata(&with_zero_checksum);
-    let mut whole_block = with_zero_checksum;
-    whole_block.extend_from_slice(&payload);
-    let computed_whole_block = checksum_metadata(&whole_block);
-    if stored != computed && stored != computed_with_zero_checksum && stored != computed_whole_block
-    {
-        return Err(Error::InvalidFormat(format!(
-            "fractal heap direct block checksum mismatch: stored={stored:#010x}, computed={computed:#010x}"
-        )));
+impl FractalHeapHeader {
+    /// Length of a direct block's prefix: magic, version, owning heap
+    /// address, block offset and (when direct blocks are checksummed) the
+    /// checksum (`H5HF_MAN_ABS_DIRECT_OVERHEAD`).
+    pub(super) fn direct_block_prefix_len(&self) -> Result<usize> {
+        let block_offset_bytes = usize::from(self.max_heap_size).div_ceil(8);
+        // All terms are small (address width <= 8, offset bytes <= 8).
+        Ok(4 + 1
+            + usize::from(self.sizeof_addr)
+            + block_offset_bytes
+            + if self.has_checksum { 4 } else { 0 })
     }
-    Ok(())
+
+    /// Validate the prefix of a direct block image: signature, version and
+    /// owning heap address, as `H5HF__cache_dblock_deserialize` does.
+    pub(super) fn validate_direct_block_prefix(&self, image: &[u8]) -> Result<()> {
+        let prefix_len = self.direct_block_prefix_len()?;
+        if image.len() < prefix_len {
+            return Err(Error::InvalidFormat(
+                "fractal heap direct block is smaller than its prefix".into(),
+            ));
+        }
+        if image[..4] != FHDB_MAGIC {
+            return Err(Error::InvalidFormat(
+                "wrong fractal heap direct block signature".into(),
+            ));
+        }
+        if image[4] != 0 {
+            return Err(Error::InvalidFormat(format!(
+                "wrong fractal heap direct block version {}",
+                image[4]
+            )));
+        }
+        let sizeof_addr = usize::from(self.sizeof_addr);
+        let mut owner = [0u8; 8];
+        owner[..sizeof_addr].copy_from_slice(&image[5..5 + sizeof_addr]);
+        if u64::from_le_bytes(owner) != self.heap_addr {
+            return Err(Error::InvalidFormat(
+                "incorrect heap header address for direct block".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a whole (already unfiltered) direct block image: the prefix
+    /// checks plus, when the heap checksums direct blocks, the checksum over
+    /// the entire block with its checksum field zeroed
+    /// (`H5HF__cache_dblock_verify_chksum`).
+    pub(super) fn validate_direct_block_image(&self, image: &mut [u8]) -> Result<()> {
+        self.validate_direct_block_prefix(image)?;
+        if !self.has_checksum {
+            return Ok(());
+        }
+        let checksum_pos = self.direct_block_prefix_len()? - 4;
+        let mut stored_bytes = [0u8; 4];
+        stored_bytes.copy_from_slice(&image[checksum_pos..checksum_pos + 4]);
+        image[checksum_pos..checksum_pos + 4].fill(0);
+        let computed = checksum_metadata(image);
+        image[checksum_pos..checksum_pos + 4].copy_from_slice(&stored_bytes);
+        let stored = u32::from_le_bytes(stored_bytes);
+        if stored != computed {
+            return Err(Error::InvalidFormat(format!(
+                "fractal heap direct block checksum mismatch: stored={stored:#010x}, computed={computed:#010x}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Convert a heap-encoded object size into a `usize`, rejecting values
@@ -2865,8 +2897,8 @@ mod tests {
         let mut header = FractalHeapHeader::hdr_alloc(FractalHeapCreateParams {
             heap_id_len: 3,
             table_width: 1,
-            start_block_size: 16,
-            max_direct_block_size: 16,
+            start_block_size: 32,
+            max_direct_block_size: 32,
             max_heap_size: 8,
         })
         .unwrap();
@@ -2876,8 +2908,15 @@ mod tests {
         header.sizeof_size = 8;
         header.huge_btree_addr = UNDEF_ADDR;
 
-        let heap_id = [0x00, 2, 5];
-        let mut reader = HdfReader::new(std::io::Cursor::new(b"abcdefghijklmnop".to_vec()));
+        // Direct block: 14-byte prefix (signature, version, owner address,
+        // 1-byte block offset), then the payload.
+        let mut block = b"FHDB\0".to_vec();
+        block.extend_from_slice(&header.heap_addr.to_le_bytes());
+        block.push(0);
+        block.extend_from_slice(b"abcdefghijklmnop");
+        block.resize(32, 0);
+        let heap_id = [0x00, 14 + 2, 5];
+        let mut reader = HdfReader::new(std::io::Cursor::new(block));
         let mut cache = FractalHeapManagedObjectCache::new();
 
         let len = header

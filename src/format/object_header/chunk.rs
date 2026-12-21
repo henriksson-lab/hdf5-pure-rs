@@ -1,6 +1,8 @@
 //! Object header continuation chunks — mirrors libhdf5's `H5Ochunk.c`.
-//! `read_v1_continuation` / `read_v2_continuation` follow continuation
-//! pointers and load successor chunks; `reserve_continuation_range`
+//! `read_v1_continuation` / `read_v2_continuation` load one successor
+//! chunk and report the continuation messages it contains, which the
+//! caller queues (as `H5O_protect` walks its continuation list) instead of
+//! recursing; `reserve_continuation_range`
 //! validates that the continuation range is in-bounds and non-overlapping
 //! with already-tracked chunks.
 
@@ -41,21 +43,6 @@ pub(super) fn read_v1_continuation<R: Read + Seek>(
         chunk_index,
         collector,
     )?;
-
-    let nested_continuations = std::mem::take(continuations);
-    for &(cont_addr, cont_len) in &nested_continuations {
-        read_v1_continuation(
-            reader,
-            cont_addr,
-            cont_len,
-            messages,
-            chunk_ranges,
-            next_chunk_index(chunk_index)?,
-            continuations,
-            collector,
-        )?;
-    }
-    *continuations = nested_continuations;
 
     Ok(())
 }
@@ -121,24 +108,6 @@ pub(super) fn read_v2_continuation<R: Read + Seek>(
         ));
     }
 
-    // Process nested continuations
-    let nested_continuations = std::mem::take(continuations);
-    for &(cont_addr, cont_len) in &nested_continuations {
-        read_v2_continuation(
-            reader,
-            cont_addr,
-            cont_len,
-            has_crt_order,
-            messages,
-            chunk_ranges,
-            next_chunk_index(chunk_index)?,
-            continuations,
-            checksum_scratch,
-            collector,
-        )?;
-    }
-    *continuations = nested_continuations;
-
     Ok(())
 }
 
@@ -182,7 +151,7 @@ pub(super) fn reserve_continuation_range<R: Read + Seek>(
     Ok(())
 }
 
-fn next_chunk_index(chunk_index: u16) -> Result<u16> {
+pub(super) fn next_chunk_index(chunk_index: u16) -> Result<u16> {
     chunk_index
         .checked_add(1)
         .ok_or_else(|| Error::InvalidFormat("object header continuation depth overflow".into()))

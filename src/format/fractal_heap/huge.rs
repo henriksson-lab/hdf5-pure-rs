@@ -88,6 +88,7 @@ impl FractalHeapHeader {
                     "huge heap object has undefined address".into(),
                 ));
             }
+            reader.ensure_range_in_file(addr, len, "huge heap object")?;
             reader.seek(addr)?;
             resize_heap_buffer_zeroed(
                 out,
@@ -137,6 +138,7 @@ impl FractalHeapHeader {
             let pipeline = self.filter_pipeline.as_ref().ok_or_else(|| {
                 Error::InvalidFormat("filtered huge object missing filter pipeline".into())
             })?;
+            reader.ensure_range_in_file(addr, len, "filtered huge heap object")?;
             reader.seek(addr)?;
             resize_heap_buffer_zeroed(
                 out,
@@ -179,6 +181,7 @@ impl FractalHeapHeader {
         )?;
 
         if let Some(huge) = matching_huge {
+            reader.ensure_range_in_file(huge.addr, huge.len, "huge heap object")?;
             reader.seek(huge.addr)?;
             resize_heap_buffer_zeroed(
                 out,

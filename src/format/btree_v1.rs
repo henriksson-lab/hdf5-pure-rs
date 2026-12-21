@@ -155,7 +155,7 @@ impl BTreeV1Node {
         R: Read + Seek,
         F: FnMut(u64),
     {
-        let mut visited = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         let mut children_by_depth = Vec::new();
         Self::visit_symbol_table_addrs_inner(
             reader,
@@ -175,7 +175,7 @@ impl BTreeV1Node {
         btree_addr: u64,
         depth: usize,
         expected_level: Option<u8>,
-        visited: &mut Vec<u64>,
+        visited: &mut std::collections::HashSet<u64>,
         children_by_depth: &mut Vec<Vec<u64>>,
         visit: &mut F,
     ) -> Result<()>
@@ -193,12 +193,14 @@ impl BTreeV1Node {
                 "v1 group B-tree address is undefined".into(),
             ));
         }
-        if visited.contains(&btree_addr) {
+        // Reject any node reached twice, not just cycles on the current
+        // path: libhdf5 re-walks shared subtrees, which a crafted file can
+        // turn into an exponential traversal.
+        if !visited.insert(btree_addr) {
             return Err(Error::InvalidFormat(
-                "v1 group B-tree traversal cycle detected".into(),
+                "v1 group B-tree node is referenced more than once".into(),
             ));
         }
-        visited.push(btree_addr);
 
         if children_by_depth.len() <= depth {
             children_by_depth.push(Vec::new());
@@ -208,7 +210,6 @@ impl BTreeV1Node {
         // H5B__iterate_helper (upstream 5933130b61): when the caller knows the
         // level to expect, the node must have it.
         if expected_level.is_some_and(|expected| expected != level) {
-            visited.pop();
             return Err(Error::InvalidFormat(
                 "B-tree node level is not as expected, possibly corrupted".into(),
             ));
@@ -238,8 +239,6 @@ impl BTreeV1Node {
             }
             Ok(())
         };
-
-        visited.pop();
         result
     }
 
