@@ -494,8 +494,34 @@ pub fn H5T__set_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
         );
     }
 
+    if dtype.message.class == DatatypeClass::Compound && dtype.message.version >= 3 {
+        // v3 compounds store member offsets in as many bytes as the total
+        // size needs, so a resize re-encodes the member table.
+        dtype.message = rebuild_compound_message(&dtype.message, size, dtype.message.version)?;
+        return Ok(());
+    }
     dtype.message.size = size;
     Ok(())
+}
+
+/// Re-encode a compound message with a new total size and version,
+/// keeping each member's name, offset and (upgraded) type.
+fn rebuild_compound_message(
+    message: &DatatypeMessage,
+    size: u32,
+    version: u8,
+) -> Result<DatatypeMessage> {
+    let mut rebuilt = RuntimeDatatype::new(DatatypeClass::Compound, size);
+    rebuilt.message.version = version;
+    rebuilt.message.properties.clear();
+    rebuilt.message.class_bits = [0; 3];
+    for field in message.compound_fields_iter()? {
+        let field = field?;
+        let mut member = RuntimeDatatype::new(field.datatype.class, field.datatype.size);
+        member.message = upgrade_datatype_message(&field.datatype, version)?;
+        H5Tinsert(&mut rebuilt, &field.name, field.byte_offset, member)?;
+    }
+    Ok(rebuilt.message)
 }
 
 /// Datatype operation: cmp.
@@ -634,7 +660,8 @@ pub fn H5T_convert_into(
     data: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    if H5T_path_match(src, dst) || H5Tcompiler_conv(src, dst) {
+    if H5T_path_match(src, dst) {
+        // No-op path: identical representations.
         out.try_reserve_exact(data.len()).map_err(|err| {
             Error::InvalidFormat(format!(
                 "datatype conversion output allocation failed: {err}"
@@ -643,6 +670,11 @@ pub fn H5T_convert_into(
         out.clear();
         out.extend_from_slice(data);
         Ok(())
+    } else if H5Tcompiler_conv(src, dst) {
+        // A real conversion (e.g. int -> float, size or sign change): run
+        // the converter rather than copying the source bytes unchanged.
+        out.clear();
+        crate::hl::conversion::convert_between_datatypes_into(data, &src.message, &dst.message, out)
     } else {
         Err(Error::Unsupported(format!(
             "datatype conversion {:?} -> {:?} is not supported",
@@ -804,10 +836,84 @@ pub fn H5T__upgrade_version_cb(dtype: &mut RuntimeDatatype, version: u8) {
     dtype.message.version = version;
 }
 
-/// Datatype operation: upgrade version.
+/// Upgrade a datatype (and every type nested in it) to at least `version`.
+/// Mirrors `H5T__upgrade_version`, which visits all nested types. Our
+/// datatypes keep their on-disk encoding, and compound, enum and array
+/// encodings differ between versions (name padding, offset widths, the
+/// array permutation table), so those are re-encoded, not just relabelled.
 #[allow(non_snake_case)]
-pub fn H5T__upgrade_version(dtype: &mut RuntimeDatatype, version: u8) {
-    H5T__upgrade_version_cb(dtype, version);
+pub fn H5T__upgrade_version(dtype: &mut RuntimeDatatype, version: u8) -> Result<()> {
+    dtype.message = upgrade_datatype_message(&dtype.message, version)?;
+    Ok(())
+}
+
+/// Encode a datatype message (header plus properties).
+fn datatype_message_image(message: &DatatypeMessage) -> Vec<u8> {
+    let mut image = Vec::with_capacity(8 + message.properties.len());
+    image.push(((message.version & 0x0f) << 4) | (message.class as u8));
+    image.extend_from_slice(&message.class_bits);
+    image.extend_from_slice(&message.size.to_le_bytes());
+    image.extend_from_slice(&message.properties);
+    image
+}
+
+/// Re-encode `message` at `max(version, message.version)`, recursively.
+fn upgrade_datatype_message(message: &DatatypeMessage, version: u8) -> Result<DatatypeMessage> {
+    let target = message.version.max(version);
+    match message.class {
+        DatatypeClass::Compound => rebuild_compound_message(message, message.size, target),
+        DatatypeClass::Enum => {
+            let base = upgrade_datatype_message(&message.enum_base()?, target)?;
+            let mut properties = datatype_message_image(&base);
+            let mut values = Vec::new();
+            for member in message.enum_member_bytes()? {
+                let (name, value) = member?;
+                let start = properties.len();
+                properties.extend_from_slice(name.as_bytes());
+                properties.push(0);
+                if target < 3 {
+                    while !(properties.len() - start).is_multiple_of(8) {
+                        properties.push(0);
+                    }
+                }
+                values.extend_from_slice(value);
+            }
+            properties.extend_from_slice(&values);
+            Ok(DatatypeMessage {
+                version: target,
+                properties,
+                ..message.clone()
+            })
+        }
+        DatatypeClass::Array => {
+            let dims: Vec<u64> = message.array_dims_iter()?.collect::<Result<_>>()?;
+            let mut base = RuntimeDatatype::new(DatatypeClass::FixedPoint, 1);
+            base.message = upgrade_datatype_message(&message.array_base()?, target)?;
+            let mut array = H5Tarray_create2(&base, &dims)?.message;
+            if array.version < target {
+                array = upgrade_datatype_message(&array, target)?;
+            }
+            Ok(array)
+        }
+        DatatypeClass::VarLen => match message.vlen_base()? {
+            Some(base) => {
+                let base = upgrade_datatype_message(&base, target)?;
+                Ok(DatatypeMessage {
+                    version: target,
+                    properties: datatype_message_image(&base),
+                    ..message.clone()
+                })
+            }
+            None => Ok(DatatypeMessage {
+                version: target,
+                ..message.clone()
+            }),
+        },
+        _ => Ok(DatatypeMessage {
+            version: target,
+            ..message.clone()
+        }),
+    }
 }
 
 /// Datatype operation: set version.
@@ -825,7 +931,7 @@ pub fn H5T_set_version(
         .ok_or_else(|| Error::InvalidFormat("datatype high version bound is invalid".into()))?;
 
     if low_version > dtype.message.version {
-        H5T__upgrade_version(dtype, low_version);
+        H5T__upgrade_version(dtype, low_version)?;
     }
     if dtype.message.version > high_version {
         return Err(Error::InvalidFormat(
@@ -1884,29 +1990,109 @@ pub fn H5T__set_offset(dtype: &mut RuntimeDatatype, offset: u16) -> Result<()> {
     Ok(())
 }
 
-/// Datatype operation: array create2.
-#[allow(non_snake_case)]
-pub fn H5Tarray_create2(base: &RuntimeDatatype, dims: &[u64]) -> RuntimeDatatype {
-    let mut dtype = base.clone();
-    dtype.message.class = DatatypeClass::Array;
-    dtype.message.properties = dims.iter().flat_map(|dim| dim.to_le_bytes()).collect();
-    dtype
+/// A new, transient (uncommitted, unlocked) datatype wrapping `message`.
+fn new_derived_datatype(message: DatatypeMessage, force_conv: bool) -> RuntimeDatatype {
+    RuntimeDatatype {
+        name: None,
+        message,
+        locked: false,
+        committed: false,
+        immutable: false,
+        loc: None,
+        tag: None,
+        force_conv,
+        owned_vol_obj: None,
+    }
 }
 
-/// Create a new datatype.
+/// Create an array datatype of `base` with the given dimensions. Mirrors
+/// `H5T__array_create`: size is base size times the element count, the
+/// message version is at least 2, and the properties hold the rank, the
+/// dimensions (plus the v2 permutation table) and the encoded base type.
 #[allow(non_snake_case)]
-pub fn H5Tvlen_create(base: &RuntimeDatatype) -> RuntimeDatatype {
-    let mut dtype = base.clone();
-    dtype.message.class = DatatypeClass::VarLen;
-    dtype
+pub fn H5Tarray_create2(base: &RuntimeDatatype, dims: &[u64]) -> Result<RuntimeDatatype> {
+    if dims.is_empty() || dims.len() > 32 {
+        return Err(Error::InvalidFormat(format!(
+            "array datatype rank {} is out of range",
+            dims.len()
+        )));
+    }
+    let mut nelem = 1u32;
+    let mut dims_u32 = Vec::with_capacity(dims.len());
+    for &dim in dims {
+        let dim = u32::try_from(dim)
+            .ok()
+            .filter(|&dim| dim > 0)
+            .ok_or_else(|| Error::InvalidFormat(format!("invalid array dimension {dim}")))?;
+        nelem = nelem
+            .checked_mul(dim)
+            .ok_or_else(|| Error::InvalidFormat("array element count overflow".into()))?;
+        dims_u32.push(dim);
+    }
+    let size = base
+        .message
+        .size
+        .checked_mul(nelem)
+        .ok_or_else(|| Error::InvalidFormat("array datatype size overflow".into()))?;
+    let version = base.message.version.max(2);
+
+    let mut base_image = Vec::new();
+    H5Tencode_into(base, &mut base_image)?;
+    let mut properties = vec![dims_u32.len() as u8];
+    if version < 3 {
+        properties.extend_from_slice(&[0; 3]);
+    }
+    for dim in &dims_u32 {
+        properties.extend_from_slice(&dim.to_le_bytes());
+    }
+    if version < 3 {
+        for index in 0..dims_u32.len() as u32 {
+            properties.extend_from_slice(&index.to_le_bytes());
+        }
+    }
+    properties.extend_from_slice(&base_image);
+
+    Ok(new_derived_datatype(
+        DatatypeMessage {
+            version,
+            class: DatatypeClass::Array,
+            class_bits: [0; 3],
+            size,
+            properties,
+        },
+        base.force_conv,
+    ))
 }
 
-/// Create a new datatype.
+/// Create a variable-length sequence datatype of `base`. Mirrors
+/// `H5T__vlen_create`: the version is inherited from the base, conversions
+/// are forced, and the in-memory size is that of `hvl_t`.
 #[allow(non_snake_case)]
-pub fn H5Tcomplex_create(base: &RuntimeDatatype) -> RuntimeDatatype {
-    let mut dtype = base.clone();
-    dtype.message.class = DatatypeClass::Compound;
-    dtype
+pub fn H5Tvlen_create(base: &RuntimeDatatype) -> Result<RuntimeDatatype> {
+    let mut base_image = Vec::new();
+    H5Tencode_into(base, &mut base_image)?;
+    // hvl_t: a size_t length and a pointer.
+    let size = (std::mem::size_of::<usize>() + std::mem::size_of::<*const u8>()) as u32;
+    Ok(new_derived_datatype(
+        DatatypeMessage {
+            version: base.message.version,
+            class: DatatypeClass::VarLen,
+            class_bits: [0; 3],
+            size,
+            properties: base_image,
+        },
+        true,
+    ))
+}
+
+/// Create a complex-number datatype. The datatype message layer has no
+/// complex class (class 11) yet, so this fails instead of returning a
+/// mislabelled compound type.
+#[allow(non_snake_case)]
+pub fn H5Tcomplex_create(_base: &RuntimeDatatype) -> Result<RuntimeDatatype> {
+    Err(Error::Unsupported(
+        "complex datatypes are not supported".into(),
+    ))
 }
 
 /// Datatype operation: get force conv.
@@ -4058,9 +4244,9 @@ pub fn H5T__init_native_complex_types(registry: &mut DatatypeRegistry) {
     registry
         .named
         .insert("native_fcomplex".into(), base.clone());
-    registry
-        .named
-        .insert("native_dcomplex".into(), H5Tcomplex_create(&base));
+    if let Ok(dcomplex) = H5Tcomplex_create(&base) {
+        registry.named.insert("native_dcomplex".into(), dcomplex);
+    }
 }
 
 /// Datatype operation: ref set loc.
@@ -8373,6 +8559,111 @@ pub fn H5T__conv_ldouble_lcomplex(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn int32() -> RuntimeDatatype {
+        let mut dtype = H5Tcreate(DatatypeClass::FixedPoint, 4);
+        H5Tset_precision(&mut dtype, 32).unwrap();
+        dtype
+    }
+
+    #[test]
+    fn array_create_builds_a_real_array_type() {
+        let array = H5Tarray_create2(&int32(), &[3, 5]).unwrap();
+        assert_eq!(array.message.class, DatatypeClass::Array);
+        assert_eq!(array.message.size, 60);
+        assert_eq!(H5Tget_array_dims(&array).unwrap(), Some(vec![3, 5]));
+        let base = H5Tget_super(&array).unwrap().unwrap();
+        assert_eq!(base.message.class, DatatypeClass::FixedPoint);
+        assert_eq!(base.message.size, 4);
+        let mut image = Vec::new();
+        H5Tencode_into(&array, &mut image).unwrap();
+
+        assert!(H5Tarray_create2(&int32(), &[]).is_err());
+        assert!(H5Tarray_create2(&int32(), &[0]).is_err());
+        assert!(H5Tarray_create2(&int32(), &[u64::from(u32::MAX), 2]).is_err());
+    }
+
+    fn from_spec(spec: crate::engine::writer::DtypeSpec) -> RuntimeDatatype {
+        let mut image = Vec::new();
+        spec.encode_into(&mut image).unwrap();
+        let mut dtype = H5Tcreate(DatatypeClass::FixedPoint, 1);
+        dtype.message = DatatypeMessage::decode(&image).unwrap();
+        dtype
+    }
+
+    #[test]
+    fn convert_runs_the_converter_for_real_conversions() {
+        use crate::engine::writer::DtypeSpec;
+        let mut out = Vec::new();
+        H5T_convert_into(
+            &from_spec(DtypeSpec::I32),
+            &from_spec(DtypeSpec::F64),
+            &7i32.to_le_bytes(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, 7.0f64.to_ne_bytes());
+    }
+
+    fn compound_fields(dtype: &RuntimeDatatype) -> Vec<(String, usize, u32)> {
+        let mut image = Vec::new();
+        H5Tencode_into(dtype, &mut image).unwrap();
+        DatatypeMessage::decode(&image)
+            .unwrap()
+            .compound_fields_iter()
+            .unwrap()
+            .map(|field| {
+                let field = field.unwrap();
+                (
+                    field.name.into_owned(),
+                    field.byte_offset,
+                    field.datatype.size,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn version_upgrade_reencodes_compound_members() {
+        let mut compound = H5Tcreate(DatatypeClass::Compound, 300);
+        compound.message.version = 1;
+        H5Tinsert(&mut compound, "a", 0, int32()).unwrap();
+        H5Tinsert(&mut compound, "bb", 290, int32()).unwrap();
+        let expected = vec![("a".to_string(), 0, 4), ("bb".to_string(), 290, 4)];
+        assert_eq!(compound_fields(&compound), expected);
+
+        // Bound index 1 is version 3: unpadded names, sized offsets.
+        H5T_set_version(&mut compound, 1, 6).unwrap();
+        assert_eq!(compound.message.version, 3);
+        assert_eq!(compound_fields(&compound), expected);
+    }
+
+    #[test]
+    fn resizing_a_v3_compound_reencodes_offsets() {
+        let mut compound = H5Tcreate(DatatypeClass::Compound, 200);
+        compound.message.version = 3;
+        H5Tinsert(&mut compound, "a", 0, int32()).unwrap();
+        H5Tinsert(&mut compound, "b", 150, int32()).unwrap();
+        // 200 bytes needs 1-byte offsets; 70000 needs 3.
+        H5T__set_size(&mut compound, 70_000).unwrap();
+        assert_eq!(compound.message.size, 70_000);
+        assert_eq!(
+            compound_fields(&compound),
+            vec![("a".to_string(), 0, 4), ("b".to_string(), 150, 4)]
+        );
+        H5T__set_size(&mut compound, 154).unwrap();
+        assert_eq!(compound_fields(&compound).len(), 2);
+    }
+
+    #[test]
+    fn vlen_create_wraps_the_base_type() {
+        let vlen = H5Tvlen_create(&int32()).unwrap();
+        assert_eq!(vlen.message.class, DatatypeClass::VarLen);
+        assert!(vlen.force_conv);
+        let base = vlen.message.vlen_base().unwrap().unwrap();
+        assert_eq!(base.class, DatatypeClass::FixedPoint);
+        assert!(H5Tcomplex_create(&int32()).is_err());
+    }
 
     #[test]
     fn datatype_registry_commits_and_opens_named_types() {

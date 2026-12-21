@@ -167,10 +167,33 @@ pub fn H5VL_register_using_existing_id(
 }
 
 #[allow(non_snake_case)]
-pub fn H5VL_conn_register(registry: &mut VolRegistry, connector: VolConnector) -> u64 {
+pub fn H5VL_conn_register(registry: &mut VolRegistry, mut connector: VolConnector) -> u64 {
+    // A connector already registered under this name is shared, as
+    // H5VL__register_connector_by_name does: bump its count, return its ID.
+    if let Some(&existing) = registry.by_name.get(&connector.name) {
+        if let Some(entry) = registry.connectors.get_mut(&existing) {
+            entry.refcount = entry.refcount.saturating_add(1);
+            return existing;
+        }
+    }
+    // Never overwrite a live registration; take a fresh ID instead.
+    if connector.id == 0 || registry.connectors.contains_key(&connector.id) {
+        connector.id = next_free_conn_id(registry);
+    }
     let id = connector.id;
+    // Keep later automatic IDs clear of explicitly chosen ones.
+    registry.next_id = registry.next_id.max(id.saturating_add(1));
     registry.by_name.insert(connector.name.clone(), id);
     registry.connectors.insert(id, connector);
+    id
+}
+
+/// The lowest unused automatic connector ID at or after `next_id`.
+fn next_free_conn_id(registry: &VolRegistry) -> u64 {
+    let mut id = registry.next_id.max(1);
+    while registry.connectors.contains_key(&id) {
+        id = id.saturating_add(1);
+    }
     id
 }
 
@@ -203,8 +226,29 @@ pub fn H5VL_conn_dec_rc(registry: &mut VolRegistry, id: u64) -> Result<usize> {
 #[allow(non_snake_case)]
 pub fn H5VL__conn_free(registry: &mut VolRegistry, id: u64) {
     if let Some(connector) = registry.connectors.remove(&id) {
-        registry.by_name.remove(&connector.name);
+        // Only drop the name if it still refers to this connector.
+        if registry.by_name.get(&connector.name) == Some(&id) {
+            registry.by_name.remove(&connector.name);
+        }
+        if registry.default_conn == Some(id) {
+            registry.default_conn = None;
+        }
     }
+}
+
+/// Release one reference to a registered connector, freeing it at zero.
+/// The default connector cannot be unregistered (H5VLunregister_connector).
+pub(crate) fn release_connector_registration(registry: &mut VolRegistry, id: u64) -> Result<usize> {
+    if registry.default_conn == Some(id) {
+        return Err(Error::InvalidFormat(
+            "unable to unregister the default VOL connector".into(),
+        ));
+    }
+    let remaining = H5VL_conn_dec_rc(registry, id)?;
+    if remaining == 0 {
+        H5VL__conn_free(registry, id);
+    }
+    Ok(remaining)
 }
 
 #[allow(non_snake_case)]
@@ -214,7 +258,8 @@ pub fn H5VL__conn_free_id(registry: &mut VolRegistry, id: u64) {
 
 #[allow(non_snake_case)]
 pub fn H5VLunregister_connector(registry: &mut VolRegistry, id: u64) {
-    H5VL__conn_free(registry, id);
+    // Unknown IDs and the default connector are left alone.
+    let _ = release_connector_registration(registry, id);
 }
 
 #[allow(non_snake_case)]
@@ -241,8 +286,7 @@ pub fn H5VL__register_connector_by_class(
 
 #[allow(non_snake_case)]
 pub fn H5VL__register_connector_by_name(registry: &mut VolRegistry, name: &str, value: u64) -> u64 {
-    let id = registry.next_id.max(1);
-    registry.next_id = id.saturating_add(1);
+    let id = next_free_conn_id(registry);
     let connector = VolConnector {
         id,
         name: name.to_string(),
@@ -875,6 +919,36 @@ pub fn H5VL_pass_through_str_to_info(name: &str) -> VolConnector {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_registry_shares_names_and_never_clobbers_ids() {
+        let mut reg = VolRegistry::default();
+        let a = H5VL__register_connector_by_name(&mut reg, "a", 1);
+        // Same name: same connector, one more reference.
+        assert_eq!(H5VL__register_connector_by_name(&mut reg, "a", 1), a);
+        assert_eq!(reg.connectors[&a].refcount, 2);
+
+        // An explicit ID that is taken gets a fresh one; explicit IDs are
+        // reserved against later automatic ones.
+        let b = H5VL__register_connector_by_value(&mut reg, a, "b", 2);
+        assert_ne!(b, a);
+        assert_eq!(reg.connectors[&a].name, "a");
+        let c = H5VL__register_connector_by_value(&mut reg, 50, "c", 3);
+        assert_eq!(c, 50);
+        let d = H5VL__register_connector_by_name(&mut reg, "d", 4);
+        assert!(d > 50);
+
+        // Unregistering drops one reference at a time.
+        H5VLunregister_connector(&mut reg, a);
+        assert!(H5VL__conn_find(&reg, "a").is_some());
+        H5VLunregister_connector(&mut reg, a);
+        assert!(H5VL__conn_find(&reg, "a").is_none());
+
+        // The default connector stays registered.
+        H5VL__set_def_conn(&mut reg, c).unwrap();
+        H5VLunregister_connector(&mut reg, c);
+        assert!(H5VL__conn_find(&reg, "c").is_some());
+    }
 
     #[test]
     fn vol_registry_exposes_connector_introspection() {

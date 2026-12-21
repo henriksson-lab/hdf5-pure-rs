@@ -131,7 +131,18 @@ impl HandleRegistry {
             refcount: 1,
             data: Arc::new(data),
         };
-        self.entries.write().insert(id, entry);
+        {
+            let mut entries = self.entries.write();
+            // H5I_register_using_existing_id fails for an ID already in use;
+            // replacing it would silently drop the live object.
+            if entries.contains_key(&id) {
+                return None;
+            }
+            entries.insert(id, entry);
+        }
+        // Keep register() from handing out this ID later.
+        self.next_id
+            .fetch_max(id.saturating_add(1), Ordering::Relaxed);
         self.register_type_common(handle_type);
         Some(id)
     }
@@ -1043,6 +1054,28 @@ mod tests {
         assert_eq!(reg.nmembers_api(HandleType::Dataset), 0);
         reg.term_package();
         assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn existing_id_registration_rejects_live_ids_and_reserves_them() {
+        let reg = HandleRegistry::new();
+        let first = reg.register(HandleType::File, "first");
+        assert_eq!(
+            reg.register_using_existing_id(first, HandleType::File, "clobber"),
+            None
+        );
+        assert_eq!(reg.with::<&str, _, _>(first, |data| *data), Some("first"));
+        let explicit = first + 10;
+        assert_eq!(
+            reg.register_using_existing_id(explicit, HandleType::Group, "explicit"),
+            Some(explicit)
+        );
+        let next = reg.register(HandleType::Group, "next");
+        assert!(next > explicit);
+        assert_eq!(
+            reg.with::<&str, _, _>(explicit, |data| *data),
+            Some("explicit")
+        );
     }
 
     #[test]

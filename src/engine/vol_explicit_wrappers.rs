@@ -442,14 +442,18 @@ pub fn H5VLget_connector_name(registry: &VolRegistry, id: u64) -> Option<String>
     H5VLget_connector_name_view(registry, id).map(str::to_owned)
 }
 
-/// Close (release) a VOL connector by id.
+/// Close (release) a VOL connector by id: drops one reference, freeing
+/// the connector only when none remain.
 pub fn H5VLclose(registry: &mut VolRegistry, id: u64) {
-    H5VL__conn_free(registry, id);
+    if let Ok(0) = H5VL_conn_dec_rc(registry, id) {
+        H5VL__conn_free(registry, id);
+    }
 }
 
-/// Unregister a VOL connector from the registry.
+/// Unregister a VOL connector from the registry. Unknown IDs and the
+/// default connector are left alone.
 pub fn H5VLunregister_connector(registry: &mut VolRegistry, id: u64) {
-    H5VL__conn_free(registry, id);
+    let _ = super::release_connector_registration(registry, id);
 }
 
 /// Compare two connector classes by name then value.

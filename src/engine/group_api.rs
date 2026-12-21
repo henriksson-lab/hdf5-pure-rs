@@ -900,7 +900,12 @@ pub fn H5G_name_free(_name: String) {}
 /// Rewrite a name's prefix when its parent path is moved.
 #[allow(non_snake_case)]
 pub fn H5G__name_move_path(name: &mut String, old_prefix: &str, new_prefix: &str) {
-    if name.starts_with(old_prefix) {
+    // Match whole path components only: moving "/a" must not rewrite
+    // "/ab" (H5G__name_move_path checks the character after the prefix).
+    let Some(rest) = name.strip_prefix(old_prefix) else {
+        return;
+    };
+    if rest.is_empty() || rest.starts_with('/') || old_prefix.ends_with('/') {
         name.replace_range(..old_prefix.len(), new_prefix);
     }
 }
@@ -1606,6 +1611,19 @@ pub fn H5G__dense_btree2_corder_debug_fmt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_move_path_matches_whole_components() {
+        let mut name = "/ab/c".to_string();
+        H5G__name_move_path(&mut name, "/a", "/x");
+        assert_eq!(name, "/ab/c");
+        let mut name = "/a/c".to_string();
+        H5G__name_move_path(&mut name, "/a", "/x");
+        assert_eq!(name, "/x/c");
+        let mut name = "/a".to_string();
+        H5G__name_move_path(&mut name, "/a", "/x");
+        assert_eq!(name, "/x");
+    }
 
     #[test]
     fn group_api_inserts_moves_and_removes_links() {
