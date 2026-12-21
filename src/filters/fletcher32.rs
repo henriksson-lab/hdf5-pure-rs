@@ -8,7 +8,9 @@ pub fn verify_and_strip_view(data: &[u8]) -> Result<&[u8]> {
 }
 
 fn verify_payload(data: &[u8]) -> Result<&[u8]> {
-    if data.len() < 4 {
+    // H5Z__filter_fletcher32 (upstream cdb13c4de9): a chunk of exactly the
+    // checksum length holds no data and is rejected as too short.
+    if data.len() <= 4 {
         return Err(Error::InvalidFormat(
             "data too short for fletcher32 checksum".into(),
         ));

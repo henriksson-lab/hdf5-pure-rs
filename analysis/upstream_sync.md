@@ -20,7 +20,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 86bdc78365 | 2026-05-06 | ✨[Feature] Digital Signature Verification for HDF5 Plugins (#6198) | B9 | todo |  | |
 | b33b9bff3f | 2026-05-06 | ci: skip signed-plugins workflow for doc-only changes (#6398) | - | N/A | no src/: .github | |
 | efe6bd838b | 2026-05-07 | Add HDF5 filter plugins testing badge (#6397) | - | N/A | no src/: README.md | |
-| 72b352bd7f | 2026-05-08 | fix: zlib-ng build error on mingw (#6402) | B3 | todo |  | |
+| 72b352bd7f | 2026-05-08 | fix: zlib-ng build error on mingw (#6402) | B3 | N/A | zlib-ng build fix on mingw | |
 | 7acc58fc86 | 2026-05-12 | CMake: Preserve _GNU_SOURCE in CMAKE_REQUIRED_DEFINITIONS for MinGW/Cygwin (#6396) | - | N/A | no src/: config | |
 | 96750d6eda | 2026-05-14 | CI: remove redundant macOS brew installs for ninja and curl (#6406) | - | N/A | no src/: .github | |
 | cbb2075175 | 2026-05-18 | test(swmr): remove test directory before creating a new one (#6404) | - | N/A | no src/: test | |
@@ -31,7 +31,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | eea5be1df4 | 2026-05-28 | Add flag -Mnovect for compiling test/dt_arith.c  (#6415) | - | N/A | no src/: .github | |
 | 29638af033 | 2026-05-29 | ci(openbsd): update version from 7.8 to 7.9 (#6417) | - | N/A | no src/: .github | |
 | 8a2fb792ef | 2026-05-31 | tf.F90: Comment fix only, remove incorrect names (#6420) | - | N/A | no src/: fortran | |
-| 322d9366d8 | 2026-06-01 | fix(H5Zdeflate): suppress C4267 warning by casting nbytes to uLong for compressBound (#6411) | B3 | todo |  | |
+| 322d9366d8 | 2026-06-01 | fix(H5Zdeflate): suppress C4267 warning by casting nbytes to uLong for compressBound (#6411) | B3 | N/A | MSVC C4267 warning cast in deflate | |
 | e4c16e9fca | 2026-06-02 | Fortran: simplify H5config_f.inc.cmake to use #cmakedefine directly (#6423) | - | N/A | Fortran/build config | |
 | 58b87ef4ae | 2026-06-03 | Test sec2 metadata block size for all libver bounds (#6427) | - | N/A | no src/: tools | |
 | 71b4aba68d | 2026-06-03 | Bump the github-actions group with 12 updates (#6429) | - | N/A | no src/: .github | |
@@ -98,7 +98,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | bc8f3cb38f | 2026-07-20 | Add a missing H5D__chunk_unlock() call in the failure case (#6526) | B2 | N/A | missing chunk unlock on error paths; Rust chunk buffers are scoped | |
 | 5bcbe6c6d8 | 2026-07-20 | Add release-progress badges: Next/Latest Release, Medium/Low priority (#6537) | - | N/A | no src/: .github, README.md, release_docs | |
 | f868f8dee3 | 2026-07-21 | Publish hdf5.tag alongside the Doxygen HTML documentation (#6542) | - | N/A | no src/: .github, docs | |
-| bafc55cfb0 | 2026-07-21 | Enable error printing for internal data filters (#6539) | B3 | todo |  | |
+| bafc55cfb0 | 2026-07-21 | Enable error printing for internal data filters (#6539) | B3 | N/A | error-stack pausing and user-callback context around internal filters; Rust filter errors are Result values with no error stack | |
 | 9eaec3e81a | 2026-07-21 | Fix JNI datatype ID leak in h5str_detect_vlen_str() (#6522) | - | N/A | no src/: java, release_docs | |
 | 8a48c7ced8 | 2026-07-21 | Fix NULL pointer access when H5A_operator2_t is NULL (#6541) | B5 | todo |  | |
 | 33eac87eea | 2026-07-21 | Correct miscellaneous mistakes (#6540) | - | N/A | no src/: java, release_docs | |
@@ -163,7 +163,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 328344eac1 | 2026-09-25 | Minor fix to comment in H5Dchunk.c (#6687) | - | N/A | comment | |
 | 530da2cef6 | 2026-09-25 | Fix deadlock in ROS3 VFD on Windows (#6654) | B10 | todo |  | |
 | 7e10fb0131 | 2026-09-25 | Add note about change to checked languages in package configuration file (#6689) | - | N/A | no src/: release_docs | |
-| a3cf1ea82c | 2026-09-25 | Fix CVE issues related to Nbit/Fletcher32 decode paths (#6497) | B3 | todo |  | |
+| a3cf1ea82c | 2026-09-25 | Fix CVE issues related to Nbit/Fletcher32 decode paths (#6497) | B3 | ported | already present: nbit rejects short/mismatched cd_values, zero size, size overflow, and bounds every parameter and stream read via slices; fletcher32 rejects short input | |
 | 33f5120a82 | 2026-09-29 | Update VS version for Windows ARM64 builds (#6688) | - | N/A | no src/: .github | |
 | 0761c9ee2b | 2026-10-01 | Mask h5ls tintascii test reference output (#6682) | - | N/A | no src/: tools | |
 | 6fd5deec90 | 2026-10-01 | Fix the page buffer's metadata reservation and page-count accounting (#6686) | B6 | todo |  | |
@@ -186,19 +186,19 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 89490d928e | 2026-10-15 | ci: update AOCC to 5.2.0 and OpenMPI to 5.0.11 (#6730) | - | N/A | no src/: .github | |
 | ab5df5526c | 2026-10-15 | Separate internal threading from API thread safety (#6675) | B8 | todo |  | |
 | 183c895ba1 | 2026-10-20 | Document that static library may need the threads library (#6752) | - | N/A | no src/: release_docs | |
-| 7e2c2967e7 | 2026-10-20 | Fixes heap buffer over-read in scale-offset decode (#6718) | B3 | todo |  | |
+| 7e2c2967e7 | 2026-10-20 | Fixes heap buffer over-read in scale-offset decode (#6718) | B3 | ported | full-precision payload length checked before the output allocation (filters/scaleoffset.rs); other bounds already present | |
 | 07129ce4eb | 2026-10-21 | Validate metadata cache load sizes before allocation (#6506) | B1 | ported | explicit undefined-address and addr+size overflow errors in continuation decode (object_header/chunk.rs, engine H5O__cont_decode*); load-size-vs-EOA check already effectively present: reader bounds allocations by file size | |
 | 761c5e8726 | 2026-10-21 | Detect filtered chunk size overflow with small size of sizes (#6518) | B2 | ported | already present: writer append_encoded_size rejects a filtered single-chunk size that does not fit sizeof_size; layout v5 not written by Rust | |
 | d3f4586b45 | 2026-10-21 | Implement thread-safe filters (#6710) | B8 | todo |  | |
-| cdb13c4de9 | 2026-10-21 | Bound filter header reads to the stored chunk length (#6585) | B3 | todo |  | |
+| cdb13c4de9 | 2026-10-21 | Bound filter header reads to the stored chunk length (#6585) | B3 | ported | fletcher32 now rejects a chunk of exactly 4 bytes; scale-offset reads already bounded by the stored chunk slice; szip has no Rust decoder | |
 | fdacdf2244 | 2026-10-21 | Skip dsets missing-filter test for non-default-compatible VFDs (#6763) | - | N/A | no src/: test | |
 | d42a2383dc | 2026-10-21 | Do not push an error when a driver has no info block (#6652) | B7 | todo |  | |
-| 9b909de955 | 2026-10-22 | Fix write-path integer overflow in scale-offset filter (#6517) | B3 | todo |  | |
-| 93b877bb70 | 2026-10-22 | Stop exporting the built-in filter class structs (#6764) | B3 | todo |  | |
+| 9b909de955 | 2026-10-22 | Fix write-path integer overflow in scale-offset filter (#6517) | B3 | ported | already present: Rust scale-offset encoder computes max-min deltas in 128-bit unsigned arithmetic, no overflow | |
+| 93b877bb70 | 2026-10-22 | Stop exporting the built-in filter class structs (#6764) | B3 | N/A | built-in filter class structs made static with H5Z__<filter>_register(); symbol linkage only, Rust filter registry unaffected | |
 | 7e805b015d | 2026-10-22 | Review automation: fix reviewer removal in the checklist and stale labels coming back (#6755) | - | N/A | no src/: .github | |
 | 3d0c9ab086 | 2026-10-22 | Update OpenBSD CI to 8.0 and vmactions/openbsd-vm v1.4.9 (#6766) | - | N/A | no src/: .github | |
 | 4330843236 | 2026-10-22 | Fix HL Fortran MPI_Fortran_INCLUDE_DIRS (#6732) | - | N/A | no src/: hl | |
-| bc2d879847 | 2026-10-22 | Fix H5Pmodify_filter writing past the pipeline for a filter not in it (#6693) | B3 | todo |  | |
+| bc2d879847 | 2026-10-22 | Fix H5Pmodify_filter writing past the pipeline for a filter not in it (#6693) | B3 | N/A | H5Z_modify index bound; Rust H5Pmodify_filter replaces the encoded pipeline, no per-filter index lookup | |
 | d38e22391e | 2026-10-23 | Fix h5ls byte-order-dependent expected outputs on big-endian hosts (#6778) | - | N/A | no src/: tools | |
 | 819a261cee | 2026-10-23 | Fix ROS3 VFD feature flag check in vfd test (#6770) | - | N/A | no src/: test | |
 | 70ca31e43d | 2026-10-23 | Escape quotes for H5build_settings.cmake.c.in (#6673) | - | N/A | CMake | |
@@ -209,7 +209,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 5bfabd5bba | 2026-10-26 | Remove API lock for memory management wrappers (#6775) | B8 | todo |  | |
 | f586739f09 | 2026-10-26 | Fix Fortran subfiling test failure with Open MPI 5.0.x before 5.0.9 (#6786) | - | N/A | no src/: fortran | |
 | e170b318a1 | 2026-10-26 | Remove max cache entry size assertion (#6781) | B1 | N/A | Rust metadata cache never had H5C_MAX_ENTRY_SIZE; nothing to remove | |
-| 21e852529e | 2026-10-26 | Fix set_local and filter callbacks being called for filters whose can_apply callback returns false (#6782) | B3 | todo |  | |
+| 21e852529e | 2026-10-26 | Fix set_local and filter callbacks being called for filters whose can_apply callback returns false (#6782) | B3 | N/A | universal filter mask for optional filters whose can_apply is false: the Rust writer has no optional-filter can_apply/set_local prelude (built-in filters are mandatory and fail on unsuitable types); reader already honors per-chunk filter masks | |
 | 1aa983ad5e | 2026-10-27 | Fix compiler wrapper prefix for non-default bin/lib install directories (#6787) | - | N/A | no src/: CMakeLists.txt, config | |
 | 69b3f9f787 | 2026-10-27 | Fix failure in dsets with family driver (#6803) | - | N/A | no src/: test | |
 | ca2b6b5897 | 2026-10-27 | Fix LLP64 assumptions in t_select_io_dset and t_filters_parallel (#6735) | - | N/A | no src/: testpar | |
@@ -221,7 +221,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 4972bf133d | 2026-10-29 | Fix crashes when using variable-length data after closing another handle of the same dataset (#6722) | B2 | N/A | repairs shared H5T file pointer across dataset handles; Rust datatypes hold no file handle | |
 | 31c25215b1 | 2026-10-29 | Ros3 endpoint from aws config (#6759) | B10 | todo |  | |
 | 6e3ced9fbe | 2026-10-29 | Add HDF5_ENABLE_THREADS cmake option (#6820) | - | N/A | no src/: CMakeBuildOptions.cmake, CMakeLists.txt, release_docs | |
-| 6533bcc0f6 | 2026-10-29 | Fix assertion failure checking number of filters in pipeline (#6660) | B3 | todo |  | |
+| 6533bcc0f6 | 2026-10-29 | Fix assertion failure checking number of filters in pipeline (#6660) | B3 | N/A | debug assertion only (nused <= H5Z_MAX_NFILTERS); Rust decoder already allows exactly MAX_FILTERS | |
 | 74e92ff54a | 2026-10-30 | Build a Linux binary against glibc 2.28, and drop the .deb/.rpm files (#6811) | - | N/A | no src/: .github, CMakePresets.json, release_docs | |
 | d47772d15e | 2026-10-30 | Fix pkg-config and compiler wrappers when HDF5_LIB_INFIX is set (#6796) | - | N/A | CMake/pkg-config | |
 | 5f5e832cfd | 2026-10-30 | Fix testhdf5_fortran link failure with LTO (#6794) | - | N/A | no src/: fortran, release_docs | |
@@ -261,7 +261,7 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 02c5cfd8ba | 2026-11-23 | Fix compiler wrappers when the recorded compiler path does not exist (#6898) | - | N/A | CMake compiler wrappers | |
 | 22da06e2fc | 2026-11-23 | Require approval from every manually requested reviewer in the review checklist (#6904) | - | N/A | no src/: .github | |
 | 415f6393a8 | 2026-11-23 | Set up Intel oneAPI on Windows as Intel's oneapi-ci does (#6828) | - | N/A | no src/: .gitattributes, .github | |
-| 31715cc6d3 | 2026-11-24 | Fix always-true comparison warning in H5Znbit.c (#6773) | B3 | todo |  | |
+| 31715cc6d3 | 2026-11-24 | Fix always-true comparison warning in H5Znbit.c (#6773) | B3 | N/A | compiler warning in nbit parameter checks | |
 | 89bb7204fb | 2026-11-24 | Fix incorrect page buffer error checks (#6889) | B6 | todo |  | |
 | a73e26f9a9 | 2026-11-24 | Modify H5_API_INTLOCK/H5_API_INTUNLOCK to only unlock the mutex if it was successfully locked (#6894) | B8 | todo |  | |
 | b32cc3c776 | 2026-11-24 | Set H5_DEFAULT_PLUGINDIR for Windows Intel and MacOS Clang binaries (#6908) | - | N/A | no src/: .github | |

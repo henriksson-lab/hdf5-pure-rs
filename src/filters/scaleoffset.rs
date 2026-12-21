@@ -107,20 +107,28 @@ pub fn decompress_into(data: &[u8], client_data: &[u32], out: &mut Vec<u8>) -> R
         "scaleoffset minimum value header",
     )?);
 
+    // H5Z__filter_scaleoffset (upstream 7e2c2967e7): a full-precision chunk
+    // must hold the whole output, checked before the output is allocated so
+    // a malformed chunk cannot force a large allocation first.
+    let full_precision = minbits == size * 8;
+    let full_precision_raw = if full_precision {
+        let raw_end = HEADER_LEN.checked_add(out_len).ok_or_else(|| {
+            Error::InvalidFormat("scaleoffset full-precision data too short".into())
+        })?;
+        Some(data.get(HEADER_LEN..raw_end).ok_or_else(|| {
+            Error::InvalidFormat("scaleoffset full-precision data too short".into())
+        })?)
+    } else {
+        None
+    };
+
     let mut decoded = Vec::new();
     decoded.try_reserve_exact(out_len).map_err(|err| {
         Error::InvalidFormat(format!("scaleoffset output allocation failed: {err}"))
     })?;
     decoded.resize(out_len, 0);
 
-    let full_precision = minbits == size * 8;
-    if full_precision {
-        let raw_end = HEADER_LEN.checked_add(out_len).ok_or_else(|| {
-            Error::InvalidFormat("scaleoffset full-precision data too short".into())
-        })?;
-        let raw = data.get(HEADER_LEN..raw_end).ok_or_else(|| {
-            Error::InvalidFormat("scaleoffset full-precision data too short".into())
-        })?;
+    if let Some(raw) = full_precision_raw {
         decoded.copy_from_slice(raw);
         // libhdf5 writes full-width elements in native byte order. For
         // elements narrower than its minimum-value word, that word also
