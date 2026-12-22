@@ -144,6 +144,7 @@ impl WritableFile {
         userblock: u64,
         layout: FileCreateLayout<'_>,
     ) -> Result<Self> {
+        crate::engine::writer::validate_userblock_size(userblock)?;
         let mut probe =
             HdfFileWriter::new_with_base_addr(std::io::Cursor::new(Vec::new()), userblock);
         Self::configure_writer(&mut probe, &layout)?;

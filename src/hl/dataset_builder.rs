@@ -453,6 +453,13 @@ impl<'a> DatasetBuilder<'a> {
     /// from `data.len() / dtype.size()`.
     pub fn write_raw_with_dtype(mut self, dtype: DtypeSpec, data: &[u8]) -> Result<()> {
         self.check_pending_error()?;
+        // Variable-length elements are global-heap IDs the writer creates;
+        // caller bytes would be written as references to nowhere.
+        if dtype.contains_vlen() {
+            return Err(Error::InvalidFormat(
+                "raw writes cannot carry variable-length data; use the string writers".into(),
+            ));
+        }
         let dtype_size = dtype.size() as usize;
         if dtype_size == 0 {
             return Err(Error::InvalidFormat(

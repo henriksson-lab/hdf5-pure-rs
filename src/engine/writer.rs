@@ -414,7 +414,7 @@ pub enum DtypeSpec {
 }
 
 impl DtypeSpec {
-    fn contains_vlen(&self) -> bool {
+    pub(crate) fn contains_vlen(&self) -> bool {
         match self {
             Self::VarLenUtf8String => true,
             Self::Compound { fields, .. } => fields.iter().any(|field| field.dtype.contains_vlen()),
@@ -1050,6 +1050,7 @@ fn encode_link_message(name: &str, target_addr: u64, sizeof_addr: u8) -> Result<
 
 /// Encode a soft link message (v1).
 fn encode_soft_link_message(name: &str, target_path: &str) -> Result<Vec<u8>> {
+    validate_link_value("soft link target", target_path)?;
     let mut buf = Vec::new();
     let name_bytes = name.as_bytes();
     let target_bytes = target_path.as_bytes();
@@ -1081,6 +1082,8 @@ fn encode_soft_link_message(name: &str, target_path: &str) -> Result<Vec<u8>> {
 
 /// Encode an external link message (v1).
 fn encode_external_link_message(name: &str, filename: &str, obj_path: &str) -> Result<Vec<u8>> {
+    validate_link_value("external link file name", filename)?;
+    validate_link_value("external link object path", obj_path)?;
     let mut buf = Vec::new();
     let name_bytes = name.as_bytes();
     let size_flag = link_name_size_flag(name_bytes.len())?;
@@ -2290,6 +2293,13 @@ fn validate_chunked_dataset_spec(
     let chunk_raw_bytes = chunk_elements
         .checked_mul(element_size)
         .ok_or_else(|| Error::InvalidFormat("chunk byte size overflow".into()))?;
+    // H5D__chunk_set_sizes: "chunk size must be < 4GB". Chunk sizes are
+    // 32-bit in the indexes, so a larger chunk can't be read back.
+    if u32::try_from(chunk_raw_bytes).is_err() {
+        return Err(Error::InvalidFormat(format!(
+            "chunk size must be < 4GB (chunk is {chunk_raw_bytes} bytes)"
+        )));
+    }
     Ok(chunk_raw_bytes)
 }
 
@@ -2821,12 +2831,120 @@ fn validate_child_name(name: &str) -> Result<()> {
             "link name '{name}' must not contain '/'"
         )));
     }
+    // libhdf5 takes names as C strings (a NUL would end the name) and
+    // resolves "." to the group itself, so neither can name a child.
+    if name.contains('\0') {
+        return Err(Error::InvalidFormat(
+            "link name must not contain NUL".into(),
+        ));
+    }
+    if name == "." {
+        return Err(Error::InvalidFormat("link name must not be '.'".into()));
+    }
+    Ok(())
+}
+
+/// Check enum members as H5Tenum_insert does (names and values unique) and
+/// that each value fits the base type instead of being silently truncated.
+/// A signed base accepts either the raw bit pattern or the sign-extended
+/// value.
+fn validate_enum_members(base: &DtypeSpec, members: &[(String, u64)]) -> Result<()> {
+    let bits = base.size() * 8;
+    let signed = matches!(
+        base,
+        DtypeSpec::I8 | DtypeSpec::I16 | DtypeSpec::I32 | DtypeSpec::I64
+    );
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let mut seen_names = std::collections::HashSet::with_capacity(members.len());
+    let mut seen_values = std::collections::HashSet::with_capacity(members.len());
+    for (name, value) in members {
+        let fits = *value <= mask
+            || (signed && {
+                let shift = 64 - bits;
+                ((*value as i64) << shift >> shift) as u64 == *value
+            });
+        if !fits {
+            return Err(Error::InvalidFormat(format!(
+                "enum member '{name}' value {value} does not fit the {bits}-bit base type"
+            )));
+        }
+        if !seen_names.insert(name.as_str()) {
+            return Err(Error::InvalidFormat(format!(
+                "enum member name '{name}' is defined twice"
+            )));
+        }
+        if !seen_values.insert(*value & mask) {
+            return Err(Error::InvalidFormat(format!(
+                "enum member '{name}' repeats value {}",
+                *value & mask
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// H5D__contig_construct / H5D__compact_construct: only chunked datasets
+/// may have a maximum dimension larger than the current one.
+fn validate_not_extendible(shape: &[u64], max_shape: Option<&[u64]>, layout: &str) -> Result<()> {
+    if let Some(max_shape) = max_shape {
+        if max_shape.len() != shape.len() || shape.iter().zip(max_shape).any(|(dim, max)| max > dim)
+        {
+            return Err(Error::InvalidFormat(format!(
+                "extendible {layout} dataset not allowed; use chunked storage"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A userblock must be 0 or a power of two of at least 512 bytes
+/// (H5Pset_userblock); other sizes make files libhdf5 can't open.
+pub(crate) fn validate_userblock_size(size: u64) -> Result<()> {
+    if size == 0 || (size >= 512 && size.is_power_of_two()) {
+        Ok(())
+    } else {
+        Err(Error::InvalidFormat(format!(
+            "userblock size {size} must be 0 or a power of two of at least 512"
+        )))
+    }
+}
+
+/// Reject an empty or NUL-containing link value (H5Lcreate_soft and
+/// H5Lcreate_external refuse empty targets; values are C strings).
+pub(crate) fn validate_link_value(what: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::InvalidFormat(format!("{what} must not be empty")));
+    }
+    if value.contains('\0') {
+        return Err(Error::InvalidFormat(format!("{what} must not contain NUL")));
+    }
+    Ok(())
+}
+
+/// Reject an attribute name libhdf5 would refuse (H5Acreate: empty) or
+/// truncate (NUL).
+pub(crate) fn validate_attribute_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidFormat(
+            "attribute name must not be empty".into(),
+        ));
+    }
+    if name.contains('\0') {
+        return Err(Error::InvalidFormat(
+            "attribute name must not contain NUL".into(),
+        ));
+    }
     Ok(())
 }
 
 /// Verify an attribute payload size matches the shape and datatype.
 fn validate_attr_payload(name: &str, dtype: &DtypeSpec, shape: &[u64], data: &[u8]) -> Result<()> {
     validate_dtype_spec(dtype)?;
+    validate_attribute_name(name)?;
     if name.len() == usize::MAX {
         return Err(Error::InvalidFormat(
             "attribute name length overflow".into(),
@@ -2878,6 +2996,7 @@ fn validate_dtype_spec(dtype: &DtypeSpec) -> Result<()> {
                     u16::MAX
                 )));
             }
+            let mut ranges = Vec::with_capacity(fields.len());
             for field in fields {
                 let field_end = field
                     .offset
@@ -2890,6 +3009,23 @@ fn validate_dtype_spec(dtype: &DtypeSpec) -> Result<()> {
                     )));
                 }
                 validate_dtype_spec(&field.dtype)?;
+                ranges.push((field.offset, field_end, field.name.as_str()));
+            }
+            // H5Tinsert: member names are unique and members don't overlap.
+            let mut names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+            names.sort_unstable();
+            if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+                return Err(Error::InvalidFormat(format!(
+                    "compound member name '{}' is not unique",
+                    pair[0]
+                )));
+            }
+            ranges.sort_unstable();
+            if let Some(pair) = ranges.windows(2).find(|pair| pair[1].0 < pair[0].1) {
+                return Err(Error::InvalidFormat(format!(
+                    "compound member '{}' overlaps member '{}'",
+                    pair[1].2, pair[0].2
+                )));
             }
         }
         DtypeSpec::Enum { base, members } => {
@@ -2916,6 +3052,7 @@ fn validate_dtype_spec(dtype: &DtypeSpec) -> Result<()> {
                     "enum writer supports only integer base datatypes up to 8 bytes".into(),
                 ));
             }
+            validate_enum_members(base, members)?;
         }
         DtypeSpec::Opaque { tag, .. } => {
             let padded_tag_len = tag
@@ -3155,6 +3292,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     /// Write the initial file structure: superblock placeholder.
     /// Call finalize() when done to write the superblock with correct EOF.
     pub fn begin(&mut self) -> Result<()> {
+        validate_userblock_size(self.base_addr)?;
         // Reserve space for superblock (v2 with 8-byte addresses: 48 bytes)
         let sb_size = 4u64
             .checked_mul(u64::from(self.sizeof_addr))
@@ -3177,6 +3315,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     /// Return an error if `name` already exists under `parent`.
     fn ensure_child_name_available(&self, parent: &str, name: &str) -> Result<()> {
         validate_child_name(name)?;
+        // finalize emits links only into known groups; a link under a
+        // missing parent would be dropped while creation reported success.
+        if !self.groups.contains_key(parent) {
+            return Err(Error::InvalidFormat(format!(
+                "parent group '{parent}' does not exist"
+            )));
+        }
         if self.child_name_exists(parent, name) {
             return Err(Error::InvalidFormat(format!(
                 "link '{name}' already exists in group '{parent}'"
@@ -3522,6 +3667,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         self.ensure_child_name_available(parent, spec.name)?;
         validate_unique_attr_names(attrs)?;
         validate_dataset_data_len(spec)?;
+        validate_not_extendible(spec.shape, spec.max_shape, "compact")?;
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
@@ -3597,6 +3743,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     ) -> Result<u64> {
         self.ensure_child_name_available(parent, spec.name)?;
         validate_dataset_data_len(spec)?;
+        validate_not_extendible(spec.shape, spec.max_shape, "compact")?;
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
@@ -3648,6 +3795,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
     ) -> Result<u64> {
         self.ensure_child_name_available(parent, spec.name)?;
         validate_dataset_data_len(spec)?;
+        validate_not_extendible(spec.shape, spec.max_shape, "contiguous")?;
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
@@ -3738,6 +3886,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         attrs: &[AttrSpec],
     ) -> Result<u64> {
         self.ensure_child_name_available(parent, name)?;
+        validate_not_extendible(shape, max_shape, "contiguous")?;
         validate_unique_attr_names(attrs)?;
 
         let expected_count = shape_element_count(shape)?;
@@ -4064,6 +4213,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         self.ensure_child_name_available(parent, spec.name)?;
         validate_unique_attr_names(attrs)?;
         validate_dataset_data_len(spec)?;
+        validate_not_extendible(spec.shape, spec.max_shape, "contiguous")?;
         let mut dtype_bytes = Vec::new();
         spec.dtype.encode_into(&mut dtype_bytes)?;
         let mut ds_bytes = Vec::new();
@@ -4144,6 +4294,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
     /// Create a root group attribute from spec.
     pub fn add_root_attr(&mut self, attr: &AttrSpec) -> Result<()> {
+        // Validate now: a bad spec found at finalize fails the whole flush.
+        validate_attr_payload(attr.name, &attr.dtype, attr.shape, attr.data)?;
         if self
             .pending_root_attr_specs
             .iter()
@@ -4165,6 +4317,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
 
     /// Create a group attribute from spec.
     pub fn add_group_attr(&mut self, group_path: &str, attr: &AttrSpec) -> Result<()> {
+        validate_attr_payload(attr.name, &attr.dtype, attr.shape, attr.data)?;
         let attrs = self
             .pending_group_attr_specs
             .entry(group_path.to_string())
@@ -5219,7 +5372,15 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     .map_or(0, |m| m + 1),
                 None => total_chunks,
             };
-            let mut linear_slots = vec![None; slot_count];
+            // The grid can be far larger than memory (a huge, sparse
+            // dataset); fail with an error instead of aborting.
+            let mut linear_slots = Vec::new();
+            linear_slots.try_reserve_exact(slot_count).map_err(|_| {
+                Error::Unsupported(format!(
+                    "chunk grid of {slot_count} chunks is too large to index in memory"
+                ))
+            })?;
+            linear_slots.resize(slot_count, None);
             for entry in &chunk_entries {
                 let linear_index = if let Some(grid) = &extensible_grid {
                     grid.index(&entry.coords)?
@@ -5810,50 +5971,85 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             8,
         )?;
 
-        let mut data_block = Vec::with_capacity(data_block_len);
+        let mut data_block = Vec::new();
         data_block.extend_from_slice(b"FADB");
         data_block.push(0); // version
         data_block.push(class_id);
         append_encoded_addr(&mut data_block, header_addr, self.sizeof_addr)?;
         if paginated {
+            // As libhdf5 does, only pages holding a chunk are written and
+            // marked in the init bitmap; untouched pages stay unwritten, and
+            // each page is built and written on its own, so a large sparse
+            // grid costs neither memory nor writes.
             let page_count = entry_count.div_ceil(page_elements);
             let page_init_len = page_count.div_ceil(8);
             let page_init_start = data_block.len();
             data_block.resize(page_init_start + page_init_len, 0);
-            for page_index in 0..page_count {
-                let byte = data_block
-                    .get_mut(page_init_start + page_index / 8)
-                    .ok_or_else(|| {
-                        Error::InvalidFormat("fixed-array chunk page bitmap overflow".into())
-                    })?;
-                *byte |= 0x80 >> (page_index % 8);
+            let mut initialized = vec![false; page_count];
+            for (page_index, page_initialized) in initialized.iter_mut().enumerate() {
+                let entry_start = page_index * page_elements;
+                let entry_end = entry_start.saturating_add(page_elements).min(entry_count);
+                for entry_index in entry_start..entry_end {
+                    if entries.entry_at(entry_index)?.0 != UNDEF_ADDR {
+                        *page_initialized = true;
+                        break;
+                    }
+                }
+                if *page_initialized {
+                    data_block[page_init_start + page_index / 8] |= 0x80 >> (page_index % 8);
+                }
             }
             let prefix_checksum = checksum_metadata(&data_block);
             data_block.extend_from_slice(&prefix_checksum.to_le_bytes());
+            self.write_at(data_block_addr, &data_block)?;
 
-            for page_index in 0..page_count {
-                let page_start = data_block.len();
-                let entry_start = page_index.checked_mul(page_elements).ok_or_else(|| {
-                    Error::InvalidFormat("fixed-array page start overflow".into())
-                })?;
+            let mut page_offset = u64_from_usize_writer(data_block.len(), "fixed-array prefix")?;
+            let mut page = Vec::new();
+            for (page_index, &page_initialized) in initialized.iter().enumerate() {
+                let entry_start = page_index * page_elements;
                 let entry_end = entry_start.saturating_add(page_elements).min(entry_count);
-                for entry_index in entry_start..entry_end {
-                    let (child_addr, chunk_size, filter_mask) = entries.entry_at(entry_index)?;
-                    append_encoded_addr(&mut data_block, child_addr, self.sizeof_addr)?;
-                    if filtered {
-                        append_encoded_uint(
-                            &mut data_block,
-                            u64::from(chunk_size),
-                            chunk_size_len,
-                            "fixed-array filtered chunk size",
-                        )?;
-                        data_block.extend_from_slice(&filter_mask.to_le_bytes());
+                let page_len = (entry_end - entry_start)
+                    .checked_mul(raw_element_size)
+                    .and_then(|len| len.checked_add(4))
+                    .ok_or_else(|| {
+                        Error::InvalidFormat("fixed-array chunk page size overflow".into())
+                    })?;
+                if page_initialized {
+                    page.clear();
+                    for entry_index in entry_start..entry_end {
+                        let (child_addr, chunk_size, filter_mask) =
+                            entries.entry_at(entry_index)?;
+                        append_encoded_addr(&mut page, child_addr, self.sizeof_addr)?;
+                        if filtered {
+                            append_encoded_uint(
+                                &mut page,
+                                u64::from(chunk_size),
+                                chunk_size_len,
+                                "fixed-array filtered chunk size",
+                            )?;
+                            page.extend_from_slice(&filter_mask.to_le_bytes());
+                        }
                     }
+                    let page_checksum = checksum_metadata(&page);
+                    page.extend_from_slice(&page_checksum.to_le_bytes());
+                    debug_assert_eq!(page.len(), page_len);
+                    let page_addr = data_block_addr.checked_add(page_offset).ok_or_else(|| {
+                        Error::InvalidFormat("fixed-array page address overflow".into())
+                    })?;
+                    self.write_at(page_addr, &page)?;
                 }
-                let page_checksum = checksum_metadata(&data_block[page_start..]);
-                data_block.extend_from_slice(&page_checksum.to_le_bytes());
+                page_offset = page_offset
+                    .checked_add(u64_from_usize_writer(page_len, "fixed-array page size")?)
+                    .ok_or_else(|| {
+                        Error::InvalidFormat("fixed-array page offset overflow".into())
+                    })?;
             }
+            debug_assert_eq!(
+                page_offset,
+                u64_from_usize_writer(data_block_len, "fixed-array data block size")?
+            );
         } else {
+            data_block.reserve(data_block_len - data_block.len());
             for entry_index in 0..entry_count {
                 let (child_addr, chunk_size, filter_mask) = entries.entry_at(entry_index)?;
                 append_encoded_addr(&mut data_block, child_addr, self.sizeof_addr)?;
@@ -5869,8 +6065,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             }
             let data_checksum = checksum_metadata(&data_block);
             data_block.extend_from_slice(&data_checksum.to_le_bytes());
+            self.write_at(data_block_addr, &data_block)?;
         }
-        self.write_at(data_block_addr, &data_block)?;
 
         let mut header = Vec::with_capacity(header_len);
         header.extend_from_slice(b"FAHD");
@@ -6333,7 +6529,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             heap_id_len,
             payloads.len(),
             u64_from_usize_writer(max_payload_len, "managed heap max payload length")?,
+            // A root direct block: space = allocated = the block, and the
+            // iterator stays at 0 (H5HF__man_dblock_new).
             u64_from_usize_writer(block_size, "fractal heap direct block size")?,
+            u64_from_usize_writer(block_size, "fractal heap direct block size")?,
+            0,
             u64_from_usize_writer(block_size, "fractal heap start block size")?,
             u64_from_usize_writer(block_size.max(65536), "fractal heap max direct block size")?,
             max_heap_size_bits,
@@ -6487,9 +6687,17 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             heap_id_len,
             payloads.len(),
             u64_from_usize_writer(max_payload_len, "managed heap max payload length")?,
+            // The root indirect block (one row) covers width * block_size of
+            // heap space; the iterator sits after the last allocated block,
+            // so libhdf5 places new blocks there instead of over existing
+            // ones (an iterator of 0 made it allocate at offset 0 again).
+            u64_from_usize_writer(heap_span, "fractal heap managed space")?,
+            managed_alloc_size,
             managed_alloc_size,
             u64_from_usize_writer(block_size, "fractal heap start block size")?,
-            u64_from_usize_writer(block_size, "fractal heap direct block size")?,
+            // Leave room to grow the doubling table, as libhdf5's dense
+            // storage does (64 KiB maximum direct blocks).
+            u64_from_usize_writer(block_size.max(65536), "fractal heap max direct block size")?,
             max_heap_size_bits,
             indirect_addr,
             1,
@@ -6698,7 +6906,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         heap_id_len: u16,
         managed_nobjs: usize,
         max_managed_obj_size: u64,
+        managed_space: u64,
         managed_alloc_size: u64,
+        iter_offset: u64,
         start_block_size: u64,
         max_direct_block_size: u64,
         max_heap_size_bits: u16,
@@ -6731,9 +6941,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         append_encoded_addr(&mut buf, UNDEF_ADDR, self.sizeof_addr)?;
         append_encoded_size(&mut buf, free_space, self.sizeof_size)?;
         append_encoded_addr(&mut buf, UNDEF_ADDR, self.sizeof_addr)?;
+        // man_size, man_alloc_size, man_iter_off (H5HF__hdr_serialize).
+        append_encoded_size(&mut buf, managed_space, self.sizeof_size)?;
         append_encoded_size(&mut buf, managed_alloc_size, self.sizeof_size)?;
-        append_encoded_size(&mut buf, managed_alloc_size, self.sizeof_size)?;
-        append_encoded_size(&mut buf, 0, self.sizeof_size)?;
+        append_encoded_size(&mut buf, iter_offset, self.sizeof_size)?;
         append_encoded_size(&mut buf, managed_nobjs, self.sizeof_size)?;
         append_encoded_size(&mut buf, 0, self.sizeof_size)?;
         append_encoded_size(&mut buf, 0, self.sizeof_size)?;
@@ -6881,13 +7092,27 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut child_nrecords = Vec::new();
         let mut child_total_records = Vec::new();
         let mut root_records: Vec<&[u8]> = Vec::new();
+        // Spread records evenly: k = ceil((n + 1) / (cap + 1)) children
+        // with k - 1 separators between them. Filling children greedily left
+        // a lone trailing record as a separator with no right child (an
+        // invalid node) or a nearly empty last leaf, which libhdf5 then
+        // fails to merge when deleting.
+        let child_capacity = usize::try_from(child_level.cumulative_max_records).map_err(|_| {
+            Error::InvalidFormat("dense B-tree child capacity exceeds usize".into())
+        })?;
+        let child_count = records
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(child_capacity))
+            .map(|n| n / (child_capacity + 1))
+            .ok_or_else(|| Error::InvalidFormat("dense B-tree child count overflow".into()))?
+            .max(1);
+        let child_records_total = records.len() + 1 - child_count;
+        let base = child_records_total / child_count;
+        let extra = child_records_total % child_count;
         let mut start = 0usize;
-        while start < records.len() {
-            let remaining = records.len() - start;
-            let child_len =
-                remaining.min(usize::try_from(child_level.cumulative_max_records).map_err(
-                    |_| Error::InvalidFormat("dense B-tree child capacity exceeds usize".into()),
-                )?);
+        for child_index in 0..child_count {
+            let child_len = base + usize::from(child_index < extra);
             let child_end = start
                 .checked_add(child_len)
                 .ok_or_else(|| Error::InvalidFormat("dense B-tree child range overflow".into()))?;
@@ -6903,13 +7128,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             child_nrecords.push(child.node_nrecords);
             child_total_records.push(child.total_records);
             start = child_end;
-            if start < records.len() {
+            if child_index + 1 < child_count {
                 root_records.push(records[start].as_slice());
-                start = start.checked_add(1).ok_or_else(|| {
-                    Error::InvalidFormat("dense B-tree separator range overflow".into())
-                })?;
+                start += 1;
             }
         }
+        debug_assert_eq!(start, records.len());
 
         let root_nrecords = root_records.len();
         if root_nrecords > level.max_nrecords {
@@ -7338,6 +7562,15 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut sb_bytes = Vec::new();
         sb.write_v2(&mut sb_bytes)?;
         self.write_at(0, &sb_bytes)?;
+
+        // Space can be allocated but left unwritten (uninitialized
+        // fixed-array pages); the file must still reach its EOF address or
+        // libhdf5 reports it as truncated.
+        let physical_eof = sb.eof_addr;
+        if physical_eof > 0 && self.writer.seek(SeekFrom::End(0))? < physical_eof {
+            self.writer.seek(SeekFrom::Start(physical_eof - 1))?;
+            self.writer.write_all(&[0])?;
+        }
 
         self.writer.flush()?;
 

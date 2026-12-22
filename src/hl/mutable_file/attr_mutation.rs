@@ -142,11 +142,7 @@ impl MutableFile {
     }
 
     fn rename_attr_at(&mut self, object_addr: u64, old_name: &str, new_name: &str) -> Result<()> {
-        if new_name.is_empty() {
-            return Err(Error::InvalidFormat(
-                "attribute name cannot be empty".into(),
-            ));
-        }
+        crate::engine::writer::validate_attribute_name(new_name)?;
         if old_name == new_name {
             return Ok(());
         }

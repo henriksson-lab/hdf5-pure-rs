@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::str;
 
 use super::MutableFile;
-use crate::engine::writer::{DatasetSpec, FillValueSpec};
+use crate::engine::writer::{validate_link_value, DatasetSpec, FillValueSpec};
 use crate::error::{Error, Result};
 use crate::format::btree_v2::BTreeV2Header;
 use crate::format::checksum::checksum_metadata;
@@ -747,9 +747,9 @@ impl MutableFile {
         old_name: &str,
         new_name: &str,
     ) -> Result<()> {
-        if new_name.is_empty() {
-            return Err(Error::InvalidFormat("link name cannot be empty".into()));
-        }
+        // Validate up front: the same-length in-place path below used to
+        // skip the check and accept "/" or NUL in the new name.
+        validate_direct_child_link_name(new_name)?;
         if old_name == new_name {
             return Ok(());
         }
@@ -767,7 +767,6 @@ impl MutableFile {
         let encoded =
             encode_renamed_compact_link(&location.raw_data, new_name, self.superblock.sizeof_addr)?;
         if new_name.len() != location.name_size || encoded.len() != location.raw_data.len() {
-            validate_direct_child_link_name(new_name)?;
             if self.superblock.version < 2 {
                 return Err(Error::Unsupported(
                     "compact relink with changed message size requires a v2/v3 superblock".into(),
@@ -2647,6 +2646,11 @@ fn validate_direct_child_link_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::InvalidFormat("link name cannot be empty".into()));
     }
+    if name.contains('\0') {
+        return Err(Error::InvalidFormat(
+            "link name must not contain NUL".into(),
+        ));
+    }
     if name == "." || name == ".." || name.contains('/') {
         return Err(Error::Unsupported(
             "existing-file link creation currently supports only a direct child name".into(),
@@ -2817,6 +2821,7 @@ fn encode_hard_link_message(name: &str, target_addr: u64, sizeof_addr: u8) -> Re
 }
 
 fn encode_soft_link_message(name: &str, target_path: &str) -> Result<Vec<u8>> {
+    validate_link_value("soft link target", target_path)?;
     let mut buf = Vec::new();
     let name_bytes = name.as_bytes();
     let target_bytes = target_path.as_bytes();
@@ -2841,6 +2846,8 @@ fn encode_soft_link_message(name: &str, target_path: &str) -> Result<Vec<u8>> {
 }
 
 fn encode_external_link_message(name: &str, filename: &str, object_path: &str) -> Result<Vec<u8>> {
+    validate_link_value("external link file name", filename)?;
+    validate_link_value("external link object path", object_path)?;
     let mut buf = Vec::new();
     let name_bytes = name.as_bytes();
     let size_flag = link_name_size_flag(name_bytes.len())?;
