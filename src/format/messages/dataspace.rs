@@ -57,7 +57,13 @@ impl DataspaceMessage {
         self.validate_for_encode()?;
         let dim_width = dimension_width(sizeof_size)?;
         let max_encoded = u64::MAX >> (64 - dim_width * 8);
-        for &dim in self.dims.iter().chain(self.max_dims.iter().flatten()) {
+        // u64::MAX (unlimited) max dims encode as all-ones of the width.
+        let max_dims = self
+            .max_dims
+            .iter()
+            .flatten()
+            .filter(|&&dim| dim != u64::MAX);
+        for &dim in self.dims.iter().chain(max_dims) {
             if dim > max_encoded {
                 return Err(Error::InvalidFormat(format!(
                     "dataspace dimension {dim} cannot be encoded in {dim_width} bytes"
@@ -150,12 +156,9 @@ impl DataspaceMessage {
 
     fn decode_v1(data: &[u8], ndims: u8, dim_width: usize) -> Result<Self> {
         ensure_available(data, 0, 8, "dataspace v1 header")?;
+        // Only H5S_VALID_MAX is used; libhdf5 ignores the never-implemented
+        // permutation bit (0x02) and other bits in v1 messages.
         let flags = data[2];
-        if flags & !0x01 != 0 {
-            return Err(Error::Unsupported(format!(
-                "dataspace v1 flags {flags:#x} are not supported"
-            )));
-        }
         // v1: reserved bytes [3..8], then dimensions. Upstream
         // `H5O__sdspace_decode` checks availability and skips them.
         ensure_available(data, 3, 5, "dataspace v1 reserved bytes")?;
@@ -166,7 +169,7 @@ impl DataspaceMessage {
         let rank = usize::from(ndims);
         let dims = read_dims(data, &mut pos, rank, dim_width, "dataspace v1 dimensions")?;
         let max_dims = if has_max {
-            let max_dims = read_dims(
+            let max_dims = read_max_dims(
                 data,
                 &mut pos,
                 rank,
@@ -239,7 +242,7 @@ impl DataspaceMessage {
         let rank = usize::from(ndims);
         let dims = read_dims(data, &mut pos, rank, dim_width, "dataspace v2 dimensions")?;
         let max_dims = if has_max {
-            let max_dims = read_dims(
+            let max_dims = read_max_dims(
                 data,
                 &mut pos,
                 rank,
@@ -424,6 +427,27 @@ fn read_dims(
     Ok(dims)
 }
 
+/// Read maximum dimensions. An all-ones value of the stored width is
+/// H5S_UNLIMITED truncated to that width; widen it back to `u64::MAX` so
+/// unlimited dimensions survive files with 2- or 4-byte lengths (libhdf5
+/// itself loses them there).
+fn read_max_dims(
+    data: &[u8],
+    pos: &mut usize,
+    count: usize,
+    dim_width: usize,
+    context: &str,
+) -> Result<Vec<u64>> {
+    let mut dims = read_dims(data, pos, count, dim_width, context)?;
+    let all_ones = u64::MAX >> (64 - dim_width * 8);
+    for dim in &mut dims {
+        if *dim == all_ones {
+            *dim = u64::MAX;
+        }
+    }
+    Ok(dims)
+}
+
 fn write_dims(out: &mut Vec<u8>, dims: &[u64], dim_width: usize) {
     for &dim in dims {
         out.extend_from_slice(&dim.to_le_bytes()[..dim_width]);
@@ -545,33 +569,47 @@ mod tests {
     }
 
     #[test]
-    fn narrow_dimensions_keep_the_largest_finite_value() {
-        for (width, finite_max) in [(2, u64::from(u16::MAX)), (4, u64::from(u32::MAX))] {
+    fn narrow_dimensions_round_trip_finite_and_unlimited_maxima() {
+        // All-ones of the stored width is H5S_UNLIMITED truncated by
+        // H5F_ENCODE_LENGTH, so it decodes as unlimited; the largest finite
+        // maximum is one less.
+        for (width, all_ones) in [(2, u64::from(u16::MAX)), (4, u64::from(u32::MAX))] {
             for version in [1, 2] {
+                for max_dim in [all_ones - 1, u64::MAX] {
+                    let message = DataspaceMessage {
+                        version,
+                        space_type: DataspaceType::Simple,
+                        ndims: 1,
+                        dims: vec![300],
+                        max_dims: Some(vec![max_dim]),
+                    };
+                    let mut encoded = Vec::new();
+                    message.encode_into_with_size(&mut encoded, width).unwrap();
+                    let header_len = if version == 1 { 8 } else { 4 };
+                    assert_eq!(encoded.len(), header_len + 2 * usize::from(width));
+                    assert_eq!(&encoded[header_len..header_len + 2], &[0x2c, 1]);
+                    if version == 1 {
+                        encoded.resize(encoded.len().next_multiple_of(8), 0);
+                    }
+                    assert_eq!(
+                        DataspaceMessage::decode_with_size(&encoded, width).unwrap(),
+                        message
+                    );
+                }
+
                 let mut message = DataspaceMessage {
                     version,
                     space_type: DataspaceType::Simple,
                     ndims: 1,
                     dims: vec![300],
-                    max_dims: Some(vec![finite_max]),
+                    max_dims: Some(vec![all_ones + 1]),
                 };
-                let mut encoded = Vec::new();
-                message.encode_into_with_size(&mut encoded, width).unwrap();
-                let header_len = if version == 1 { 8 } else { 4 };
-                assert_eq!(encoded.len(), header_len + 2 * usize::from(width));
-                assert_eq!(&encoded[header_len..header_len + 2], &[0x2c, 1]);
-                if version == 1 {
-                    encoded.resize(encoded.len().next_multiple_of(8), 0);
-                }
-                assert_eq!(
-                    DataspaceMessage::decode_with_size(&encoded, width).unwrap(),
-                    message
-                );
-
-                let untouched = encoded.clone();
-                message.max_dims = Some(vec![u64::MAX]);
+                let mut encoded = vec![7];
                 assert!(message.encode_into_with_size(&mut encoded, width).is_err());
-                assert_eq!(encoded, untouched);
+                assert_eq!(encoded, vec![7]);
+                message.max_dims = None;
+                message.dims = vec![all_ones + 1];
+                assert!(message.encode_into_with_size(&mut encoded, width).is_err());
             }
         }
     }

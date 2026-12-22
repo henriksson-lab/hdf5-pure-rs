@@ -46,42 +46,17 @@ impl AttributeMessage {
         } else {
             DataspaceMessage::decode_with_size(attr.dataspace, sizeof_size)?
         };
-        validate_attribute_data_length(&datatype, &dataspace, attr.data.len())?;
+        let data_len = validate_attribute_data_length(&datatype, &dataspace, attr.data.len())?;
         Ok(Self {
             version: attr.version,
-            name: attr.name.to_string(),
+            name: attr.name.into_owned(),
             char_encoding: attr.char_encoding,
             datatype,
             dataspace,
-            data: attr.data.to_vec(),
+            // Exactly nelem * type size (H5O__attr_decode); v1 messages pad
+            // the data to a multiple of 8.
+            data: attr.data[..data_len].to_vec(),
         })
-    }
-
-    pub(crate) fn validate_encoding(
-        raw: &[u8],
-        sizeof_size: u8,
-        mut validate_shared: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let attr = EncodedAttribute::parse(raw)?;
-        let datatype = if attr.flags & TYPE_SHARED != 0 {
-            validate_shared(attr.datatype)?;
-            None
-        } else {
-            Some(DatatypeMessage::decode(attr.datatype)?)
-        };
-        let dataspace = if attr.flags & DATASPACE_SHARED != 0 {
-            validate_shared(attr.dataspace)?;
-            None
-        } else {
-            Some(DataspaceMessage::decode_with_size(
-                attr.dataspace,
-                sizeof_size,
-            )?)
-        };
-        if let (Some(datatype), Some(dataspace)) = (datatype, dataspace) {
-            validate_attribute_data_length(&datatype, &dataspace, attr.data.len())?;
-        }
-        Ok(())
     }
 
     pub(crate) fn datatype_reference_for_deletion(raw: &[u8]) -> Result<Option<&[u8]>> {
@@ -132,7 +107,7 @@ struct EncodedAttribute<'a> {
     version: u8,
     flags: u8,
     char_encoding: u8,
-    name: &'a str,
+    name: std::borrow::Cow<'a, str>,
     datatype: &'a [u8],
     dataspace: &'a [u8],
     data: &'a [u8],
@@ -219,7 +194,7 @@ fn validate_attribute_data_length(
     datatype: &DatatypeMessage,
     dataspace: &DataspaceMessage,
     actual_len: usize,
-) -> Result<()> {
+) -> Result<usize> {
     let elements = match dataspace.space_type {
         DataspaceType::Null => 0usize,
         DataspaceType::Scalar => 1usize,
@@ -240,7 +215,7 @@ fn validate_attribute_data_length(
             "attribute data is truncated: expected at least {expected_len} bytes, got {actual_len}"
         )));
     }
-    Ok(())
+    Ok(expected_len)
 }
 
 fn validate_attribute_flags(flags: u8) -> Result<()> {
@@ -252,7 +227,7 @@ fn validate_attribute_flags(flags: u8) -> Result<()> {
     Ok(())
 }
 
-fn decode_attribute_name(name_bytes: &[u8]) -> Result<&str> {
+fn decode_attribute_name(name_bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
     let name_size = name_bytes.len();
     if name_size <= 1 {
         return Err(Error::InvalidFormat(
@@ -270,8 +245,9 @@ fn decode_attribute_name(name_bytes: &[u8]) -> Result<&str> {
             "attribute name has different length than stored length".into(),
         ));
     }
-    std::str::from_utf8(name_text)
-        .map_err(|_| Error::InvalidFormat("attribute name is not UTF-8".into()))
+    // Names are bytes in HDF5; one non-UTF-8 name must not make the whole
+    // object header unreadable.
+    Ok(String::from_utf8_lossy(name_text))
 }
 
 fn ensure_available(raw: &[u8], pos: usize, len: usize, context: &str) -> Result<()> {

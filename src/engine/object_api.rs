@@ -4018,33 +4018,17 @@ pub fn H5O__alloc_shrink_chunk(header: &mut ObjectHeaderState) {
 /// Decode an object from its on-disk representation.
 #[allow(non_snake_case)]
 pub fn H5O__mtime_new_decode(bytes: &[u8]) -> Result<u64> {
-    if bytes.len() < 8 {
-        return Err(Error::InvalidFormat(
-            "new modification time message is truncated".into(),
-        ));
-    }
-    let version = bytes[0];
-    if version != 1 {
-        return Err(Error::InvalidFormat(format!(
-            "new modification time message version {version}"
-        )));
-    }
-    Ok(u64::from(read_le_u32_at(
-        bytes,
-        4,
-        "new modification time message timestamp",
-    )?))
+    crate::format::messages::mtime::decode_mtime_new(bytes).map(u64::from)
 }
 
 /// Decode an object from its on-disk representation.
 #[allow(non_snake_case)]
+/// The old-style message is 14 ASCII digits `YYYYMMDDhhmmss` (UTC) plus
+/// two reserved bytes, not a binary integer.
 pub fn H5O__mtime_decode(bytes: &[u8]) -> Result<u64> {
-    if bytes.len() < 8 {
-        return Err(Error::InvalidFormat(
-            "modification time message is truncated".into(),
-        ));
-    }
-    read_le_u64_at(bytes, 0, "modification time message")
+    let seconds = crate::format::messages::mtime::decode_mtime_old(bytes)?;
+    u64::try_from(seconds)
+        .map_err(|_| Error::InvalidFormat("modification time precedes the Unix epoch".into()))
 }
 
 /// Encode an object to its on-disk representation.
@@ -4062,10 +4046,10 @@ pub fn H5O__mtime_new_encode(timestamp: u64) -> Result<Vec<u8>> {
 
 /// Encode an object to its on-disk representation.
 #[allow(non_snake_case)]
-pub fn H5O__mtime_encode(timestamp: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8);
-    out.extend_from_slice(&timestamp.to_le_bytes());
-    out
+pub fn H5O__mtime_encode(timestamp: u64) -> Result<Vec<u8>> {
+    let seconds = i64::try_from(timestamp)
+        .map_err(|_| Error::InvalidFormat("modification time exceeds i64".into()))?;
+    Ok(crate::format::messages::mtime::encode_mtime_old(seconds)?.to_vec())
 }
 
 /// Return a deep copy of an object.
@@ -4083,7 +4067,7 @@ pub fn H5O__mtime_new_size(_timestamp: u64) -> usize {
 /// Object operation: mtime size.
 #[allow(non_snake_case)]
 pub fn H5O__mtime_size(_timestamp: u64) -> usize {
-    8
+    crate::format::messages::mtime::MTIME_OLD_SIZE
 }
 
 /// Free an object's in-memory resources.
@@ -6174,18 +6158,6 @@ pub fn H5O__cont_size_with_sizes(
 }
 
 /// Internal helper `read_le_u64_at`.
-fn read_le_u64_at(data: &[u8], offset: usize, context: &str) -> Result<u64> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| Error::InvalidFormat(format!("{context} offset overflow")))?;
-    let bytes: [u8; 8] = data
-        .get(offset..end)
-        .ok_or_else(|| Error::InvalidFormat(format!("{context} is truncated")))?
-        .try_into()
-        .map_err(|_| Error::InvalidFormat(format!("{context} is truncated")))?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
 /// Internal helper `read_le_u32_at`.
 fn read_le_u32_at(data: &[u8], offset: usize, context: &str) -> Result<u32> {
     let end = offset
@@ -9972,7 +9944,11 @@ mod tests {
             H5O__drvinfo_encode(&drvinfo).unwrap(),
             vec![0, b's', b'e', b'c', b'2', 0, 0, 0, 0, 3, 0, b'a', b'b', b'c']
         );
-        assert_eq!(H5O__mtime_decode(&9u64.to_le_bytes()).unwrap(), 9);
+        assert_eq!(H5O__mtime_decode(b"19700101000009\0\0").unwrap(), 9);
+        assert_eq!(
+            H5O__mtime_encode(9).unwrap(),
+            b"19700101000009\0\0".to_vec()
+        );
         assert_eq!(
             H5O__mtime_new_decode(&[1, 0xaa, 0xbb, 0xcc, 9, 0, 0, 0]).unwrap(),
             9

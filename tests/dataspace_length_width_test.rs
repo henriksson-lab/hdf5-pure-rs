@@ -87,18 +87,21 @@ for address_size, length_size, modern in formats:
         let bounded = file.dataset("bounded").unwrap();
         assert_eq!(bounded.info().unwrap().dataspace.max_dims.unwrap(), [3, 5]);
         assert_eq!(bounded.read::<i32>().unwrap(), grid);
-        let width_max = u64::MAX >> (64 - length_size * 8);
+        // All-ones of the length width is H5S_UNLIMITED truncated by
+        // libhdf5's encoder; we read it back as unlimited (libhdf5 reports
+        // a finite 2^n-1, and then can't use extensible chunk indexes).
+        let unlimited = u64::MAX;
         let maximum = file.dataset("maximum").unwrap();
         assert_eq!(
             maximum.info().unwrap().dataspace.max_dims.unwrap(),
-            [width_max]
+            [unlimited]
         );
         assert_eq!(maximum.read::<u8>().unwrap(), [17]);
         if !modern || length_size == 8 {
             let extendible = file.dataset("extendible").unwrap();
             assert_eq!(
                 extendible.info().unwrap().dataspace.max_dims.unwrap(),
-                [2, width_max]
+                [2, unlimited]
             );
             assert_eq!(extendible.read::<u8>().unwrap(), [0, 1, 2, 3, 4, 5]);
         }

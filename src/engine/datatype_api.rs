@@ -8630,6 +8630,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn array_create_builds_a_real_array_type() {
         let array = H5Tarray_create2(&int32(), &[3, 5]).unwrap();
         assert_eq!(array.message.class, DatatypeClass::Array);

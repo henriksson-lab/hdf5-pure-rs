@@ -92,7 +92,8 @@ with h5py.File(sys.argv[1], 'w', libver=('earliest', 'v108')) as f:
     assert_eq!(attr.read_strings().unwrap(), expected);
     assert_eq!(attr.read_string_cow().unwrap(), expected[0]);
     let odd = f.attr("odd_width").unwrap();
-    assert_eq!(odd.raw_data().len(), 8);
+    // Exactly nelem * size; the v1 message's 8-byte padding is dropped.
+    assert_eq!(odd.raw_data().len(), 7);
     assert_eq!(odd.read_string_cow().unwrap(), "odd\t");
     assert_eq!(odd.read_strings().unwrap(), ["odd\t"]);
 

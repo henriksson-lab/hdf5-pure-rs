@@ -112,7 +112,7 @@ for address, width in [(2, 2), (4, 4), (8, 4), (4, 8), (8, 8)]:
         );
         let attr = file.attr("labels").unwrap();
         if address == 2 {
-            assert!(attr.msg.data.len() > attr.msg.data_size().unwrap());
+            assert_eq!(attr.msg.data.len(), attr.msg.data_size().unwrap());
         }
         assert_eq!(attr.read_strings().unwrap(), ["β", "table"]);
     }

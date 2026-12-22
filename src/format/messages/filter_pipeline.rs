@@ -1,9 +1,6 @@
 use crate::error::{Error, Result};
 
 const MAX_FILTERS: usize = 32;
-const MAX_FILTER_CLIENT_VALUES: usize = 1024;
-// The native NBit set-local callback allows compound metadata up to this limit.
-const MAX_NBIT_CLIENT_VALUES: usize = 4096;
 
 /// Filter IDs.
 pub const FILTER_DEFLATE: u16 = 1;
@@ -193,19 +190,11 @@ impl FilterPipelineMessage {
     }
 }
 
-fn read_client_data_count(data: &[u8], pos: &mut usize, id: u16, context: &str) -> Result<usize> {
-    let count = usize::from(read_u16_le(data, pos, context)?);
-    let max = if id == FILTER_NBIT {
-        MAX_NBIT_CLIENT_VALUES
-    } else {
-        MAX_FILTER_CLIENT_VALUES
-    };
-    if count > max {
-        return Err(Error::InvalidFormat(format!(
-            "{context} {count} exceeds supported maximum {max}"
-        )));
-    }
-    Ok(count)
+fn read_client_data_count(data: &[u8], pos: &mut usize, _id: u16, context: &str) -> Result<usize> {
+    // The u16 count is bounded by the message itself (read_client_data
+    // checks the window); libhdf5 allows the full u16 range, so third-party
+    // filters with many parameters must not be rejected here.
+    Ok(usize::from(read_u16_le(data, pos, context)?))
 }
 
 fn read_client_data(data: &[u8], pos: &mut usize, count: usize, context: &str) -> Result<Vec<u32>> {
@@ -267,10 +256,10 @@ fn advance_pos(pos: &mut usize, len: usize, context: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode_utf8_name(bytes: &[u8], context: &str) -> Result<String> {
-    std::str::from_utf8(bytes)
-        .map(str::to_string)
-        .map_err(|_| Error::InvalidFormat(format!("{context} is not UTF-8")))
+/// Filter names are informational bytes; decode lossily (libhdf5 never
+/// interprets them).
+fn decode_utf8_name(bytes: &[u8], _context: &str) -> Result<String> {
+    Ok(String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn align8(len: usize, context: &str) -> Result<usize> {

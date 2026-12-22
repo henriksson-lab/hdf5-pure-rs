@@ -6,7 +6,6 @@
 use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
-use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::attribute_info::AttributeInfoMessage;
 use crate::format::messages::data_layout::DataLayoutMessage;
 use crate::format::messages::dataspace::DataspaceMessage;
@@ -403,11 +402,9 @@ fn validate_message_payload(
         if msg_type == MSG_FILTER_PIPELINE {
             FilterPipelineMessage::decode(data)?;
         }
-        if msg_type == MSG_ATTRIBUTE {
-            AttributeMessage::validate_encoding(data, sizeof_size, |reference| {
-                validate_shared_message_reference(reference, sizeof_addr, sizeof_size)
-            })?;
-        }
+        // Attribute messages are decoded when the attribute is used, as in
+        // libhdf5 (H5O__chunk_deserialize only decodes framing): a corrupt
+        // attribute must not make the object itself unreadable.
         if msg_type == MSG_LINK {
             LinkMessage::decode(data, sizeof_addr)?;
         }

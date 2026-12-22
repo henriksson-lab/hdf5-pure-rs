@@ -177,7 +177,7 @@ fn test_superblock_rejects_invalid_root_symbol_cache_type() {
 }
 
 #[test]
-fn test_superblock_v0_v1_rejects_nonzero_reserved_bytes() {
+fn test_superblock_v0_v1_ignores_nonzero_reserved_bytes() {
     fn v0_superblock(first_reserved: u8, second_reserved: u8, root_reserved: u32) -> Vec<u8> {
         let mut data = Vec::new();
         data.extend_from_slice(&hdf5_pure_rust::format::superblock::HDF5_SIGNATURE);
@@ -238,13 +238,9 @@ fn test_superblock_v0_v1_rejects_nonzero_reserved_bytes() {
         v0_superblock(0, 0, 1),
         v1_superblock(1),
     ] {
+        // libhdf5 skips reserved bytes without checking them.
         let mut reader = HdfReader::new(Cursor::new(data));
-        let err = Superblock::read(&mut reader)
-            .expect_err("nonzero superblock reserved bytes should fail");
-        assert!(
-            format!("{err}").contains("reserved"),
-            "expected reserved-byte error, got: {err}"
-        );
+        Superblock::read(&mut reader).expect("reserved bytes are ignored");
     }
 }
 
@@ -586,8 +582,6 @@ fn test_object_header_validates_datatype_and_attribute_messages_like_libhdf5() {
     for (msg_type, payload, expected) in [
         (MSG_DATATYPE, vec![0x10, 0, 0, 0, 0, 0, 0, 0], "datatype"),
         (MSG_DATATYPE, vec![0x1f, 0, 0, 0, 1, 0, 0, 0], "datatype"),
-        (MSG_ATTRIBUTE, vec![4, 0, 0, 0, 0, 0], "attribute"),
-        (MSG_ATTRIBUTE, vec![2, 0x80, 2, 0, 8, 0, 4, 0], "attribute"),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
         let err = ObjectHeader::read_at(&mut reader, 0)
@@ -596,6 +590,15 @@ fn test_object_header_validates_datatype_and_attribute_messages_like_libhdf5() {
             format!("{err}").contains(expected),
             "expected {expected} error, got: {err}"
         );
+    }
+
+    // Attributes are decoded when used, as in libhdf5: a corrupt attribute
+    // leaves the header readable and fails only that attribute.
+    for payload in [vec![4, 0, 0, 0, 0, 0], vec![2, 0x80, 2, 0, 8, 0, 4, 0]] {
+        let mut reader = HdfReader::new(Cursor::new(v2_header(MSG_ATTRIBUTE, &payload)));
+        let header = ObjectHeader::read_at(&mut reader, 0).expect("header stays readable");
+        let err = AttributeMessage::decode(&header.messages[0].data).unwrap_err();
+        assert!(format!("{err}").contains("attribute"), "got: {err}");
     }
 
     let dtype = vec![0x10, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0, 0xaa];
@@ -895,17 +898,19 @@ fn test_external_link_rejects_invalid_header_and_path_encoding() {
 }
 
 #[test]
-fn test_link_message_rejects_invalid_utf8_text() {
+fn test_link_message_decodes_non_utf8_text_lossily() {
+    // Names are bytes in HDF5; one non-UTF-8 name must not make the whole
+    // object header unreadable.
     let mut hard = vec![1, 0, 1, 0xff];
     hard.extend_from_slice(&0u64.to_le_bytes());
-    let err = LinkMessage::decode(&hard, 8).expect_err("invalid UTF-8 link name should fail");
-    assert!(matches!(err, hdf5_pure_rust::Error::InvalidFormat(_)));
+    let link = LinkMessage::decode(&hard, 8).unwrap();
+    assert_eq!(link.name, "\u{fffd}");
 
     let mut soft = vec![1, 0x08, 1, 4, b's', b'o', b'f', b't'];
     soft.extend_from_slice(&2u16.to_le_bytes());
     soft.extend_from_slice(&[0xff, 0]);
-    let err = LinkMessage::decode(&soft, 8).expect_err("invalid UTF-8 soft target should fail");
-    assert!(matches!(err, hdf5_pure_rust::Error::InvalidFormat(_)));
+    let link = LinkMessage::decode(&soft, 8).unwrap();
+    assert_eq!(link.soft_link_target.as_deref(), Some("\u{fffd}\0"));
 }
 
 #[test]
@@ -1131,12 +1136,9 @@ fn test_dataspace_rejects_truncated_declared_dims() {
 
 #[test]
 fn test_dataspace_rejects_unsupported_or_invalid_flags() {
-    let err = DataspaceMessage::decode(&[1, 0, 0x02, 0, 0, 0, 0, 0])
-        .expect_err("dataspace v1 permutation flag is unsupported");
-    assert!(
-        format!("{err}").contains("flags"),
-        "expected flags error, got: {err}"
-    );
+    // libhdf5 ignores the never-implemented v1 permutation bit.
+    DataspaceMessage::decode(&[1, 0, 0x02, 0, 0, 0, 0, 0])
+        .expect("dataspace v1 permutation flag is ignored");
 
     let err = DataspaceMessage::decode(&[2, 0, 0x80, 0])
         .expect_err("dataspace v2 unknown flags should fail");
@@ -2762,8 +2764,13 @@ fn test_attribute_rejects_bad_flags_and_corrupt_name_length() {
     invalid_utf8.extend_from_slice(&8u16.to_le_bytes());
     invalid_utf8.extend_from_slice(&8u16.to_le_bytes());
     invalid_utf8.extend_from_slice(&[0xff, 0]);
+    // Non-UTF-8 names decode lossily; decoding gets past the name and only
+    // fails on the (absent) datatype.
     let err = AttributeMessage::decode(&invalid_utf8).unwrap_err();
-    assert!(format!("{err}").contains("not UTF-8"));
+    assert!(
+        format!("{err}").contains("datatype is truncated"),
+        "got: {err}"
+    );
 }
 
 #[test]
@@ -3348,16 +3355,18 @@ fn test_filter_pipeline_rejects_unterminated_names() {
 }
 
 #[test]
-fn test_filter_pipeline_rejects_invalid_utf8_names() {
+fn test_filter_pipeline_accepts_non_utf8_names() {
     let mut v1 = vec![1, 1, 0, 0, 0, 0, 0, 0];
     v1.extend_from_slice(&256u16.to_le_bytes());
     v1.extend_from_slice(&8u16.to_le_bytes());
     v1.extend_from_slice(&0u16.to_le_bytes());
     v1.extend_from_slice(&0u16.to_le_bytes());
     v1.extend_from_slice(&[0xff, 0, 0, 0, 0, 0, 0, 0]);
-    let err = hdf5_pure_rust::format::messages::filter_pipeline::FilterPipelineMessage::decode(&v1)
-        .unwrap_err();
-    assert!(format!("{err}").contains("not UTF-8"));
+    // Filter names are informational bytes; decode them lossily.
+    let message =
+        hdf5_pure_rust::format::messages::filter_pipeline::FilterPipelineMessage::decode(&v1)
+            .unwrap();
+    assert_eq!(message.filters[0].name.as_deref(), Some("\u{fffd}"));
 
     let mut v2 = vec![2, 1];
     v2.extend_from_slice(&256u16.to_le_bytes());
@@ -3365,9 +3374,10 @@ fn test_filter_pipeline_rejects_invalid_utf8_names() {
     v2.extend_from_slice(&0u16.to_le_bytes());
     v2.extend_from_slice(&0u16.to_le_bytes());
     v2.extend_from_slice(&[0xff, 0]);
-    let err = hdf5_pure_rust::format::messages::filter_pipeline::FilterPipelineMessage::decode(&v2)
-        .unwrap_err();
-    assert!(format!("{err}").contains("not UTF-8"));
+    let message =
+        hdf5_pure_rust::format::messages::filter_pipeline::FilterPipelineMessage::decode(&v2)
+            .unwrap();
+    assert_eq!(message.filters[0].name.as_deref(), Some("\u{fffd}"));
 }
 
 #[test]

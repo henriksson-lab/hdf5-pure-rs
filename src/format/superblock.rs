@@ -93,21 +93,100 @@ impl Superblock {
             )));
         }
 
-        let superblock = if version < 2 {
+        let mut superblock = if version < 2 {
             Self::read_v0_v1(reader, version)
         } else {
             Self::read_v2_v3(reader, version, superblock_offset)
         }?;
+        // A superblock found somewhere other than its stored base address
+        // (e.g. a userblock prepended after writing, as h5jam does) means
+        // all addresses are relative to where it actually is
+        // (H5F__super_read). The stored EOF stays relative to the base.
+        if superblock.base_addr != superblock_offset {
+            superblock.base_addr = superblock_offset;
+        }
         reader.set_base_addr(superblock.base_addr);
+        if superblock.driver_addr != UNDEF_ADDR {
+            Self::check_driver_info(reader, superblock.driver_addr)?;
+        }
         if superblock.version >= 2 && superblock.ext_addr != UNDEF_ADDR {
+            Self::check_extension_driver_info(reader, superblock.ext_addr)?;
             reader.set_superblock_extension(Some(superblock.ext_addr));
         }
         Ok(superblock)
     }
 
+    /// Check the driver info block. Family and multi/split files keep
+    /// their data in other member files, which this reader cannot open;
+    /// refuse them as libhdf5 does without the matching driver
+    /// (H5FD_sb_load), instead of serving reads that run off the file.
+    fn check_driver_info<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        driver_addr: u64,
+    ) -> Result<()> {
+        // version(1) reserved(3) info size(4) driver name(8)
+        let mut header = [0u8; 16];
+        reader.seek(driver_addr)?;
+        reader.read_bytes_into(&mut header)?;
+        if header[0] != 0 {
+            return Err(Error::InvalidFormat(format!(
+                "bad driver information block version number {}",
+                header[0]
+            )));
+        }
+        Self::check_driver_name(&header[8..16])
+    }
+
+    /// v2/v3 files keep driver info in a superblock-extension message
+    /// (version, 8-byte driver name, size, info).
+    fn check_extension_driver_info<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        ext_addr: u64,
+    ) -> Result<()> {
+        use crate::format::object_header::{ObjectHeader, MSG_DRIVER_INFO};
+        // Only the driver message matters here; other extension messages
+        // are validated (or tolerated) where they are used.
+        let Ok(ext) = ObjectHeader::read_at(reader, ext_addr) else {
+            return Ok(());
+        };
+        for msg in ext
+            .messages
+            .iter()
+            .filter(|msg| msg.msg_type == MSG_DRIVER_INFO)
+        {
+            let name = msg
+                .data
+                .get(1..9)
+                .ok_or_else(|| Error::InvalidFormat("driver info message is truncated".into()))?;
+            Self::check_driver_name(name)?;
+        }
+        Ok(())
+    }
+
+    fn check_driver_name(name: &[u8]) -> Result<()> {
+        if name == b"NCSAfami" {
+            return Err(Error::Unsupported(
+                "file uses the family driver (data is split across member files)".into(),
+            ));
+        }
+        if name == b"NCSAmult" {
+            return Err(Error::Unsupported(
+                "file uses the multi/split driver (data is split across member files)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn find_signature<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<u64> {
         let mut sig = [0u8; 8];
-        let candidates = std::iter::once(0u64).chain((9u32..=24).map(|shift| 1u64 << shift));
+        // Powers of two from 512 up to the file size (H5FD_locate_signature);
+        // userblocks are not limited to 16 MiB.
+        let file_len = reader.len_physical()?;
+        let candidates = std::iter::once(0u64).chain(
+            (9u32..64)
+                .map(|shift| 1u64 << shift)
+                .take_while(move |&offset| offset < file_len),
+        );
         for offset in candidates {
             if reader.seek_physical(offset).is_err() {
                 break;
@@ -140,12 +219,8 @@ impl Superblock {
             )));
         }
 
-        let reserved = reader.read_u8()?;
-        if reserved != 0 {
-            return Err(Error::InvalidFormat(
-                "nonzero superblock reserved byte".into(),
-            ));
-        }
+        // Reserved; libhdf5 skips it without checking.
+        reader.read_u8()?;
 
         // Shared header version (must be 0)
         let shared_ver = reader.read_u8()?;
@@ -164,30 +239,27 @@ impl Superblock {
         reader.set_sizeof_addr(sizeof_addr);
         reader.set_sizeof_size(sizeof_size);
 
-        let reserved = reader.read_u8()?;
-        if reserved != 0 {
-            return Err(Error::InvalidFormat(
-                "nonzero superblock reserved byte".into(),
-            ));
-        }
+        // Reserved; skipped without checking, as in libhdf5.
+        reader.read_u8()?;
 
         // B-tree K values
         let sym_leaf_k = reader.read_u16()?;
         let snode_btree_k = reader.read_u16()?;
 
         // File consistency flags (4 bytes in v0/v1)
-        let status_flags = reader.read_u32()? as u8;
+        let status_flags = reader.read_u32()?;
+        // Only the low byte is defined (H5F_SUPER_ALL_FLAGS); libhdf5
+        // rejects anything else instead of truncating it.
+        let status_flags = u8::try_from(status_flags).map_err(|_| {
+            Error::InvalidFormat(format!("bad superblock status flags {status_flags:#x}"))
+        })?;
 
         // Indexed storage B-tree internal K (v1 only)
         let chunk_btree_k = if version > 0 {
             let k = reader.read_u16()?;
             if version == 1 {
-                let reserved = reader.read_u16()?;
-                if reserved != 0 {
-                    return Err(Error::InvalidFormat(
-                        "nonzero superblock v1 reserved bytes".into(),
-                    ));
-                }
+                // Reserved; skipped without checking, as in libhdf5.
+                reader.read_u16()?;
             }
             k
         } else {
@@ -229,12 +301,8 @@ impl Superblock {
         let root_entry_name_offset = reader.read_length()?;
         let root_entry_obj_header_addr = reader.read_addr()?;
         let root_entry_cache_type = reader.read_u32()?;
-        let root_entry_reserved = reader.read_u32()?;
-        if root_entry_reserved != 0 {
-            return Err(Error::InvalidFormat(
-                "nonzero root symbol table entry reserved bytes".into(),
-            ));
-        }
+        // Reserved; skipped without checking, as in libhdf5.
+        reader.read_u32()?;
 
         // Scratch-pad space (16 bytes) -- for cache_type == 1, contains btree + heap addr
         let (root_entry_btree_addr, root_entry_name_heap_addr) = match root_entry_cache_type {

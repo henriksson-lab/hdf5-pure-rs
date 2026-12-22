@@ -73,7 +73,7 @@ with h5py.File(sys.argv[1]) as f:
 
     let file = File::open(&path).unwrap();
     let attr = file.attr("packed_scalar").unwrap();
-    assert_eq!(attr.raw_data().len(), 8);
+    assert_eq!(attr.raw_data().len(), 2);
     assert_eq!(attr.read_scalar::<i16>().unwrap(), -7);
     assert_eq!(attr.read_scalar_i64(), Some(-7));
     assert_eq!(attr.read_scalar_f64(), Some(-7.0));

@@ -58,32 +58,6 @@ impl<'a> LinkMessageRef<'a> {
                 .map(|(filename, object_path)| (filename.as_str(), object_path.as_str())),
         }
     }
-
-    fn hard_link(name: &'a str, addr: u64) -> Self {
-        Self {
-            name,
-            link_type: LinkType::Hard,
-            creation_order: None,
-            char_encoding: 0,
-            hard_link_addr: Some(addr),
-            soft_link_target: None,
-            external_link: None,
-        }
-    }
-
-    fn to_owned(&self) -> LinkMessage {
-        LinkMessage {
-            name: self.name.to_string(),
-            link_type: self.link_type,
-            creation_order: self.creation_order,
-            char_encoding: self.char_encoding,
-            hard_link_addr: self.hard_link_addr,
-            soft_link_target: self.soft_link_target.map(str::to_string),
-            external_link: self
-                .external_link
-                .map(|(filename, object_path)| (filename.to_string(), object_path.to_string())),
-        }
-    }
 }
 
 /// An HDF5 group.
@@ -485,15 +459,22 @@ impl Group {
                     reader,
                     stab.btree_addr,
                     stab.name_heap_addr,
-                    |member_name, addr| {
+                    |member_name, member| {
                         if member_name == name {
-                            found = Some(addr);
+                            found = Some(match member {
+                                V1Member::Hard(addr) => Some(addr),
+                                V1Member::Soft(_) => None,
+                            });
                         }
                         Ok(())
                     },
                 )?;
                 if let Some(addr) = found {
-                    return Ok(addr);
+                    return addr.ok_or_else(|| {
+                        Error::InvalidFormat(format!(
+                            "link '{name}' does not reference an object header"
+                        ))
+                    });
                 }
             }
         }
@@ -691,8 +672,8 @@ impl Group {
                     &mut self.inner.lock().reader,
                     stab.btree_addr,
                     stab.name_heap_addr,
-                    |name, addr| {
-                        links.push(LinkMessageRef::hard_link(name, addr).to_owned());
+                    |name, member| {
+                        links.push(member.into_link(name));
                         Ok(())
                     },
                 )?;
@@ -809,7 +790,7 @@ impl Group {
     ) -> Result<()>
     where
         R: std::io::Read + std::io::Seek,
-        F: FnMut(&str, u64) -> Result<()>,
+        F: FnMut(&str, V1Member<'_>) -> Result<()>,
     {
         let heap = LocalHeap::read_at(reader, heap_addr)?;
         let mut visited = std::collections::HashSet::new();
@@ -835,7 +816,7 @@ impl Group {
     ) -> Result<()>
     where
         R: std::io::Read + std::io::Seek,
-        F: FnMut(&str, u64) -> Result<()>,
+        F: FnMut(&str, V1Member<'_>) -> Result<()>,
     {
         const MAX_GROUP_BTREE_RECURSION: usize = 64;
 
@@ -876,10 +857,26 @@ impl Group {
                             "symbol-table name offset does not fit in usize".into(),
                         )
                     })?;
-                    let name = heap.get_str(name_offset)?;
-                    if !name.is_empty() {
-                        visitor(name, entry.obj_header_addr)?;
+                    // Names are bytes in HDF5; decode lossily so one
+                    // non-UTF-8 name doesn't make the whole group unreadable.
+                    let name = String::from_utf8_lossy(heap.get_bytes(name_offset)?);
+                    if name.is_empty() {
+                        continue;
                     }
+                    // Cache type 2 is a soft link whose target string sits in
+                    // the group's name heap (H5G__ent_to_link).
+                    let member = match (entry.cache_type, entry.cached_link_offset) {
+                        (2, Some(offset)) => {
+                            let offset = usize::try_from(offset).map_err(|_| {
+                                Error::InvalidFormat(
+                                    "symbol-table soft link offset does not fit in usize".into(),
+                                )
+                            })?;
+                            V1Member::Soft(String::from_utf8_lossy(heap.get_bytes(offset)?))
+                        }
+                        _ => V1Member::Hard(entry.obj_header_addr),
+                    };
+                    visitor(&name, member)?;
                 }
             }
         } else {
@@ -1016,17 +1013,9 @@ impl Group {
                     &mut guard.reader,
                     stab.btree_addr,
                     stab.name_heap_addr,
-                    |member_name, addr| {
+                    |member_name, member| {
                         if member_name == name {
-                            found = Some(LinkMessage {
-                                name: member_name.to_string(),
-                                link_type: LinkType::Hard,
-                                creation_order: None,
-                                char_encoding: 0,
-                                hard_link_addr: Some(addr),
-                                soft_link_target: None,
-                                external_link: None,
-                            });
+                            found = Some(member.into_link(member_name));
                         }
                         Ok(())
                     },
@@ -1733,6 +1722,11 @@ pub(crate) fn link_info_from_ref(link: LinkMessageRef<'_>) -> Result<LinkInfo> {
 }
 
 fn object_info_from_header(addr: u64, oh: &ObjectHeader) -> ObjectInfo {
+    let ctime = if oh.version > 1 {
+        oh.ctime
+    } else {
+        v1_header_change_time(oh)
+    };
     ObjectInfo {
         addr,
         header_version: oh.version,
@@ -1740,9 +1734,23 @@ fn object_info_from_header(addr: u64, oh: &ObjectHeader) -> ObjectInfo {
         message_count: oh.messages.len(),
         atime: oh.atime,
         mtime: oh.mtime,
-        ctime: oh.ctime,
+        ctime,
         btime: oh.btime,
     }
+}
+
+/// v1 headers carry no time fields; like `H5O_get_info`, report the
+/// old-style (preferred) or new-style modification time message as the
+/// change time. An undecodable message gives no time rather than an error.
+fn v1_header_change_time(oh: &ObjectHeader) -> Option<u32> {
+    use crate::format::messages::mtime;
+    let find = |msg_type| oh.messages.iter().find(|msg| msg.msg_type == msg_type);
+    if let Some(msg) = find(object_header::MSG_OBJ_MOD_TIME_OLD) {
+        return mtime::decode_mtime_old(&msg.data)
+            .ok()
+            .and_then(|seconds| u32::try_from(seconds).ok());
+    }
+    find(object_header::MSG_OBJ_MOD_TIME).and_then(|msg| mtime::decode_mtime_new(&msg.data).ok())
 }
 
 fn relink_path_parts<'a>(group_name: &str, path: &'a str) -> Result<(String, &'a str)> {
@@ -1839,5 +1847,31 @@ mod tests {
                 .contains("dense link heap ID length overflow"),
             "unexpected error: {err}"
         );
+    }
+}
+
+/// A member of an old-style (symbol table) group.
+enum V1Member<'a> {
+    /// Hard link to an object header.
+    Hard(u64),
+    /// Soft link; the target path from the group's name heap.
+    Soft(std::borrow::Cow<'a, str>),
+}
+
+impl V1Member<'_> {
+    fn into_link(self, name: &str) -> LinkMessage {
+        let (link_type, hard_link_addr, soft_link_target) = match self {
+            V1Member::Hard(addr) => (LinkType::Hard, Some(addr), None),
+            V1Member::Soft(target) => (LinkType::Soft, None, Some(target.into_owned())),
+        };
+        LinkMessage {
+            name: name.to_string(),
+            link_type,
+            creation_order: None,
+            char_encoding: 0,
+            hard_link_addr,
+            soft_link_target,
+            external_link: None,
+        }
     }
 }

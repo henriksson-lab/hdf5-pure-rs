@@ -108,11 +108,10 @@ impl LinkMessage {
         }
 
         // Link name
-        let name = decode_utf8_text(
-            checked_window(data, pos, name_len, "link name")?,
-            "link name",
-        )?
-        .to_owned();
+        // Link names are bytes; decode lossily rather than failing the
+        // whole object header on one non-UTF-8 name.
+        let name =
+            String::from_utf8_lossy(checked_window(data, pos, name_len, "link name")?).into_owned();
         advance_pos(&mut pos, name_len, "link name")?;
 
         // Link value based on type
@@ -139,11 +138,13 @@ impl LinkMessage {
                     return Err(Error::InvalidFormat("invalid soft link length".into()));
                 }
                 soft_link_target = Some(
-                    decode_utf8_text(
-                        checked_window(data, pos, target_len, "soft link target")?,
+                    String::from_utf8_lossy(checked_window(
+                        data,
+                        pos,
+                        target_len,
                         "soft link target",
-                    )?
-                    .to_owned(),
+                    )?)
+                    .into_owned(),
                 );
                 advance_pos(&mut pos, target_len, "soft link target")?;
             }
