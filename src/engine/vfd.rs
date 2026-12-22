@@ -103,7 +103,13 @@ impl LocalFileDriver {
 
     /// `sec2` VFD: open.
     pub fn sec2_open(path: impl AsRef<Path>, read_write: bool) -> Result<Self> {
-        Self::open_file(FileDriverKind::Sec2, path, read_write)
+        Self::open_file(FileDriverKind::Sec2, path, read_write, false)
+    }
+
+    /// `sec2` VFD: create (or truncate) a file for read-write access,
+    /// as `H5F_ACC_CREAT | H5F_ACC_TRUNC` does.
+    pub fn sec2_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_file(FileDriverKind::Sec2, path, true, true)
     }
 
     /// `sec2` VFD: close.
@@ -191,7 +197,13 @@ impl LocalFileDriver {
 
     /// `stdio` VFD: open.
     pub fn stdio_open(path: impl AsRef<Path>, read_write: bool) -> Result<Self> {
-        Self::open_file(FileDriverKind::Stdio, path, read_write)
+        Self::open_file(FileDriverKind::Stdio, path, read_write, false)
+    }
+
+    /// `stdio` VFD: create (or truncate) a file for read-write access,
+    /// as `H5F_ACC_CREAT | H5F_ACC_TRUNC` does.
+    pub fn stdio_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_file(FileDriverKind::Stdio, path, true, true)
     }
 
     /// `stdio` VFD: close.
@@ -292,7 +304,13 @@ impl LocalFileDriver {
 
     /// `direct` VFD: open.
     pub fn direct_open(path: impl AsRef<Path>, read_write: bool) -> Result<Self> {
-        Self::open_file(FileDriverKind::Direct, path, read_write)
+        Self::open_file(FileDriverKind::Direct, path, read_write, false)
+    }
+
+    /// `direct` VFD: create (or truncate) a file for read-write access,
+    /// as `H5F_ACC_CREAT | H5F_ACC_TRUNC` does.
+    pub fn direct_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_file(FileDriverKind::Direct, path, true, true)
     }
 
     /// `direct` VFD: check that an I/O request meets alignment requirements.
@@ -521,11 +539,22 @@ impl LocalFileDriver {
     }
 
     /// Internal helper: open the on-disk file for the given driver kind.
-    fn open_file(kind: FileDriverKind, path: impl AsRef<Path>, read_write: bool) -> Result<Self> {
+    /// Opening read-write needs an existing file unless `create` is set;
+    /// libhdf5 only creates with H5F_ACC_CREAT, so a mistyped path must not
+    /// silently produce an empty file.
+    fn open_file(
+        kind: FileDriverKind,
+        path: impl AsRef<Path>,
+        read_write: bool,
+        create: bool,
+    ) -> Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true);
         if read_write {
-            options.write(true).create(true);
+            options.write(true);
+        }
+        if create {
+            options.write(true).create(true).truncate(true);
         }
         let file = options.open(path.as_ref())?;
         let eoa = file.metadata()?.len();
@@ -5088,7 +5117,8 @@ mod tests {
         ));
         LocalFileDriver::direct_delete(&path).unwrap();
 
-        let mut driver = LocalFileDriver::direct_open(&path, true).unwrap();
+        assert!(LocalFileDriver::direct_open(&path, true).is_err());
+        let mut driver = LocalFileDriver::direct_create(&path).unwrap();
         assert_eq!(driver.direct_get_eoa(), 0);
         assert_eq!(driver.direct_get_eof().unwrap(), 0);
 
@@ -5219,7 +5249,7 @@ mod tests {
             "public"
         ));
         LocalFileDriver::sec2_delete(&handle_path).unwrap();
-        let handle_driver = LocalFileDriver::sec2_open(&handle_path, true).unwrap();
+        let handle_driver = LocalFileDriver::sec2_create(&handle_path).unwrap();
         let mut file_handle = None;
         super::H5FDget_vfd_handle_into(&handle_driver, &mut file_handle).unwrap();
         let stale_handle = file_handle.map(|handle| handle as *const std::fs::File);

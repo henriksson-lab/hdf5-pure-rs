@@ -58,12 +58,20 @@ fn default_message(class: DatatypeClass, size: u32) -> DatatypeMessage {
         DatatypeClass::FloatingPoint => 12,
         _ => 0,
     };
+    let size = size.max(1);
+    let mut properties = vec![0; props_len];
+    if matches!(class, DatatypeClass::FixedPoint | DatatypeClass::BitField) {
+        // A fresh integer/bitfield uses all of its bits (offset 0,
+        // precision 8*size), like libhdf5's types; precision 0 is invalid.
+        let precision = u16::try_from(u64::from(size) * 8).unwrap_or(u16::MAX);
+        properties[2..4].copy_from_slice(&precision.to_le_bytes());
+    }
     DatatypeMessage {
         version: 1,
         class,
         class_bits: [0, 0, 0],
-        size: size.max(1),
-        properties: vec![0; props_len],
+        size,
+        properties,
     }
 }
 
@@ -527,10 +535,28 @@ fn rebuild_compound_message(
 /// Datatype operation: cmp.
 #[allow(non_snake_case)]
 pub fn H5T_cmp(left: &RuntimeDatatype, right: &RuntimeDatatype) -> bool {
-    left.message.class == right.message.class
-        && left.message.size == right.message.size
-        && left.message.class_bits == right.message.class_bits
-        && left.message.properties == right.message.properties
+    let same_encoding = |l: &DatatypeMessage, r: &DatatypeMessage| {
+        l.class == r.class
+            && l.size == r.size
+            && l.class_bits == r.class_bits
+            && l.properties == r.properties
+    };
+    if left.message.class != right.message.class || left.message.size != right.message.size {
+        return false;
+    }
+    if left.message.version == right.message.version {
+        return same_encoding(&left.message, &right.message);
+    }
+    // Compound, enum and array encodings depend on the message version;
+    // compare both at the newer version so equal types compare equal.
+    let version = left.message.version.max(right.message.version);
+    match (
+        upgrade_datatype_message(&left.message, version),
+        upgrade_datatype_message(&right.message, version),
+    ) {
+        (Ok(l), Ok(r)) => same_encoding(&l, &r),
+        _ => same_encoding(&left.message, &right.message),
+    }
 }
 
 /// Initialize the datatype subsystem.
@@ -1062,41 +1088,78 @@ pub fn H5Tenum_members_iter(dtype: &RuntimeDatatype) -> Result<EnumMembers<'_>> 
     dtype.message.enum_members_iter()
 }
 
-/// Commit a datatype to the file as a named object.
+/// Reject datatypes that cannot be committed (`H5T__commit`): an already
+/// committed type, or an immutable (predefined/locked) one.
+fn check_committable(dtype: &RuntimeDatatype) -> Result<()> {
+    if dtype.committed {
+        return Err(Error::InvalidFormat("datatype is already committed".into()));
+    }
+    if dtype.immutable {
+        return Err(Error::InvalidFormat("datatype is immutable".into()));
+    }
+    Ok(())
+}
+
+/// Commit a datatype to the file as a named object. Fails for an already
+/// committed or immutable type, or a name that is already in use (link
+/// creation fails in libhdf5), instead of replacing the existing type.
 #[allow(non_snake_case)]
 pub fn H5T__commit_api_common(
     registry: &mut DatatypeRegistry,
     name: &str,
     mut dtype: RuntimeDatatype,
-) {
+) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::InvalidFormat("no datatype name".into()));
+    }
+    check_committable(&dtype)?;
+    if registry.named.contains_key(name) {
+        return Err(Error::InvalidFormat(format!(
+            "name '{name}' already exists"
+        )));
+    }
     dtype.name = Some(name.to_string());
     dtype.committed = true;
     registry.named.insert(name.to_string(), dtype);
+    Ok(())
 }
 
 /// Commit a datatype to the file as a named object.
 #[allow(non_snake_case)]
-pub fn H5T__commit_named(registry: &mut DatatypeRegistry, name: &str, dtype: RuntimeDatatype) {
-    H5T__commit_api_common(registry, name, dtype);
+pub fn H5T__commit_named(
+    registry: &mut DatatypeRegistry,
+    name: &str,
+    dtype: RuntimeDatatype,
+) -> Result<()> {
+    H5T__commit_api_common(registry, name, dtype)
 }
 
-/// Commit a datatype to the file as a named object.
+/// Commit a datatype to the file without a name.
 #[allow(non_snake_case)]
-pub fn H5Tcommit_anon(mut dtype: RuntimeDatatype) -> RuntimeDatatype {
+pub fn H5Tcommit_anon(mut dtype: RuntimeDatatype) -> Result<RuntimeDatatype> {
+    check_committable(&dtype)?;
     dtype.committed = true;
-    dtype
+    Ok(dtype)
 }
 
 /// Commit a datatype to the file as a named object.
 #[allow(non_snake_case)]
-pub fn H5T__commit(registry: &mut DatatypeRegistry, name: &str, dtype: RuntimeDatatype) {
-    H5T__commit_api_common(registry, name, dtype);
+pub fn H5T__commit(
+    registry: &mut DatatypeRegistry,
+    name: &str,
+    dtype: RuntimeDatatype,
+) -> Result<()> {
+    H5T__commit_api_common(registry, name, dtype)
 }
 
 /// Datatype operation: commit1.
 #[allow(non_snake_case)]
-pub fn H5Tcommit1(registry: &mut DatatypeRegistry, name: &str, dtype: RuntimeDatatype) {
-    H5T__commit_api_common(registry, name, dtype);
+pub fn H5Tcommit1(
+    registry: &mut DatatypeRegistry,
+    name: &str,
+    dtype: RuntimeDatatype,
+) -> Result<()> {
+    H5T__commit_api_common(registry, name, dtype)
 }
 
 /// Datatype operation: committed.
@@ -8633,9 +8696,11 @@ mod tests {
         assert_eq!(compound_fields(&compound), expected);
 
         // Bound index 1 is version 3: unpadded names, sized offsets.
+        let original = compound.clone();
         H5T_set_version(&mut compound, 1, 6).unwrap();
         assert_eq!(compound.message.version, 3);
         assert_eq!(compound_fields(&compound), expected);
+        assert!(H5T_cmp(&original, &compound));
     }
 
     #[test]
@@ -8669,12 +8734,17 @@ mod tests {
     fn datatype_registry_commits_and_opens_named_types() {
         let mut reg = DatatypeRegistry::default();
         let dtype = H5Tcreate(DatatypeClass::FixedPoint, 4);
-        H5T__commit_api_common(&mut reg, "i32", dtype);
+        H5T__commit_api_common(&mut reg, "i32", dtype.clone()).unwrap();
+        // Re-using the name, or committing a committed type, fails.
+        assert!(H5T__commit_api_common(&mut reg, "i32", dtype).is_err());
+        let committed = H5Topen2_ref(&reg, "i32").unwrap().clone();
+        assert!(H5T__commit_api_common(&mut reg, "other", committed).is_err());
         let opened = H5Topen2_ref(&reg, "i32").unwrap();
         assert!(H5Tcommitted(&opened));
         assert_eq!(H5T_nameof(&opened).unwrap(), "i32");
         assert!(H5T_nameof(&H5Tcreate(DatatypeClass::FixedPoint, 4)).is_err());
-        let mut anonymous = H5Tcommit_anon(H5Tcreate(DatatypeClass::FixedPoint, 4));
+        let mut anonymous = H5Tcommit_anon(H5Tcreate(DatatypeClass::FixedPoint, 4)).unwrap();
+        assert!(H5Tcommit_anon(anonymous.clone()).is_err());
         assert!(H5T_nameof(&anonymous).is_err());
         anonymous.name = Some("anon".to_string());
         anonymous.immutable = true;
@@ -8706,6 +8776,8 @@ mod tests {
     #[test]
     fn set_precision_adjusts_atomic_offset_and_size() {
         let mut dtype = H5Tcreate(DatatypeClass::FixedPoint, 4);
+        assert_eq!(H5Tget_precision(&dtype), Some(32));
+        H5Tset_precision(&mut dtype, 8).unwrap();
         H5Tset_offset(&mut dtype, 24).unwrap();
 
         H5Tset_precision(&mut dtype, 16).unwrap();

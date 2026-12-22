@@ -234,117 +234,14 @@ pub fn H5O__shared_read(table: &SharedMessageTable, addr: u64) -> Option<usize> 
 
 /// Decode an object from its on-disk representation.
 #[allow(non_snake_case)]
-pub fn H5O__shared_decode(bytes: &[u8], sizeof_addr: u8) -> Result<SharedMessageReference> {
-    if sizeof_addr == 0 || sizeof_addr > 8 {
-        return Err(Error::InvalidFormat(
-            "shared message address width is invalid".into(),
-        ));
-    }
-    if bytes.len() < 2 {
-        return Err(Error::InvalidFormat(
-            "shared object-header message reference is truncated".into(),
-        ));
-    }
-
-    match bytes[0] {
-        1 => {
-            let index_start = 8usize;
-            let addr_start = checked_add(index_start, 8, "shared message v1 reference address")?;
-            let addr_end = checked_add(
-                addr_start,
-                usize::from(sizeof_addr),
-                "shared message v1 address",
-            )?;
-            if bytes.len() < addr_end {
-                return Err(Error::InvalidFormat(
-                    "shared object-header message v1 reference is truncated".into(),
-                ));
-            }
-            let index = read_le_uint_width(bytes, index_start, 8, "shared message v1 index")?;
-            let addr = read_le_uint_width(
-                bytes,
-                addr_start,
-                usize::from(sizeof_addr),
-                "shared message v1 address",
-            )?;
-            if is_undefined_addr_width(addr, sizeof_addr)? {
-                return Err(Error::InvalidFormat(
-                    "shared object-header message address is undefined".into(),
-                ));
-            }
-            Ok(SharedMessageReference::V1 {
-                message_type: bytes[1],
-                index,
-                addr,
-            })
-        }
-        2 => {
-            let addr_end = checked_add(2, usize::from(sizeof_addr), "shared message v2 address")?;
-            if bytes.len() < addr_end {
-                return Err(Error::InvalidFormat(
-                    "shared object-header message v2 reference is truncated".into(),
-                ));
-            }
-            let addr = read_le_uint_width(
-                bytes,
-                2,
-                usize::from(sizeof_addr),
-                "shared message v2 address",
-            )?;
-            if is_undefined_addr_width(addr, sizeof_addr)? {
-                return Err(Error::InvalidFormat(
-                    "shared object-header message address is undefined".into(),
-                ));
-            }
-            Ok(SharedMessageReference::V2 {
-                message_type: bytes[1],
-                addr,
-            })
-        }
-        3 => match bytes[1] {
-            1 => {
-                let end = checked_add(2, 8, "shared SOHM reference")?;
-                if bytes.len() < end {
-                    return Err(Error::InvalidFormat(
-                        "shared object-header message SOHM reference is truncated".into(),
-                    ));
-                }
-                let heap_id: [u8; 8] = bytes[2..end].try_into().map_err(|_| {
-                    Error::InvalidFormat(
-                        "shared object-header message SOHM reference is truncated".into(),
-                    )
-                })?;
-                Ok(SharedMessageReference::V3Sohm { heap_id })
-            }
-            2 => {
-                let addr_end =
-                    checked_add(2, usize::from(sizeof_addr), "shared message v3 address")?;
-                if bytes.len() < addr_end {
-                    return Err(Error::InvalidFormat(
-                        "shared object-header message committed reference is truncated".into(),
-                    ));
-                }
-                let addr = read_le_uint_width(
-                    bytes,
-                    2,
-                    usize::from(sizeof_addr),
-                    "shared message v3 address",
-                )?;
-                if is_undefined_addr_width(addr, sizeof_addr)? {
-                    return Err(Error::InvalidFormat(
-                        "shared object-header message address is undefined".into(),
-                    ));
-                }
-                Ok(SharedMessageReference::V3Committed { addr })
-            }
-            _ => Err(Error::InvalidFormat(
-                "shared object-header message type is invalid".into(),
-            )),
-        },
-        _ => Err(Error::InvalidFormat(
-            "shared object-header message version is invalid".into(),
-        )),
-    }
+pub fn H5O__shared_decode(
+    bytes: &[u8],
+    sizeof_addr: u8,
+    sizeof_size: u8,
+) -> Result<SharedMessageReference> {
+    // Version 1 stores a length-sized field before the address
+    // (H5F_SIZEOF_SIZE), so both widths are needed.
+    H5O_SHARED_DECODE_WITH_CONTEXT(bytes, sizeof_addr, sizeof_size)
 }
 
 /// Link an object.
