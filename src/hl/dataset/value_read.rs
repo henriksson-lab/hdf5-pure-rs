@@ -104,7 +104,9 @@ impl Dataset {
         if info.layout.layout_class == LayoutClass::Virtual {
             return self.read_virtual_raw_with_info(info, access);
         }
-        let mut raw = Self::allocate_raw_read_buffer(raw_dataset_byte_len(info)?)?;
+        let total_bytes = raw_dataset_byte_len(info)?;
+        self.ensure_contiguous_storage_in_file(info, total_bytes)?;
+        let mut raw = Self::allocate_raw_read_buffer(total_bytes)?;
         self.read_raw_into_with_info(info, access, &mut raw)?;
         Ok(raw)
     }

@@ -926,6 +926,11 @@ impl Selection {
 
     /// Return whether this selection is valid for a dataspace shape.
     pub fn select_valid(&self, ds_shape: &[u64]) -> bool {
+        match self {
+            // Every point of the extent is inside it; don't walk them.
+            Selection::All | Selection::None => return true,
+            _ => {}
+        }
         if let Selection::Hyperslab(dims) = self {
             return validate_hyperslab_dims(ds_shape, dims).is_ok();
         }
@@ -1540,15 +1545,21 @@ impl Selection {
         } else {
             out.len() / rank
         };
+        if let Selection::Hyperslab(dims) = self {
+            validate_hyperslab_dims(ds_shape, dims)?;
+        }
+        // Stop walking once the buffer is full (a sentinel error ends the
+        // visit); a huge selection would otherwise be walked to the end.
+        const BUFFER_FULL: &str = "\0selection copy buffer full";
         let mut copied = 0usize;
-        self.visit_points(ds_shape, |point| {
+        let result = self.visit_points(ds_shape, |point| {
             if point.len() != rank {
                 return Err(Error::InvalidFormat(
                     "selection contains mixed coordinate ranks".into(),
                 ));
             }
             if copied >= capacity {
-                return Ok(());
+                return Err(Error::Other(BUFFER_FULL.into()));
             }
             let offset = copied
                 .checked_mul(rank)
@@ -1556,8 +1567,11 @@ impl Selection {
             out[offset..offset + rank].copy_from_slice(point);
             copied += 1;
             Ok(())
-        })?;
-        Ok(copied)
+        });
+        match result {
+            Err(Error::Other(msg)) if msg == BUFFER_FULL => Ok(copied),
+            other => other.map(|()| copied),
+        }
     }
 
     /// Visit each selected coordinate in row-major order.

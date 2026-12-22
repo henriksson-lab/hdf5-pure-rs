@@ -82,3 +82,24 @@ fn v1_headers_report_modification_time_messages_as_ctime() {
         assert_eq!(info.ctime, Some(expected), "{name}");
     }
 }
+
+#[test]
+fn self_referencing_virtual_datasets_fail_instead_of_overflowing_the_stack() {
+    for (name, dataset) in [("audit2_self_vds.h5", "v"), ("audit2_mutual_vds.h5", "a")] {
+        let file = open(name).unwrap();
+        let err = file.dataset(dataset).unwrap().read_raw().unwrap_err();
+        assert!(err.to_string().contains("nest too deeply"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn copying_points_stops_when_the_buffer_is_full() {
+    use hdf5_pure_rust::{HyperslabDim, Selection};
+    // u64::MAX points would take forever to walk to the end.
+    let shape = [u64::MAX];
+    let selection = Selection::Hyperslab(vec![HyperslabDim::new(0, 1, u64::MAX, 1)]);
+    let mut out = [0u64; 3];
+    assert_eq!(selection.copy_points_into(&shape, &mut out).unwrap(), 3);
+    assert_eq!(out, [0, 1, 2]);
+    assert!(Selection::All.select_valid(&[u64::MAX, u64::MAX]));
+}

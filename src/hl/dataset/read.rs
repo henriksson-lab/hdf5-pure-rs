@@ -52,8 +52,45 @@ impl Dataset {
         }
 
         let (_, _, total_bytes) = Self::raw_read_size(&info)?;
+        self.ensure_contiguous_storage_in_file(&info, total_bytes)?;
+        let mut out = Self::allocate_raw_read_buffer(total_bytes)?;
+        self.read_raw_into_with_info(&info, access, &mut out)?;
+        Ok(out)
+    }
 
-        // A single read is limited by the byte vector and the 4 GiB cap.
+    /// Before allocating a whole-dataset buffer, check that contiguous
+    /// storage actually holds that many bytes inside the file, so a tiny
+    /// file declaring a huge element size fails without the allocation.
+    pub(super) fn ensure_contiguous_storage_in_file(
+        &self,
+        info: &DatasetInfo,
+        total_bytes: usize,
+    ) -> Result<()> {
+        if info.layout.layout_class != LayoutClass::Contiguous {
+            return Ok(());
+        }
+        let Some(addr) = info.layout.contiguous_addr else {
+            return Ok(());
+        };
+        if crate::io::reader::is_undef_addr(addr) {
+            return Ok(());
+        }
+        let total = u64_from_usize(total_bytes, "contiguous dataset size")?;
+        if info.layout.contiguous_size.is_some_and(|size| size < total) {
+            return Err(Error::InvalidFormat(format!(
+                "contiguous dataset data size is smaller than expected {total_bytes}"
+            )));
+        }
+        self.inner
+            .lock()
+            .reader
+            .ensure_range_in_file(addr, total, "contiguous dataset data")
+    }
+
+    /// Allocate a whole-dataset read buffer. A single read is limited by
+    /// the byte vector and a 4 GiB cap (every whole-dataset path comes
+    /// through here, including fill-value and string reads).
+    pub(super) fn allocate_raw_read_buffer(total_bytes: usize) -> Result<Vec<u8>> {
         const MAX_READ_BYTES: usize = if usize::BITS <= 32 {
             isize::MAX as usize
         } else {
@@ -64,13 +101,6 @@ impl Dataset {
                 "dataset too large for single read: {total_bytes} bytes (max {MAX_READ_BYTES})"
             )));
         }
-
-        let mut out = Self::allocate_raw_read_buffer(total_bytes)?;
-        self.read_raw_into_with_info(&info, access, &mut out)?;
-        Ok(out)
-    }
-
-    pub(super) fn allocate_raw_read_buffer(total_bytes: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.try_reserve_exact(total_bytes).map_err(|err| {
             Error::InvalidFormat(format!("raw dataset buffer allocation failed: {err}"))

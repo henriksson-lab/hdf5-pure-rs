@@ -219,7 +219,7 @@ pub fn can_apply_nbit(client_data: &[u32]) -> Result<()> {
         return Err(Error::InvalidFormat("nbit datatype size is zero".into()));
     }
     let mut pidx = 4usize;
-    validate_nbit_type(client_data, &mut pidx, client_data[3])?;
+    validate_nbit_type(client_data, &mut pidx, client_data[3], 0)?;
     if pidx != client_data.len() {
         return Err(Error::InvalidFormat(
             "nbit unused trailing parameters".into(),
@@ -235,7 +235,7 @@ pub fn set_parms_compound(client_data: &[u32]) -> Result<usize> {
         ));
     }
     let mut pidx = 4usize;
-    validate_nbit_compound(client_data, &mut pidx)
+    validate_nbit_compound(client_data, &mut pidx, 0)
 }
 
 pub fn set_local_nbit(client_data: &[u32]) -> Result<()> {
@@ -723,7 +723,18 @@ fn validate_atomic(parms: AtomicParms) -> Result<()> {
     Ok(())
 }
 
-fn validate_nbit_type(parms: &[u32], pidx: &mut usize, class: u32) -> Result<usize> {
+/// Datatype nesting limit for nbit parameters. The parameter list is
+/// file data, and decompression recurses once per nested array/compound
+/// level, so bound it here (validation always precedes decompression);
+/// the datatype decoder allows the same depth.
+const MAX_NBIT_NESTING: usize = 64;
+
+fn validate_nbit_type(parms: &[u32], pidx: &mut usize, class: u32, depth: usize) -> Result<usize> {
+    if depth > MAX_NBIT_NESTING {
+        return Err(Error::InvalidFormat(
+            "nbit datatype parameters nest too deeply".into(),
+        ));
+    }
     match class {
         NBIT_ATOMIC => {
             let size = take_usize(parms, pidx, "nbit atomic size")?;
@@ -743,7 +754,7 @@ fn validate_nbit_type(parms: &[u32], pidx: &mut usize, class: u32) -> Result<usi
                 ));
             }
             let begin = *pidx;
-            let base_size = validate_nbit_type(parms, pidx, base_class)?;
+            let base_size = validate_nbit_type(parms, pidx, base_class, depth + 1)?;
             if base_size == 0 || total_size % base_size != 0 {
                 return Err(Error::InvalidFormat(
                     "nbit array element size is not a multiple of base size".into(),
@@ -752,7 +763,7 @@ fn validate_nbit_type(parms: &[u32], pidx: &mut usize, class: u32) -> Result<usi
             *pidx = (*pidx).max(begin);
             Ok(total_size)
         }
-        NBIT_COMPOUND => validate_nbit_compound(parms, pidx),
+        NBIT_COMPOUND => validate_nbit_compound(parms, pidx, depth),
         NBIT_NOOPTYPE => take_usize(parms, pidx, "nbit noop size"),
         other => Err(Error::InvalidFormat(format!(
             "invalid nbit datatype class {other}"
@@ -760,13 +771,13 @@ fn validate_nbit_type(parms: &[u32], pidx: &mut usize, class: u32) -> Result<usi
     }
 }
 
-fn validate_nbit_compound(parms: &[u32], pidx: &mut usize) -> Result<usize> {
+fn validate_nbit_compound(parms: &[u32], pidx: &mut usize, depth: usize) -> Result<usize> {
     let size = take_usize(parms, pidx, "nbit compound size")?;
     let nmembers = take_usize(parms, pidx, "nbit compound member count")?;
     for _ in 0..nmembers {
         let member_offset = take_usize(parms, pidx, "nbit compound member offset")?;
         let member_class = take(parms, pidx)?;
-        let member_size = validate_nbit_type(parms, pidx, member_class)?;
+        let member_size = validate_nbit_type(parms, pidx, member_class, depth + 1)?;
         let member_end = member_offset
             .checked_add(member_size)
             .ok_or_else(|| Error::InvalidFormat("nbit compound member bounds overflow".into()))?;
@@ -910,6 +921,20 @@ impl<'a> BitWriter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_array_parameters_are_rejected() {
+        // ARRAY(total 4) of ARRAY of ... of ATOMIC(4 bytes, LE, 32 bits).
+        let depth = 10_000;
+        let mut parms = vec![0, 0, 1, NBIT_ARRAY];
+        for _ in 0..depth {
+            parms.extend_from_slice(&[4, NBIT_ARRAY]);
+        }
+        parms.extend_from_slice(&[4, NBIT_ATOMIC, 4, NBIT_ORDER_LE, 32, 0]);
+        parms[0] = parms.len() as u32;
+        let err = decompress_into(&[0; 4], &parms, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("nest too deeply"), "{err}");
+    }
 
     fn atomic_params(precision: u32, offset: u32) -> Vec<u32> {
         vec![8, 0, 1, NBIT_ATOMIC, 2, NBIT_ORDER_LE, precision, offset]

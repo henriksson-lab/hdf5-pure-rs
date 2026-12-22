@@ -373,6 +373,15 @@ fn apply_filter_reverse<'a>(
     check_declared_filter_output(filter, expected_len)?;
     match filter.id {
         FILTER_DEFLATE => {
+            // Reject impossible declared sizes before allocating them.
+            if let Some(declared) = deflate_exact_len.or(expected_len) {
+                if declared > deflate::max_decompressed_len(bytes.len()) {
+                    return Err(Error::InvalidFormat(format!(
+                        "deflate stream of {} bytes cannot decode to {declared} bytes",
+                        bytes.len()
+                    )));
+                }
+            }
             let mut out = Vec::new();
             if let Some(expected_len) = deflate_exact_len {
                 resize_zeroed_checked(
@@ -380,7 +389,7 @@ fn apply_filter_reverse<'a>(
                     expected_len,
                     "deflate decompression output allocation",
                 )?;
-                deflate::decompress_exact_into(bytes, &mut out)?;
+                deflate::decompress_exact_in_place(bytes, &mut out)?;
             } else {
                 match expected_len {
                     Some(expected_len) => deflate::decompress_bounded_into(
@@ -836,9 +845,10 @@ mod tests {
             usize::MAX,
         )
         .unwrap_err();
+        // Rejected before any allocation: 12 compressed bytes can't expand
+        // to usize::MAX.
         assert!(
-            err.to_string()
-                .contains("deflate decompression output allocation failed"),
+            err.to_string().contains("cannot decode to"),
             "unexpected error: {err}"
         );
     }

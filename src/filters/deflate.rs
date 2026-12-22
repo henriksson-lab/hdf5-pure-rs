@@ -73,13 +73,49 @@ pub(crate) fn decompress_bounded_into(
     Ok(())
 }
 
+/// Most output a zlib stream of `compressed_len` bytes can produce: deflate
+/// expands at most about 1032:1, plus slack for the zlib header and
+/// trailer. Lets callers reject a declared size before allocating it.
+pub(crate) fn max_decompressed_len(compressed_len: usize) -> usize {
+    compressed_len.saturating_mul(1032).saturating_add(64)
+}
+
 /// Decompress deflate (zlib) compressed data into the provided output buffer
-/// and require the decoded size to match exactly.
+/// and require the decoded size to match exactly. `out` is left unchanged
+/// on error.
 pub fn decompress_exact_into(data: &[u8], out: &mut [u8]) -> Result<()> {
-    let mut decoded = vec![0; out.len()];
+    if out.len() > max_decompressed_len(data.len()) {
+        return Err(Error::InvalidFormat(format!(
+            "deflate stream of {} bytes cannot decode to {} bytes",
+            data.len(),
+            out.len()
+        )));
+    }
+    let mut decoded = Vec::new();
+    decoded.try_reserve_exact(out.len()).map_err(|err| {
+        Error::InvalidFormat(format!(
+            "deflate decompression output allocation failed: {err}"
+        ))
+    })?;
+    decoded.resize(out.len(), 0);
+    decompress_exact_in_place(data, &mut decoded)?;
+    out.copy_from_slice(&decoded);
+    Ok(())
+}
+
+/// Like [`decompress_exact_into`] but decodes straight into `out` (no
+/// second buffer); on error its contents are unspecified.
+pub(crate) fn decompress_exact_in_place(data: &[u8], out: &mut [u8]) -> Result<()> {
+    if out.len() > max_decompressed_len(data.len()) {
+        return Err(Error::InvalidFormat(format!(
+            "deflate stream of {} bytes cannot decode to {} bytes",
+            data.len(),
+            out.len()
+        )));
+    }
     let mut decoder = Decompress::new(true);
     let status = decoder
-        .decompress(data, &mut decoded, FlushDecompress::Finish)
+        .decompress(data, out, FlushDecompress::Finish)
         .map_err(|e| Error::InvalidFormat(format!("deflate decompression failed: {e}")))?;
 
     if status != Status::StreamEnd {
@@ -104,7 +140,6 @@ pub fn decompress_exact_into(data: &[u8], out: &mut [u8]) -> Result<()> {
             "deflate decompression left trailing input bytes".into(),
         ));
     }
-    out.copy_from_slice(&decoded);
     Ok(())
 }
 

@@ -923,13 +923,14 @@ impl Group {
 
         let mut cache = FractalHeapManagedObjectCache::new();
         for heap_id in &heap_ids {
-            let link_data =
-                heap.read_managed_object_cached(&mut self.inner.lock().reader, heap_id, &mut cache);
-            if let Ok(link_data) = link_data {
-                if let Ok(link) = LinkMessage::decode(&link_data, sizeof_addr) {
-                    visitor(link)?;
-                }
-            }
+            // An unreadable link fails the iteration (as in libhdf5) rather
+            // than silently shrinking the group.
+            let link_data = heap.read_managed_object_cached(
+                &mut self.inner.lock().reader,
+                heap_id,
+                &mut cache,
+            )?;
+            visitor(LinkMessage::decode(&link_data, sizeof_addr)?)?;
         }
 
         Ok(())
@@ -985,12 +986,10 @@ impl Group {
 
         let mut cache = FractalHeapManagedObjectCache::new();
         for heap_id in &heap_ids {
-            if let Ok(link_data) = heap.read_managed_object_cached(reader, heap_id, &mut cache) {
-                if let Ok(link) = LinkMessage::decode(&link_data, sizeof_addr) {
-                    if link.name == name {
-                        return Ok(Some(link));
-                    }
-                }
+            let link_data = heap.read_managed_object_cached(reader, heap_id, &mut cache)?;
+            let link = LinkMessage::decode(&link_data, sizeof_addr)?;
+            if link.name == name {
+                return Ok(Some(link));
             }
         }
 

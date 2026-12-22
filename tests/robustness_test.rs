@@ -2662,11 +2662,14 @@ const DIRECT_BLOCK_PREFIX_LEN: usize = 4 + 1 + 8 + 4;
 
 /// Unfiltered image of a direct block holding `payload` right after the
 /// prefix, as libhdf5 lays it out before applying the heap's filters.
+/// A whole root direct block (start_block_size bytes): libhdf5 requires a
+/// filtered block to decode to exactly the block size.
 fn direct_block_with_payload(heap: &FractalHeapHeader, payload: &[u8]) -> Vec<u8> {
     let mut block = b"FHDB\0".to_vec();
     block.extend_from_slice(&heap.heap_addr.to_le_bytes());
     block.extend_from_slice(&0u32.to_le_bytes());
     block.extend_from_slice(payload);
+    block.resize(block.len().max(heap.start_block_size as usize), 0);
     block
 }
 

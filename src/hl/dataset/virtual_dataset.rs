@@ -408,6 +408,38 @@ impl VirtualSourceCache {
     }
 }
 
+/// Nesting limit for virtual datasets whose sources are themselves
+/// virtual. A VDS that maps (directly or through others) to itself would
+/// otherwise recurse until the stack overflows; libhdf5 crashes there.
+const MAX_VIRTUAL_NESTING: usize = 32;
+
+thread_local! {
+    static VIRTUAL_READ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard counting nested virtual-dataset reads on this thread.
+struct VirtualReadDepth;
+
+impl VirtualReadDepth {
+    fn enter() -> Result<Self> {
+        VIRTUAL_READ_DEPTH.with(|depth| {
+            if depth.get() >= MAX_VIRTUAL_NESTING {
+                return Err(Error::InvalidFormat(
+                    "virtual dataset sources nest too deeply (self-referencing mapping?)".into(),
+                ));
+            }
+            depth.set(depth.get() + 1);
+            Ok(VirtualReadDepth)
+        })
+    }
+}
+
+impl Drop for VirtualReadDepth {
+    fn drop(&mut self) {
+        VIRTUAL_READ_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 fn virtual_source_outside_extent(dataset_name: &str) -> Error {
     Error::InvalidFormat(format!(
         "virtual dataset mapping selects elements outside the extent of source dataset '{dataset_name}'"
@@ -801,6 +833,7 @@ impl Dataset {
         info: &DatasetInfo,
         access: &DatasetAccess,
     ) -> Result<Vec<u8>> {
+        let _depth = VirtualReadDepth::enter()?;
         let mappings = Self::decode_virtual_mappings(heap_data, sizeof_size)?;
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
 
@@ -842,6 +875,7 @@ impl Dataset {
         stored_extent: Option<&[u64]>,
         output: &mut [u8],
     ) -> Result<()> {
+        let _depth = VirtualReadDepth::enter()?;
         let mappings = Self::decode_virtual_mappings(heap_data, sizeof_size)?;
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
 
@@ -894,6 +928,7 @@ impl Dataset {
         count: usize,
         access: &DatasetAccess,
     ) -> Result<Vec<u8>> {
+        let _depth = VirtualReadDepth::enter()?;
         self.read_virtual_dataset_points(
             info,
             SelectedVirtualExtent::Resolved(shape),
@@ -908,6 +943,7 @@ impl Dataset {
         info: &DatasetInfo,
         access: &DatasetAccess,
     ) -> Result<Vec<u8>> {
+        let _depth = VirtualReadDepth::enter()?;
         let projection = self.virtual_projection(info, access)?;
         let count = Self::dataspace_element_count(info.dataspace.space_type, &projection.resolved)?;
         if count == 0 {
@@ -923,6 +959,7 @@ impl Dataset {
         access: &DatasetAccess,
         first_only: bool,
     ) -> Result<Vec<String>> {
+        let _depth = VirtualReadDepth::enter()?;
         let projection = self.virtual_projection(info, access)?;
         let shape = projection.resolved.clone();
         let count = Self::dataspace_element_count(info.dataspace.space_type, &shape)?;
@@ -1099,6 +1136,7 @@ impl Dataset {
         field: &CompoundFieldView<'_>,
         access: &DatasetAccess,
     ) -> Result<Vec<H5Value>> {
+        let _depth = VirtualReadDepth::enter()?;
         let projection = self.virtual_projection(info, access)?;
         let shape = projection.resolved.clone();
         let count = Self::dataspace_element_count(info.dataspace.space_type, &shape)?;

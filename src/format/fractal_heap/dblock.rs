@@ -83,11 +83,14 @@ impl FractalHeapHeader {
             })?;
             let object_len = range.len();
             let mut decoded = Vec::new();
-            crate::filters::apply_pipeline_reverse_with_mask_into(
+            // The decoded block must be exactly block_size bytes; bounding
+            // the decoder by it stops decompression bombs.
+            crate::filters::apply_pipeline_reverse_with_mask_expected_into(
                 &filtered,
                 pipeline,
                 1,
                 filter_mask,
+                heap_object_len(block_size, "fractal heap direct block size")?,
                 &mut decoded,
             )?;
             self.validate_direct_block_image(&mut decoded)?;
@@ -208,11 +211,14 @@ impl FractalHeapHeader {
                         Error::InvalidFormat("filtered fractal heap missing filter pipeline".into())
                     })?;
                     let mut data = Vec::new();
-                    crate::filters::apply_pipeline_reverse_with_mask_into(
+                    // The decoded block must be exactly block_size bytes; bounding
+                    // the decoder by it stops decompression bombs.
+                    crate::filters::apply_pipeline_reverse_with_mask_expected_into(
                         &filtered,
                         pipeline,
                         1,
                         filter_mask,
+                        heap_object_len(block_size, "fractal heap direct block size")?,
                         &mut data,
                     )?;
                     self.validate_direct_block_image(&mut data)?;
