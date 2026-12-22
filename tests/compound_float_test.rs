@@ -99,10 +99,9 @@ with h5py.File(sys.argv[1], "r") as f:
         dataset.read_field_raw("custom32").unwrap(),
         [2.0f32, -4.0, 7.0].map(f32::to_le_bytes)
     );
-    assert_eq!(
-        dataset.read_field::<u32>("custom32").unwrap(),
-        [2.0f32, -4.0, 7.0].map(f32::to_bits)
-    );
+    // Converted like Dataset::read (truncate, clamp negatives to 0), not
+    // the raw bits reinterpreted.
+    assert_eq!(dataset.read_field::<u32>("custom32").unwrap(), [1, 0, 3]);
     assert_eq!(
         dataset.read_field_raw("custom64").unwrap(),
         [4.0f64, -8.0, 14.0].map(f64::to_be_bytes)

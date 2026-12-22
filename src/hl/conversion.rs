@@ -545,7 +545,9 @@ pub(crate) fn convert_between_datatypes_into(
         Error::InvalidFormat("destination datatype size does not fit in usize".into())
     })?;
     if source.class == DatatypeClass::Enum && destination.class == DatatypeClass::Enum {
-        return convert_enum_bytes_into(bytes, source, destination, src_size, dst_size, false, out);
+        // Same rule as top-level enum reads: definitions may differ as long
+        // as no element holds a member the destination lacks.
+        return convert_enum_bytes_into(bytes, source, destination, src_size, dst_size, true, out);
     }
     if is_integer_like_class(source.class) {
         if is_integer_like_class(destination.class) {

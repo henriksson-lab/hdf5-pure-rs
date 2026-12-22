@@ -99,10 +99,19 @@ fn test_compound_read_field_wrong_size() {
     let f = File::open("tests/data/compound.h5").unwrap();
     let ds = f.dataset("points").unwrap();
 
-    // Try to read f64 field as i32 (wrong size)
+    // A different-size numeric type converts like Dataset::read; a buffer
+    // of the wrong length is an error.
     let mut values = [0i32; 3];
-    let result = ds.read_field_into("x", &mut values);
-    assert!(result.is_err());
+    ds.read_field_into("x", &mut values).unwrap();
+    let converted: Vec<i32> = ds
+        .read_field::<f64>("x")
+        .unwrap()
+        .iter()
+        .map(|&x| x as i32)
+        .collect();
+    assert_eq!(values.to_vec(), converted);
+    let mut short = [0i32; 2];
+    assert!(ds.read_field_into("x", &mut short).is_err());
 }
 
 #[test]
@@ -110,9 +119,9 @@ fn test_compound_read_field_into_preserves_output_on_error() {
     let f = File::open("tests/data/compound.h5").unwrap();
     let ds = f.dataset("points").unwrap();
 
-    let mut wrong_type = [-1i32; 3];
-    assert!(ds.read_field_into("x", &mut wrong_type).is_err());
-    assert_eq!(wrong_type, [-1, -1, -1]);
+    let mut wrong_len = [-1i32; 2];
+    assert!(ds.read_field_into("x", &mut wrong_len).is_err());
+    assert_eq!(wrong_len, [-1, -1]);
 
     let mut missing = [-2i32; 3];
     assert!(ds.read_field_into("missing", &mut missing).is_err());

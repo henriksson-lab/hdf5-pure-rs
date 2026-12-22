@@ -103,3 +103,32 @@ fn copying_points_stops_when_the_buffer_is_full() {
     assert_eq!(out, [0, 1, 2]);
     assert!(Selection::All.select_valid(&[u64::MAX, u64::MAX]));
 }
+
+#[test]
+fn datatype_message_version_5_is_read() {
+    // Written with libver bounds LATEST by libhdf5 2.4.0.
+    let file = open("audit2_values_v5.h5").unwrap();
+    assert_eq!(file.dataset("enum").unwrap().read::<i8>().unwrap(), [1, 0]);
+    assert_eq!(file.dataset("int").unwrap().read::<i32>().unwrap(), [5, 6]);
+}
+
+#[test]
+fn new_style_references_do_not_hide_sibling_fields() {
+    let file = open("audit2_values_c.h5").unwrap();
+    let values = file
+        .dataset("cmp_newref")
+        .unwrap()
+        .read_field::<i32>("i")
+        .unwrap();
+    assert_eq!(values, [1, 2]);
+}
+
+#[test]
+fn region_references_keep_their_identity_in_values() {
+    use hdf5_pure_rust::H5Value;
+    let file = open("audit2_values_r4.h5").unwrap();
+    let refs = file.dataset("c").unwrap().read_field_values("rr").unwrap();
+    assert_eq!(refs.len(), 2);
+    assert!(matches!(refs[0], H5Value::Raw(_)), "{:?}", refs[0]);
+    assert_ne!(refs[0], refs[1], "distinct region references must differ");
+}

@@ -1626,14 +1626,10 @@ pub(crate) fn visit_decoded_attributes(
     mut visitor: impl FnMut(AttributeMessage, Option<u64>) -> Result<()>,
 ) -> Result<()> {
     visit_encoded_attributes(inner, addr, |raw, order| {
-        let attr = decode_attribute_in_file(&mut inner.lock().reader, raw);
-        match attr {
-            Ok(attr) => visitor(attr, order),
-            Err(err) => {
-                eprintln!("Warning: failed to decode attribute: {err}");
-                Ok(())
-            }
-        }
+        // A corrupt attribute fails the iteration (as H5Aiterate does)
+        // instead of silently disappearing from the list.
+        let attr = decode_attribute_in_file(&mut inner.lock().reader, raw)?;
+        visitor(attr, order)
     })
 }
 
@@ -1649,11 +1645,8 @@ fn visit_encoded_attributes(
     };
     for msg in &header.messages {
         if msg.msg_type == MSG_ATTRIBUTE {
-            let raw = compact_attribute_payload(&mut inner.lock().reader, msg);
-            match raw {
-                Ok(raw) => visitor(&raw, msg.creation_index.map(u64::from))?,
-                Err(err) => eprintln!("Warning: failed to read attribute: {err}"),
-            }
+            let raw = compact_attribute_payload(&mut inner.lock().reader, msg)?;
+            visitor(&raw, msg.creation_index.map(u64::from))?;
         }
     }
 
@@ -1851,10 +1844,9 @@ where
                     return decode_attribute_in_file(reader, &attr_data)
                         .map(|attr_msg| Some((attr_msg, heap_ref.creation_order)));
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Warning: failed to decode dense attribute: {e}");
-                }
+                // Lookup by name: an entry whose name can't be decoded can't
+                // be the match; skip it.
+                Ok(_) | Err(_) => {}
             }
         }
     }
@@ -1888,10 +1880,9 @@ where
         if let Ok(attr_data) = attr_data {
             match attribute_message_name(&attr_data) {
                 Ok(attr_name) if attr_name == name => return Ok(true),
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Warning: failed to decode dense attribute: {e}");
-                }
+                // Lookup by name: an entry whose name can't be decoded can't
+                // be the match; skip it.
+                Ok(_) | Err(_) => {}
             }
         }
     }
@@ -1939,13 +1930,7 @@ pub(crate) fn visit_attribute_names<F>(
 where
     F: FnMut(&str) -> Result<()>,
 {
-    visit_encoded_attributes(inner, addr, |raw, _| match attribute_message_name(raw) {
-        Ok(name) => visitor(name),
-        Err(err) => {
-            eprintln!("Warning: failed to decode attribute name: {err}");
-            Ok(())
-        }
-    })
+    visit_encoded_attributes(inner, addr, |raw, _| visitor(attribute_message_name(raw)?))
 }
 
 /// Get attribute names from an object header.
@@ -1973,19 +1958,14 @@ pub(crate) fn attr_exists(
 
     for msg in &oh.messages {
         if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            let raw = match compact_attribute_payload(&mut guard.reader, msg) {
-                Ok(raw) => raw,
-                Err(err) => {
-                    eprintln!("Warning: failed to read attribute: {err}");
-                    continue;
-                }
+            let Ok(raw) = compact_attribute_payload(&mut guard.reader, msg) else {
+                continue;
             };
             match attribute_message_name(&raw) {
                 Ok(attr_name) if attr_name == name => return Ok(true),
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Warning: failed to decode attribute: {e}");
-                }
+                // Lookup by name: an entry whose name can't be decoded can't
+                // be the match; skip it.
+                Ok(_) | Err(_) => {}
             }
         }
     }
@@ -2016,12 +1996,8 @@ pub(crate) fn get_attr(
 
     for msg in &oh.messages {
         if msg.msg_type == object_header::MSG_ATTRIBUTE {
-            let raw = match compact_attribute_payload(&mut guard.reader, msg) {
-                Ok(raw) => raw,
-                Err(err) => {
-                    eprintln!("Warning: failed to read attribute: {err}");
-                    continue;
-                }
+            let Ok(raw) = compact_attribute_payload(&mut guard.reader, msg) else {
+                continue;
             };
             match attribute_message_name(&raw) {
                 Ok(attr_name) if attr_name == name => {
@@ -2030,10 +2006,9 @@ pub(crate) fn get_attr(
                     drop(guard);
                     return Ok(Attribute::from_message(attr_msg, creation_order, inner));
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Warning: failed to decode attribute: {e}");
-                }
+                // Lookup by name: an entry whose name can't be decoded can't
+                // be the match; skip it.
+                Ok(_) | Err(_) => {}
             }
         }
     }

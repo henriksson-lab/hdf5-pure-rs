@@ -440,6 +440,17 @@ fn verify_compact_or_padded_node_image<R: Read + Seek>(
             if compact_len >= node_size {
                 return Err(compact_err);
             }
+            // node_size comes from the header; the padding must exist in the
+            // file before a buffer that large is allocated.
+            let remaining = u64::try_from(node_size - compact_len)
+                .map_err(|_| Error::InvalidFormat(format!("{context} node size overflow")))?;
+            let position = reader.position()?;
+            if reader
+                .ensure_range_in_file(position, remaining, context)
+                .is_err()
+            {
+                return Err(compact_err);
+            }
             image.resize(node_size, 0);
             if reader.read_bytes_into(&mut image[compact_len..]).is_err() {
                 return Err(compact_err);

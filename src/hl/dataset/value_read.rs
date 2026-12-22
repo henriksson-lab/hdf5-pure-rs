@@ -4,7 +4,6 @@ use crate::error::{Error, Result};
 use crate::format::messages::data_layout::LayoutClass;
 use crate::format::messages::datatype::{CompoundFieldView, DatatypeClass, DatatypeMessage};
 use crate::hl::conversion::{read_integer_bits, IntegerValue, ReadConversion};
-use crate::hl::types::PrimitiveType;
 use crate::hl::value::{vlen_string_address_width, H5Value};
 use crate::io::reader::HdfReader;
 
@@ -275,17 +274,6 @@ impl Dataset {
         F: FnMut(T) -> Result<()>,
     {
         self.with_compound_field(field_name, |info, field| {
-            let enum_target =
-                field.class == DatatypeClass::Enum && T::enum_base_type().is_some();
-            if field.size != T::type_size() && !enum_target {
-                return Err(Error::InvalidFormat(format!(
-                    "field '{}' has size {} but requested type has size {}",
-                    field_name,
-                    field.size,
-                    T::type_size()
-                )));
-            }
-
             let record_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
             if record_size == 0 {
                 return Err(Error::InvalidFormat("zero-sized compound record".into()));
@@ -298,73 +286,13 @@ impl Dataset {
                 )));
             }
 
-            let mut raw = self.read_value_raw_with_info(info, &DatasetAccess::new())?;
-            let elem_size = field.size;
-            let packed_integer = elem_size <= size_of::<u128>()
-                && matches!(
-                    field.class,
-                    DatatypeClass::FixedPoint | DatatypeClass::BitField
-                )
-                && (field
-                    .datatype
-                    .bit_offset()
-                    .is_some_and(|offset| offset != 0)
-                    || field
-                        .datatype
-                        .precision()
-                        .is_some_and(|precision| usize::from(precision) != elem_size * 8));
-            let field_conversion = if matches!(field.class, DatatypeClass::Array | DatatypeClass::Compound)
-                || enum_target
-                || (field.class == DatatypeClass::Enum && T::primitive_type().is_some())
-            {
-                Some(ReadConversion::for_dataset::<T>(&field.datatype)?)
-            } else if field.class == DatatypeClass::FloatingPoint
-                && matches!(elem_size, 4 | 8)
-                && matches!(T::primitive_type(), Some(PrimitiveType::Float { size }) if size == elem_size)
-            {
-                let conversion = ReadConversion::for_dataset::<T>(&field.datatype)?;
-                (!conversion.is_same_size_bytes()).then_some(conversion)
-            } else {
-                None
-            };
-            if !packed_integer && field_conversion.is_none() {
-                maybe_byte_swap_field_view(&mut raw, record_size, &field)?;
-            }
-
+            // Convert each value exactly as Dataset::read does: a raw copy
+            // of a same-size field reinterpreted the bits (an i32 field read
+            // as f32, a float as i64, a string as an integer).
+            let conversion = ReadConversion::for_dataset::<T>(&field.datatype)?;
+            let raw = self.read_value_raw_with_info(info, &DatasetAccess::new())?;
             for record in raw.chunks_exact(record_size) {
-                let bytes = &record[field.byte_offset..field_end];
-                if let Some(conversion) = &field_conversion {
-                    f(conversion.bytes_to_scalar_from_slice(bytes)?)?;
-                    continue;
-                }
-                let native;
-                let bytes = if packed_integer {
-                    // Keep the existing same-size typed-field contract. Sign
-                    // extend a packed signed value before exposing native bytes.
-                    native = match read_integer_bits(bytes, &field.datatype)? {
-                        IntegerValue::Signed(value) => (value as u128).to_ne_bytes(),
-                        IntegerValue::Unsigned(value) => value.to_ne_bytes(),
-                    };
-                    if cfg!(target_endian = "little") {
-                        &native[..elem_size]
-                    } else {
-                        &native[native.len() - elem_size..]
-                    }
-                } else {
-                    bytes
-                };
-                T::validate_bytes(bytes)?;
-                // Copy to aligned buffer
-                let val = unsafe {
-                    let mut v = std::mem::MaybeUninit::<T>::uninit();
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        v.as_mut_ptr() as *mut u8,
-                        elem_size,
-                    );
-                    v.assume_init()
-                };
-                f(val)?;
+                f(conversion.bytes_to_scalar_from_slice(&record[field.byte_offset..field_end])?)?;
             }
             Ok(())
         })
@@ -653,6 +581,13 @@ impl Dataset {
                     heap_cache,
                 )
             }
+            // Only an old-style object reference (type 0) is an object
+            // address. Region references (collection address + index) and
+            // the 1.12+ encodings would lose their identity as an address,
+            // so they are returned as raw bytes.
+            DatatypeClass::Reference if dtype.class_bits[0] & 0x0f != 0 => {
+                Ok(H5Value::Raw(bytes.to_vec()))
+            }
             DatatypeClass::Reference => {
                 let n = bytes.len().min(sizeof_addr).min(8);
                 let mut addr = 0u64;
@@ -786,48 +721,6 @@ fn uses_global_heap(datatype: &DatatypeMessage) -> Result<bool> {
         }
         _ => Ok(false),
     }
-}
-
-/// Byte-swap a specific compound field in the raw data buffer.
-fn maybe_byte_swap_field_view(
-    data: &mut [u8],
-    record_size: usize,
-    field: &CompoundFieldView<'_>,
-) -> Result<()> {
-    use crate::format::messages::datatype::{ByteOrder, DatatypeClass};
-
-    if field.size <= 1 {
-        return Ok(());
-    }
-
-    match field.class {
-        DatatypeClass::FixedPoint | DatatypeClass::FloatingPoint | DatatypeClass::BitField => {}
-        _ => return Ok(()),
-    }
-
-    let need_swap = match field.byte_order {
-        Some(ByteOrder::BigEndian) => cfg!(target_endian = "little"),
-        Some(ByteOrder::LittleEndian) => cfg!(target_endian = "big"),
-        None => false,
-    };
-
-    if !need_swap {
-        return Ok(());
-    }
-
-    let field_end = compound_field_end(field.byte_offset, field.size)?;
-    if record_size == 0 || field_end > record_size {
-        return Err(Error::InvalidFormat(format!(
-            "compound field '{}' exceeds record bounds",
-            field.name
-        )));
-    }
-
-    for record in data.chunks_exact_mut(record_size) {
-        record[field.byte_offset..field_end].reverse();
-    }
-
-    Ok(())
 }
 
 fn compound_field_end(offset: usize, size: usize) -> Result<usize> {

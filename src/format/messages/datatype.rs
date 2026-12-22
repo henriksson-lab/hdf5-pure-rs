@@ -144,7 +144,7 @@ pub struct DatatypeMessage {
 
 const MAX_DATATYPE_ARRAY_DIMS: usize = 32;
 const MAX_DATATYPE_MEMBERS: usize = 4096;
-pub(crate) const DATATYPE_MESSAGE_VERSION_LATEST: u8 = 4;
+pub(crate) const DATATYPE_MESSAGE_VERSION_LATEST: u8 = 5;
 
 impl DatatypeMessage {
     /// Decode the raw disk form of a Datatype (type 0x0003) message into an
@@ -1537,8 +1537,10 @@ fn validate_opaque_properties(class_bits: [u8; 3], properties: &[u8]) -> Result<
 /// Reject reference datatypes whose reference type (low nibble of
 /// `class_bits[0]`) is neither object (0) nor region (1).
 fn validate_reference_properties(class_bits: [u8; 3]) -> Result<()> {
+    // H5R_OBJECT1 (0), H5R_DATASET_REGION1 (1), and the 1.12+ types
+    // H5R_OBJECT2 (2), H5R_DATASET_REGION2 (3) and H5R_ATTR (4).
     let reference_type = class_bits[0] & 0x0f;
-    if reference_type > 1 {
+    if reference_type > 4 {
         return Err(Error::InvalidFormat(format!(
             "reference datatype type {reference_type} is invalid"
         )));

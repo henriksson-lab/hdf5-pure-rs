@@ -1189,11 +1189,12 @@ fn test_datatype_rejects_truncated_fixed_size_properties() {
 
 #[test]
 fn test_message_decoders_reject_invalid_versions_and_classes_as_format_errors() {
-    let datatype_v5 = vec![0x50, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0];
+    // Version 5 (libhdf5 2.x) is valid; version 6 is beyond the latest.
+    let datatype_v6 = vec![0x60, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0];
     let datatype_cases = [
         vec![0x00, 0, 0, 0, 1, 0, 0, 0, 0, 8, 0, 8],
         vec![0x10, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8],
-        datatype_v5.clone(),
+        datatype_v6.clone(),
         vec![0x1a, 1, 0, 0, 4, 0, 0, 0, 1, 4, 0, 0, 0],
         vec![0x19, 2, 0, 0, 8, 0, 0, 0, 1, 2, 3, 4],
     ];
@@ -1203,8 +1204,10 @@ fn test_message_decoders_reject_invalid_versions_and_classes_as_format_errors() 
         assert!(matches!(err, hdf5_pure_rust::Error::InvalidFormat(_)));
     }
 
-    let err = hdf5_pure_rust::engine::object_api::H5O__dtype_decode_helper(&datatype_v5)
-        .expect_err("datatype message v5 should be outside the supported libhdf5 bound");
+    DatatypeMessage::decode(&[0x50, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0])
+        .expect("datatype message v5 is written by libhdf5 2.x");
+    let err = hdf5_pure_rust::engine::object_api::H5O__dtype_decode_helper(&datatype_v6)
+        .expect_err("datatype message v6 should be outside the supported libhdf5 bound");
     assert!(matches!(err, hdf5_pure_rust::Error::InvalidFormat(_)));
 
     for err in [
@@ -1578,7 +1581,9 @@ fn test_string_datatype_preserves_unknown_padding_and_charset_like_libhdf5() {
 
 #[test]
 fn test_reference_datatype_rejects_invalid_reference_type() {
-    let invalid_ref_type = [0x17, 2, 0, 0, 8, 0, 0, 0];
+    // Types 2-4 are the 1.12+ reference types; 5 (H5R_MAXTYPE) is invalid.
+    DatatypeMessage::decode(&[0x47, 2, 0, 0, 8, 0, 0, 0]).expect("H5R_OBJECT2 is valid");
+    let invalid_ref_type = [0x47, 5, 0, 0, 8, 0, 0, 0];
     let err = DatatypeMessage::decode(&invalid_ref_type).unwrap_err();
     assert!(
         format!("{err}").contains("reference datatype type"),

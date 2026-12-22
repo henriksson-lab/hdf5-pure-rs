@@ -84,7 +84,8 @@ with h5py.File(path, "r") as f:
         [Same::Idle, Same::Active]
     );
     assert_eq!(data.read_field::<u16>("status").unwrap(), [0x1234, 0x4567]);
-    assert!(data.read_field::<u32>("status").is_err());
+    // Enum codes widen to a larger integer like a top-level read.
+    assert_eq!(data.read_field::<u32>("status").unwrap(), [0x1234, 0x4567]);
     assert_eq!(
         data.read_field_raw("status").unwrap(),
         [0x1234u16, 0x4567].map(u16::to_be_bytes)
