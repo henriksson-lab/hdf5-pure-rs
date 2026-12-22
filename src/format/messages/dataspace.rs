@@ -128,7 +128,8 @@ impl DataspaceMessage {
         Ok(())
     }
 
-    pub(crate) fn decode_with_size(data: &[u8], sizeof_size: u8) -> Result<Self> {
+    /// Decode with the file's length width (superblock "size of lengths").
+    pub fn decode_with_size(data: &[u8], sizeof_size: u8) -> Result<Self> {
         if data.len() < 4 {
             return Err(Error::InvalidFormat("dataspace message too short".into()));
         }

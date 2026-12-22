@@ -1252,11 +1252,11 @@ impl Attribute {
         conversion.bytes_to_scalar_from_slice(data)
     }
 
-    /// Read the attribute as a string (for fixed-length string attributes).
-    pub fn read_string(&self) -> String {
-        self.read_string_cow()
-            .map(Cow::into_owned)
-            .unwrap_or_default()
+    /// Read the attribute's first string element. Errors (a non-string
+    /// attribute, a broken heap reference) are returned rather than turned
+    /// into an empty string.
+    pub fn read_string(&self) -> Result<String> {
+        self.read_string_cow().map(Cow::into_owned)
     }
 
     /// Read the first string element, borrowing fixed-length string data when
@@ -1296,9 +1296,7 @@ impl Attribute {
             return Ok(Cow::Borrowed(""));
         };
         let padding = self.msg.datatype.string_padding().unwrap_or(1);
-        Ok(Cow::Borrowed(decode_fixed_string_slice_with_padding(
-            chunk, padding,
-        )?))
+        decode_fixed_string_slice_with_padding(chunk, padding)
     }
 
     /// Read the first string element into caller-provided storage.
@@ -1361,7 +1359,7 @@ impl Attribute {
 
         let padding = self.msg.datatype.string_padding().unwrap_or(1);
         for chunk in data.chunks_exact(elem_size) {
-            visitor(decode_fixed_string_slice_with_padding(chunk, padding)?)?;
+            visitor(&decode_fixed_string_slice_with_padding(chunk, padding)?)?;
         }
         Ok(())
     }
@@ -1420,10 +1418,7 @@ impl Attribute {
                     data.len()
                 ))
             })?;
-            visitor(decode_utf8_string_slice(
-                bytes,
-                "attribute vlen string payload",
-            )?)?;
+            visitor(&crate::hl::value::decode_vlen_string(bytes))?;
         }
         Ok(())
     }
@@ -1490,19 +1485,12 @@ fn read_u16_le_at(data: &[u8], pos: usize, context: &str) -> Result<u16> {
 
 #[cfg(test)]
 fn decode_fixed_string_with_padding(bytes: &[u8], padding: u8) -> Result<String> {
-    Ok(decode_fixed_string_slice_with_padding(bytes, padding)?.to_string())
+    Ok(decode_fixed_string_slice_with_padding(bytes, padding)?.into_owned())
 }
 
 /// Decode a fixed-length string element as a borrowed `str`.
-fn decode_fixed_string_slice_with_padding(bytes: &[u8], padding: u8) -> Result<&str> {
+fn decode_fixed_string_slice_with_padding(bytes: &[u8], padding: u8) -> Result<Cow<'_, str>> {
     crate::hl::value::decode_fixed_string(bytes, padding, "attribute fixed string payload")
-}
-
-/// Decode `bytes` as borrowed UTF-8 and trim trailing NUL bytes.
-fn decode_utf8_string_slice<'a>(bytes: &'a [u8], context: &str) -> Result<&'a str> {
-    Ok(std::str::from_utf8(bytes)
-        .map_err(|_| Error::InvalidFormat(format!("{context} is not UTF-8")))?
-        .trim_end_matches('\0'))
 }
 
 /// Borrow just the name field from an encoded attribute message.
@@ -2209,7 +2197,7 @@ mod tests {
     }
 
     #[test]
-    fn attribute_string_decoder_rejects_invalid_utf8() {
+    fn attribute_string_decoder_replaces_invalid_utf8() {
         assert_eq!(
             decode_fixed_string_with_padding(b"alpha\0tail", 1).unwrap(),
             "alpha"
@@ -2218,7 +2206,10 @@ mod tests {
             decode_fixed_string_with_padding(b"alpha   ", 2).unwrap(),
             "alpha"
         );
-        assert!(decode_fixed_string_with_padding(&[0xff, 0], 1).is_err());
+        assert_eq!(
+            decode_fixed_string_with_padding(&[0xff, 0], 1).unwrap(),
+            "\u{fffd}"
+        );
     }
 
     #[test]
@@ -2334,12 +2325,11 @@ mod tests {
             inner: None,
             object_id: None,
         };
-        let mut text = String::from("stale");
-        let err = invalid_string_attr
-            .read_string_into(&mut text)
-            .expect_err("invalid UTF-8 should fail");
-        assert!(err.to_string().contains("not UTF-8"));
-        assert_eq!(text, "stale");
+        // Bytes that aren't UTF-8 are replaced rather than failing the read.
+        assert_eq!(
+            invalid_string_attr.read_strings().unwrap(),
+            ["ok", "\u{fffd}"]
+        );
 
         let mut scalar = default_attribute_message("count", 42i32.to_le_bytes().to_vec()).unwrap();
         scalar.datatype.size = 4;

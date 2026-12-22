@@ -95,6 +95,7 @@ pub enum DatatypeClass {
     Enum,          // 8
     VarLen,        // 9
     Array,         // 10
+    Complex,       // 11 (libhdf5 2.x, datatype message version 5)
 }
 
 impl DatatypeClass {
@@ -113,6 +114,7 @@ impl DatatypeClass {
             8 => Ok(Self::Enum),
             9 => Ok(Self::VarLen),
             10 => Ok(Self::Array),
+            11 => Ok(Self::Complex),
             _ => Err(Error::InvalidFormat(format!(
                 "unknown datatype class {val}"
             ))),
@@ -239,6 +241,9 @@ impl DatatypeMessage {
                 return Err(Error::InvalidFormat(
                     "variable-length datatype has invalid class type".into(),
                 ));
+            }
+            DatatypeClass::Complex => {
+                validate_complex_properties(version, class_bits, size, properties_data)?;
             }
             // H5O__dtype_decode_helper: "invalid number of members: 0".
             DatatypeClass::Compound if class_bits[0] == 0 && class_bits[1] == 0 => {
@@ -1067,6 +1072,14 @@ impl DatatypeMessage {
     }
 
     /// Decode the base datatype for array datatypes.
+    /// Base floating-point type of a complex number datatype.
+    pub fn complex_base(&self) -> Result<DatatypeMessage> {
+        if self.class != DatatypeClass::Complex {
+            return Err(Error::InvalidFormat("not a complex datatype".into()));
+        }
+        DatatypeMessage::decode(&self.properties)
+    }
+
     pub fn array_base(&self) -> Result<DatatypeMessage> {
         let (_, p) = self.array_properties_layout()?;
         if p >= self.properties.len() {
@@ -1489,6 +1502,53 @@ impl Drop for DatatypeNestingGuard {
 /// `data`, dispatching to class-specific helpers for the variable-length
 /// classes (compound, enum, vlen, array, opaque). Mirrors the size half of
 /// libhdf5's `H5O__dtype_size` family.
+/// H5O__dtype_decode_helper for H5T_COMPLEX: only homogeneous, rectangular
+/// complex numbers exist (flag bit 0 set, form bits 1-2 zero, no other
+/// bits), they need datatype message version 5, and the base type is a
+/// floating-point type half the complex size.
+fn validate_complex_properties(
+    version: u8,
+    class_bits: [u8; 3],
+    size: u32,
+    properties: &[u8],
+) -> Result<()> {
+    if version < 5 {
+        return Err(Error::InvalidFormat(format!(
+            "complex datatype needs datatype message version 5, got {version}"
+        )));
+    }
+    let flags = class_bits[0];
+    if flags & 0x01 == 0 {
+        return Err(Error::Unsupported(
+            "heterogeneous complex number datatypes are unsupported".into(),
+        ));
+    }
+    if (flags >> 1) & 0x03 != 0 {
+        return Err(Error::Unsupported(
+            "only complex number datatypes in rectangular form are supported".into(),
+        ));
+    }
+    if flags >> 3 != 0 || class_bits[1] != 0 || class_bits[2] != 0 {
+        return Err(Error::InvalidFormat(
+            "invalid flag bits set for complex number datatype".into(),
+        ));
+    }
+    let base = DatatypeMessage::decode(properties)?;
+    if base.class != DatatypeClass::FloatingPoint {
+        return Err(Error::InvalidFormat(format!(
+            "complex number base datatype is {:?}, not floating point",
+            base.class
+        )));
+    }
+    if u64::from(base.size) * 2 != u64::from(size) {
+        return Err(Error::InvalidFormat(format!(
+            "complex datatype size {size} is not twice its base size {}",
+            base.size
+        )));
+    }
+    Ok(())
+}
+
 fn datatype_encoded_len(data: &[u8]) -> Result<usize> {
     let _depth = DatatypeNestingGuard::enter()?;
     if data.len() < 8 {
@@ -1512,6 +1572,10 @@ fn datatype_encoded_len(data: &[u8]) -> Result<usize> {
         DatatypeClass::Compound => return datatype_compound_encoded_len(data, version, size),
         DatatypeClass::VarLen => return datatype_vlen_encoded_len(data),
         DatatypeClass::Array => return datatype_array_encoded_len(data, version),
+        DatatypeClass::Complex => {
+            let base_len = datatype_encoded_len(data.get(8..).unwrap_or(&[]))?;
+            return checked_usize_add(8, base_len, "complex datatype size");
+        }
     };
 
     let len = checked_usize_add(8, prop_len, "datatype message size")?;
@@ -1981,6 +2045,7 @@ fn encode_embedded_datatype_message_into(
         DatatypeClass::Enum => 8,
         DatatypeClass::VarLen => 9,
         DatatypeClass::Array => 10,
+        DatatypeClass::Complex => 11,
     };
     if message.version == 0 || message.version > 0x0f {
         return Err(Error::InvalidFormat(format!(

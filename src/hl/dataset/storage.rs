@@ -38,9 +38,51 @@ impl Dataset {
             return Ok(());
         }
         let heap = LocalHeap::read_at(reader, external.heap_addr)?;
-        let mut staged = vec![0; output.len()];
+        let mut staged = Vec::new();
+        staged.try_reserve_exact(output.len()).map_err(|err| {
+            Error::InvalidFormat(format!("external raw data allocation failed: {err}"))
+        })?;
+        staged.resize(output.len(), 0);
         Self::read_external_raw_range(external, &heap, origin, access, byte_offset, &mut staged)?;
         output.copy_from_slice(&staged);
+        Ok(())
+    }
+
+    /// Before a whole-dataset buffer is allocated: the external file list
+    /// must cover `total_bytes`, and each file it reads from must open.
+    pub(super) fn check_external_raw_storage<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        origin: Option<&Path>,
+        access: &DatasetAccess,
+        info: &DatasetInfo,
+        total_bytes: u64,
+    ) -> Result<()> {
+        let Some(external) = info.external_file_list.as_ref() else {
+            return Ok(());
+        };
+        let heap = LocalHeap::read_at(reader, external.heap_addr)?;
+        let mut remaining = total_bytes;
+        for entry in &external.entries {
+            if remaining == 0 {
+                break;
+            }
+            let name_offset = usize_from_u64(entry.name_offset, "external file name offset")?;
+            let path =
+                Self::resolve_external_raw_file_path(origin, access, heap.get_str(name_offset)?)?;
+            fs::File::open(&path).map_err(|err| {
+                Error::InvalidFormat(format!(
+                    "cannot open external raw data file {}: {err}",
+                    path.display()
+                ))
+            })?;
+            remaining = remaining.saturating_sub(entry.size);
+        }
+        if remaining != 0 {
+            return Err(Error::InvalidFormat(format!(
+                "external raw data storage covers {} of {total_bytes} bytes",
+                total_bytes - remaining
+            )));
+        }
         Ok(())
     }
 

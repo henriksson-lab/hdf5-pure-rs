@@ -218,8 +218,14 @@ fn test_real_world_mudata_h5mu_metadata_and_sparse_layout() {
         return;
     };
 
-    assert_eq!(f.attr("encoding-type").unwrap().read_string(), "MuData");
-    assert_eq!(f.attr("encoding-version").unwrap().read_string(), "0.1.0");
+    assert_eq!(
+        f.attr("encoding-type").unwrap().read_string().unwrap(),
+        "MuData"
+    );
+    assert_eq!(
+        f.attr("encoding-version").unwrap().read_string().unwrap(),
+        "0.1.0"
+    );
 
     let root_members = file_member_names(&f).unwrap();
     for expected in ["mod", "obs", "obsp", "uns", "var"] {
@@ -237,10 +243,10 @@ fn test_real_world_mudata_h5mu_metadata_and_sparse_layout() {
 
     let obs = f.group("obs").unwrap();
     assert_eq!(
-        obs.attr("encoding-type").unwrap().read_string(),
+        obs.attr("encoding-type").unwrap().read_string().unwrap(),
         "dataframe"
     );
-    assert_eq!(obs.attr("_index").unwrap().read_string(), "_index");
+    assert_eq!(obs.attr("_index").unwrap().read_string().unwrap(), "_index");
     assert_eq!(
         read_attr_strings_vec(&obs.attr("column-order").unwrap()).unwrap(),
         vec![
@@ -258,10 +264,13 @@ fn test_real_world_mudata_h5mu_metadata_and_sparse_layout() {
     );
 
     let rna = f.group("mod/RNA").unwrap();
-    assert_eq!(rna.attr("encoding-type").unwrap().read_string(), "anndata");
+    assert_eq!(
+        rna.attr("encoding-type").unwrap().read_string().unwrap(),
+        "anndata"
+    );
     let rna_x = f.group("mod/RNA/X").unwrap();
     assert_eq!(
-        rna_x.attr("encoding-type").unwrap().read_string(),
+        rna_x.attr("encoding-type").unwrap().read_string().unwrap(),
         "csr_matrix"
     );
     assert_eq!(
@@ -282,7 +291,10 @@ fn test_real_world_mudata_h5mu_metadata_and_sparse_layout() {
     );
 
     let adt = f.group("mod/ADT").unwrap();
-    assert_eq!(adt.attr("encoding-type").unwrap().read_string(), "anndata");
+    assert_eq!(
+        adt.attr("encoding-type").unwrap().read_string().unwrap(),
+        "anndata"
+    );
     assert_eq!(
         shape_vec(&f.dataset("mod/ADT/X").unwrap()).unwrap(),
         vec![30672, 25]
@@ -349,24 +361,46 @@ fn test_real_world_netcdf4_dimension_scale_metadata() {
         return;
     };
 
-    assert_eq!(f.attr("Conventions").unwrap().read_string(), "CF-1.8");
+    assert_eq!(
+        f.attr("Conventions").unwrap().read_string().unwrap(),
+        "CF-1.8"
+    );
 
     let lat = f.dataset("lat").unwrap();
-    assert_eq!(lat.attr("CLASS").unwrap().read_string(), "DIMENSION_SCALE");
-    assert_eq!(lat.attr("NAME").unwrap().read_string(), "lat");
-    assert_eq!(lat.attr("units").unwrap().read_string(), "degrees_north");
+    assert_eq!(
+        lat.attr("CLASS").unwrap().read_string().unwrap(),
+        "DIMENSION_SCALE"
+    );
+    assert_eq!(lat.attr("NAME").unwrap().read_string().unwrap(), "lat");
+    assert_eq!(
+        lat.attr("units").unwrap().read_string().unwrap(),
+        "degrees_north"
+    );
     assert_eq!(lat.attr("REFERENCE_LIST").unwrap().shape(), &[1]);
 
     let lon = f.dataset("lon").unwrap();
-    assert_eq!(lon.attr("CLASS").unwrap().read_string(), "DIMENSION_SCALE");
-    assert_eq!(lon.attr("NAME").unwrap().read_string(), "lon");
-    assert_eq!(lon.attr("units").unwrap().read_string(), "degrees_east");
+    assert_eq!(
+        lon.attr("CLASS").unwrap().read_string().unwrap(),
+        "DIMENSION_SCALE"
+    );
+    assert_eq!(lon.attr("NAME").unwrap().read_string().unwrap(), "lon");
+    assert_eq!(
+        lon.attr("units").unwrap().read_string().unwrap(),
+        "degrees_east"
+    );
     assert_eq!(lon.attr("REFERENCE_LIST").unwrap().shape(), &[1]);
 
     let temperature = f.dataset("temperature").unwrap();
-    assert_eq!(temperature.attr("units").unwrap().read_string(), "K");
     assert_eq!(
-        temperature.attr("standard_name").unwrap().read_string(),
+        temperature.attr("units").unwrap().read_string().unwrap(),
+        "K"
+    );
+    assert_eq!(
+        temperature
+            .attr("standard_name")
+            .unwrap()
+            .read_string()
+            .unwrap(),
         "air_temperature"
     );
     assert_eq!(temperature.attr("DIMENSION_LIST").unwrap().shape(), &[2]);

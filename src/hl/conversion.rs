@@ -179,6 +179,13 @@ impl ReadConversion {
             DatatypeClass::Enum if T::enum_base_type().is_some() => {
                 Self::kind_for_declared_type::<T>(datatype)?
             }
+            // libhdf5 converts bitfields only to bitfields (H5T__conv_b_b);
+            // reading one as integer bits is allowed, as a float it is not.
+            DatatypeClass::BitField if target_float::<T>().is_some() => {
+                return Err(Error::Unsupported(
+                    "cannot convert bitfield data to a floating-point type".into(),
+                ));
+            }
             class if is_integer_like_class(class) => {
                 Self::kind_for_integer_source::<T>(datatype, requested, stored)?
             }
@@ -186,6 +193,11 @@ impl ReadConversion {
                 Self::kind_for_float_source::<T>(datatype, requested, stored)?
             }
             DatatypeClass::Compound if T::compound_fields().is_some() => {
+                Self::kind_for_declared_type::<T>(datatype)?
+            }
+            DatatypeClass::Complex
+                if T::primitive_type().is_some() || T::compound_fields().is_some() =>
+            {
                 Self::kind_for_declared_type::<T>(datatype)?
             }
             // libhdf5 has no conversion path from strings, opaque data,
@@ -253,6 +265,15 @@ impl ReadConversion {
                     }
                 }
             }
+            // Other leaf sizes (half floats, 3- or 5-byte integers): no
+            // native type to convert to, but the bytes still come back in
+            // native order, as for the sizes above.
+            DatatypeClass::FixedPoint | DatatypeClass::BitField
+                if size > 0 && IntegerLayout::from_datatype(&leaf, size)?.is_full_width() =>
+            {
+                ConversionKind::SameSizeBytes
+            }
+            DatatypeClass::FloatingPoint if size > 0 => ConversionKind::SameSizeBytes,
             _ => return Ok(None),
         };
         Ok(Some(Self {
@@ -533,6 +554,119 @@ fn normalize_datatype_byte_order(datatype: &DatatypeMessage, bytes: &mut [u8]) -
     Ok(())
 }
 
+/// Complex number conversions (libhdf5 2.x): complex to complex
+/// (H5T__conv_complex, part by part), complex to a float or integer (the
+/// real part, H5T__conv_complex_f/_i), a float or integer to complex
+/// (imaginary part zero), and complex to or from a "compatible" array of
+/// two floats or packed compound {real, imaginary} (H5T__conv_complex_compat;
+/// libhdf5 requires the same float type there, we also convert between
+/// float types).
+fn convert_complex_bytes_into(
+    bytes: &[u8],
+    source: &DatatypeMessage,
+    destination: &DatatypeMessage,
+    src_size: usize,
+    dst_size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let count = converted_element_count(bytes.len(), src_size)?;
+    let is_scalar = |class: DatatypeClass| {
+        class == DatatypeClass::FloatingPoint || is_integer_like_class(class)
+    };
+    if source.class == DatatypeClass::Complex {
+        let base = source.complex_base()?;
+        let half = src_size / 2;
+        if destination.class == DatatypeClass::Complex {
+            // Real and imaginary parts are consecutive base values.
+            return convert_between_datatypes_into(bytes, &base, &destination.complex_base()?, out);
+        }
+        if is_scalar(destination.class) {
+            let mut real = Vec::new();
+            real.try_reserve_exact(count * half)
+                .map_err(|_| Error::InvalidFormat("complex conversion allocation failed".into()))?;
+            for record in bytes.chunks_exact(src_size) {
+                real.extend_from_slice(&record[..half]);
+            }
+            return convert_between_datatypes_into(&real, &base, destination, out);
+        }
+        let part = complex_compatible_part(destination, dst_size)?;
+        return convert_between_datatypes_into(bytes, &base, &part, out);
+    }
+    let base = destination.complex_base()?;
+    let half = dst_size / 2;
+    if is_scalar(source.class) {
+        let mut real = Vec::new();
+        convert_between_datatypes_into(bytes, source, &base, &mut real)?;
+        // Zero bytes are +0.0 in any IEEE layout and byte order.
+        let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
+        for (record, value) in next.chunks_exact_mut(dst_size).zip(real.chunks_exact(half)) {
+            record[..half].copy_from_slice(value);
+        }
+        *out = next;
+        return Ok(());
+    }
+    let part = complex_compatible_part(source, src_size)?;
+    convert_between_datatypes_into(bytes, &part, &base, out)
+}
+
+/// The float type of an array or compound datatype that can stand in for
+/// a complex number: an array of two floats, or a packed two-member
+/// compound of one float type whose members (by offset) are named with a
+/// prefix of "real" and of "imaginary".
+fn complex_compatible_part(other: &DatatypeMessage, other_size: usize) -> Result<DatatypeMessage> {
+    let unsupported = |why: &str| {
+        Err(Error::Unsupported(format!(
+            "cannot convert between complex numbers and {:?} data: {why}",
+            other.class
+        )))
+    };
+    let part = match other.class {
+        DatatypeClass::Array => {
+            let nelem = other.array_dims_iter()?.try_fold(1u64, |acc, dim| {
+                dim.map(|dim| acc.saturating_mul(u64::from(dim)))
+            })?;
+            if nelem != 2 {
+                return unsupported("the array doesn't have two elements");
+            }
+            other.array_base()?
+        }
+        DatatypeClass::Compound => {
+            let mut fields = other.compound_fields_iter()?.collect::<Result<Vec<_>>>()?;
+            if fields.len() != 2 {
+                return unsupported("the compound doesn't have two members");
+            }
+            fields.sort_by_key(|field| field.byte_offset);
+            let (real, imag) = (&fields[0], &fields[1]);
+            let prefix_of = |name: &str, word: &str| !name.is_empty() && word.starts_with(name);
+            if !prefix_of(&real.name, "real") || !prefix_of(&imag.name, "imaginary") {
+                return unsupported("members must be named like \"real\" and \"imaginary\"");
+            }
+            if real.byte_offset != 0
+                || imag.byte_offset != real.size
+                || real.datatype.class != imag.datatype.class
+                || real.datatype.size != imag.datatype.size
+                || real.datatype.class_bits != imag.datatype.class_bits
+                || real.datatype.properties != imag.datatype.properties
+            {
+                return unsupported("the members must be packed and of one type");
+            }
+            real.datatype.clone()
+        }
+        _ => return unsupported("no conversion path"),
+    };
+    if part.class != DatatypeClass::FloatingPoint {
+        return unsupported("the parts are not floating point");
+    }
+    if usize::try_from(part.size)
+        .ok()
+        .and_then(|size| size.checked_mul(2))
+        != Some(other_size)
+    {
+        return unsupported("the parts don't fill the type");
+    }
+    Ok(part)
+}
+
 pub(crate) fn convert_between_datatypes_into(
     bytes: &[u8],
     source: &DatatypeMessage,
@@ -544,6 +678,9 @@ pub(crate) fn convert_between_datatypes_into(
     let dst_size = usize::try_from(destination.size).map_err(|_| {
         Error::InvalidFormat("destination datatype size does not fit in usize".into())
     })?;
+    if source.class == DatatypeClass::Complex || destination.class == DatatypeClass::Complex {
+        return convert_complex_bytes_into(bytes, source, destination, src_size, dst_size, out);
+    }
     if source.class == DatatypeClass::Enum && destination.class == DatatypeClass::Enum {
         // Same rule as top-level enum reads: definitions may differ as long
         // as no element holds a member the destination lacks.
@@ -561,6 +698,11 @@ pub(crate) fn convert_between_datatypes_into(
             );
         }
         if destination.class == DatatypeClass::FloatingPoint {
+            if source.class == DatatypeClass::BitField {
+                return Err(Error::Unsupported(
+                    "cannot convert bitfield data to a floating-point type".into(),
+                ));
+            }
             return convert_integer_to_float_bytes_to_order_into(
                 bytes,
                 IntegerLayout::from_datatype(source, src_size)?,
@@ -569,6 +711,12 @@ pub(crate) fn convert_between_datatypes_into(
                 out,
             );
         }
+    }
+    if source.class == DatatypeClass::FloatingPoint && destination.class == DatatypeClass::BitField
+    {
+        return Err(Error::Unsupported(
+            "cannot convert floating-point data to a bitfield".into(),
+        ));
     }
     if source.class == DatatypeClass::FloatingPoint && is_integer_like_class(destination.class) {
         return convert_float_to_integer_bytes_to_order_into(

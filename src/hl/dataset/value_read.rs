@@ -104,7 +104,7 @@ impl Dataset {
             return self.read_virtual_raw_with_info(info, access);
         }
         let total_bytes = raw_dataset_byte_len(info)?;
-        self.ensure_contiguous_storage_in_file(info, total_bytes)?;
+        self.ensure_contiguous_storage_in_file(info, access, total_bytes)?;
         let mut raw = Self::allocate_raw_read_buffer(total_bytes)?;
         self.read_raw_into_with_info(info, access, &mut raw)?;
         Ok(raw)
@@ -135,7 +135,7 @@ impl Dataset {
                         "variable-length string descriptor has length but no heap address".into(),
                     ));
                 }
-                ""
+                std::borrow::Cow::Borrowed("")
             } else {
                 let gh_ref = crate::format::global_heap::GlobalHeapRef {
                     collection_addr: addr,
@@ -152,9 +152,9 @@ impl Dataset {
                     ))
                 })?;
                 trace_vlen_read(seq_len, data);
-                decode_utf8_string_slice(data, "variable-length string payload")?
+                crate::hl::value::decode_vlen_string(data)
             };
-            if !visit(value)? {
+            if !visit(&value)? {
                 break;
             }
         }
@@ -507,6 +507,19 @@ impl Dataset {
                 ))
             }
             DatatypeClass::FloatingPoint => Ok(H5Value::Raw(bytes.to_vec())),
+            DatatypeClass::Complex => {
+                let base = dtype.complex_base()?;
+                let half = usize::try_from(base.size)
+                    .map_err(|_| Error::InvalidFormat("complex base size exceeds usize".into()))?;
+                if bytes.len() < 2 * half || !(1..=16).contains(&base.size) {
+                    return Ok(H5Value::Raw(bytes.to_vec()));
+                }
+                let conversion = ReadConversion::for_dataset::<f64>(&base)?;
+                Ok(H5Value::Complex(
+                    conversion.bytes_to_scalar_from_slice(&bytes[..half])?,
+                    conversion.bytes_to_scalar_from_slice(&bytes[half..2 * half])?,
+                ))
+            }
             DatatypeClass::String => Ok(H5Value::String(decode_fixed_string_with_padding(
                 bytes,
                 dtype.string_padding().unwrap_or(1),
@@ -655,10 +668,9 @@ impl Dataset {
                 }
                 let data = &data[..seq_len];
                 trace_vlen_read(seq_len, data);
-                Ok(H5Value::String(decode_utf8_string(
-                    data,
-                    "variable-length string payload",
-                )?))
+                Ok(H5Value::String(
+                    crate::hl::value::decode_vlen_string(data).into_owned(),
+                ))
             });
         }
 
@@ -776,7 +788,7 @@ where
     validate_record_aligned(raw.len(), elem_size, "fixed-length string data")?;
     for chunk in raw.chunks_exact(elem_size) {
         let value = decode_fixed_string_slice_with_padding(chunk, padding)?;
-        if !f(value)? {
+        if !f(&value)? {
             break;
         }
     }
@@ -957,25 +969,22 @@ mod tests {
             decode_fixed_string_with_padding(b"alpha   ", 2).unwrap(),
             "alpha"
         );
-        assert!(decode_fixed_string_with_padding(&[0xff, 0], 1).is_err());
-        assert!(decode_utf8_string(&[0xff, 0], "vlen test").is_err());
+        // Bytes that aren't UTF-8 are replaced, not fatal.
+        assert_eq!(
+            decode_fixed_string_with_padding(&[b'a', 0xff, 0], 1).unwrap(),
+            "a\u{fffd}"
+        );
+        assert_eq!(crate::hl::value::decode_vlen_string(&[0xff, 0]), "\u{fffd}");
     }
 }
 
 fn decode_fixed_string_with_padding(bytes: &[u8], padding: u8) -> Result<String> {
-    Ok(decode_fixed_string_slice_with_padding(bytes, padding)?.to_string())
+    Ok(decode_fixed_string_slice_with_padding(bytes, padding)?.into_owned())
 }
 
-fn decode_fixed_string_slice_with_padding(bytes: &[u8], padding: u8) -> Result<&str> {
+fn decode_fixed_string_slice_with_padding(
+    bytes: &[u8],
+    padding: u8,
+) -> Result<std::borrow::Cow<'_, str>> {
     crate::hl::value::decode_fixed_string(bytes, padding, "fixed-length string payload")
-}
-
-fn decode_utf8_string(bytes: &[u8], context: &str) -> Result<String> {
-    Ok(decode_utf8_string_slice(bytes, context)?.to_string())
-}
-
-fn decode_utf8_string_slice<'a>(bytes: &'a [u8], context: &str) -> Result<&'a str> {
-    Ok(std::str::from_utf8(bytes)
-        .map_err(|_| Error::InvalidFormat(format!("{context} is not UTF-8")))?
-        .trim_end_matches('\0'))
 }

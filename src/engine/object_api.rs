@@ -2519,6 +2519,16 @@ pub fn H5O__stab_debug(stab: &SymbolTableMessage) -> String {
 /// Decode an object from its on-disk representation.
 #[allow(non_snake_case)]
 pub fn H5O__sdspace_decode(bytes: &[u8]) -> Result<DataspaceObjectMessage> {
+    H5O__sdspace_decode_with_size(bytes, 8)
+}
+
+/// Decode a dataspace message from a file whose lengths are `sizeof_size`
+/// bytes wide.
+#[allow(non_snake_case)]
+pub fn H5O__sdspace_decode_with_size(
+    bytes: &[u8],
+    sizeof_size: u8,
+) -> Result<DataspaceObjectMessage> {
     if bytes.is_empty() {
         return Err(Error::InvalidFormat(
             "dataspace message is truncated".into(),
@@ -2530,7 +2540,7 @@ pub fn H5O__sdspace_decode(bytes: &[u8]) -> Result<DataspaceObjectMessage> {
             "dataspace message version {version}"
         )));
     }
-    let message = DataspaceMessage::decode(bytes)?;
+    let message = DataspaceMessage::decode_with_size(bytes, sizeof_size)?;
     if message.version != bytes[0] {
         return Err(Error::InvalidFormat(
             "dataspace message version does not match payload".into(),
@@ -3232,6 +3242,13 @@ pub fn H5O__mdci_debug(message: &MetadataCacheImageMessage) -> String {
 /// Decode an object from its on-disk representation.
 #[allow(non_snake_case)]
 pub fn H5O__attr_decode(bytes: &[u8]) -> Result<AttributeObjectMessage> {
+    H5O__attr_decode_with_size(bytes, 8)
+}
+
+/// Decode an attribute message from a file whose lengths are `sizeof_size`
+/// bytes wide.
+#[allow(non_snake_case)]
+pub fn H5O__attr_decode_with_size(bytes: &[u8], sizeof_size: u8) -> Result<AttributeObjectMessage> {
     if bytes.len() < 6 {
         return Err(Error::InvalidFormat("attribute message too short".into()));
     }
@@ -3338,7 +3355,7 @@ pub fn H5O__attr_decode(bytes: &[u8]) -> Result<AttributeObjectMessage> {
     let dspace_bytes = bytes
         .get(pos..dspace_end)
         .ok_or_else(|| Error::InvalidFormat("attribute dataspace is truncated".into()))?;
-    DataspaceMessage::decode(dspace_bytes)?;
+    DataspaceMessage::decode_with_size(dspace_bytes, sizeof_size)?;
     if version == 1 {
         let padded = align8_len_checked(dspace_size, "attribute v1 dataspace")?;
         let padded_end = checked_add(pos, padded, "attribute v1 padded dataspace")?;
@@ -3350,7 +3367,7 @@ pub fn H5O__attr_decode(bytes: &[u8]) -> Result<AttributeObjectMessage> {
     }
 
     Ok(AttributeObjectMessage {
-        message: AttributeMessage::decode(bytes)?,
+        message: AttributeMessage::decode_with_size(bytes, sizeof_size)?,
         raw_size: bytes.len(),
     })
 }
@@ -9922,6 +9939,10 @@ mod tests {
         H5O__fsinfo_encode_into(&fsinfo, &mut fsinfo_image).unwrap();
         assert_eq!(fsinfo_image, fsinfo_bytes[..29].to_vec());
 
+        // 4-byte lengths: one dimension of 16.
+        let narrow = H5O__sdspace_decode_with_size(&[2, 1, 0, 1, 16, 0, 0, 0], 4).unwrap();
+        assert_eq!(narrow.message.dims, [16]);
+        assert!(H5O__sdspace_decode(&[2, 1, 0, 1, 16, 0, 0, 0]).is_err());
         let sdspace = H5O__sdspace_decode(&[2, 1, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert_eq!(sdspace.message.dims, vec![16]);
         let mdci = H5O__mdci_decode_with_sizes(&[0, 0x34, 0x12, 0x09, 0], 2, 2).unwrap();

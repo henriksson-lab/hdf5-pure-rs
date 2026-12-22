@@ -418,6 +418,12 @@ pub fn H5T__set_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
             dtype.message.size = size;
             return Ok(());
         }
+        // H5T__set_size: a complex type's size follows its base type.
+        DatatypeClass::Complex => {
+            return Err(Error::Unsupported(
+                "cannot set the size of a complex number datatype".into(),
+            ));
+        }
         DatatypeClass::Enum => {
             if enum_has_members(&dtype.message)? {
                 return Err(Error::InvalidFormat(
@@ -778,7 +784,8 @@ pub fn H5T_is_sensible(dtype: &RuntimeDatatype) -> bool {
         | DatatypeClass::Opaque
         | DatatypeClass::Reference
         | DatatypeClass::VarLen
-        | DatatypeClass::Array => true,
+        | DatatypeClass::Array
+        | DatatypeClass::Complex => true,
     }
 }
 
@@ -824,7 +831,8 @@ pub fn H5T_is_vl_storage(dtype: &RuntimeDatatype) -> bool {
             | DatatypeClass::Time
             | DatatypeClass::String
             | DatatypeClass::BitField
-            | DatatypeClass::Opaque => {}
+            | DatatypeClass::Opaque
+            | DatatypeClass::Complex => {}
         }
     }
     false

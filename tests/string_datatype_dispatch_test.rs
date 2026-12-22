@@ -88,7 +88,7 @@ with h5py.File(sys.argv[1], "r") as f:
         assert_not_string(attr.read_string_into(&mut scalar));
         assert_not_string(attr.visit_strings(|_| panic!("visited a non-string value")));
         assert_eq!(scalar, "unchanged");
-        assert_eq!(attr.read_string(), "");
+        assert_not_string(attr.read_string());
         assert!(attr.raw_data().starts_with(&raw_prefix));
     }
 

@@ -22,7 +22,12 @@ pub struct AttributeMessage {
 
 impl AttributeMessage {
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        Self::decode_with_shared(raw, 8, |_, _| {
+        Self::decode_with_size(raw, 8)
+    }
+
+    /// Decode with the file's length width (superblock "size of lengths").
+    pub fn decode_with_size(raw: &[u8], sizeof_size: u8) -> Result<Self> {
+        Self::decode_with_shared(raw, sizeof_size, |_, _| {
             Err(Error::Unsupported(
                 "shared attribute metadata requires a file context".into(),
             ))

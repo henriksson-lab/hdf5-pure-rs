@@ -52,18 +52,21 @@ impl Dataset {
         }
 
         let (_, _, total_bytes) = Self::raw_read_size(&info)?;
-        self.ensure_contiguous_storage_in_file(&info, total_bytes)?;
+        self.ensure_contiguous_storage_in_file(&info, access, total_bytes)?;
         let mut out = Self::allocate_raw_read_buffer(total_bytes)?;
         self.read_raw_into_with_info(&info, access, &mut out)?;
         Ok(out)
     }
 
     /// Before allocating a whole-dataset buffer, check that contiguous
-    /// storage actually holds that many bytes inside the file, so a tiny
-    /// file declaring a huge element size fails without the allocation.
+    /// storage actually holds that many bytes inside the file (or, for
+    /// external storage, that the external files exist and the list covers
+    /// them), so a tiny file declaring a huge dataset fails without the
+    /// allocation.
     pub(super) fn ensure_contiguous_storage_in_file(
         &self,
         info: &DatasetInfo,
+        access: &DatasetAccess,
         total_bytes: usize,
     ) -> Result<()> {
         if info.layout.layout_class != LayoutClass::Contiguous {
@@ -73,6 +76,17 @@ impl Dataset {
             return Ok(());
         };
         if crate::io::reader::is_undef_addr(addr) {
+            if info.external_file_list.is_some() && total_bytes != 0 {
+                let mut guard = self.inner.lock();
+                let origin = guard.origins.open_dir.clone();
+                return Self::check_external_raw_storage(
+                    &mut guard.reader,
+                    origin.as_deref(),
+                    access,
+                    info,
+                    u64_from_usize(total_bytes, "external dataset size")?,
+                );
+            }
             return Ok(());
         }
         let total = u64_from_usize(total_bytes, "contiguous dataset size")?;

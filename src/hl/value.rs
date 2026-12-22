@@ -11,6 +11,8 @@ pub enum H5Value {
     Array(Vec<H5Value>),
     VarLen(Vec<H5Value>),
     Reference(u64),
+    /// A complex number (real, imaginary), from libhdf5 2.x complex types.
+    Complex(f64, f64),
     Raw(Vec<u8>),
     Empty,
 }
@@ -32,11 +34,14 @@ pub(super) fn vlen_string_address_width(
     )))
 }
 
+/// Decode a fixed-length string element. Bytes that aren't UTF-8 (such
+/// as Latin-1 text in an ASCII-tagged string, which libhdf5 passes through
+/// as bytes) become U+FFFD instead of failing the whole read.
 pub(super) fn decode_fixed_string<'a>(
     bytes: &'a [u8],
     padding: u8,
-    context: &str,
-) -> Result<&'a str> {
+    _context: &str,
+) -> Result<std::borrow::Cow<'a, str>> {
     let end = if padding == 2 {
         // Preserve NUL content before genuine ASCII space padding. Some
         // writers instead use a terminal NUL-filled tail for this datatype.
@@ -48,6 +53,12 @@ pub(super) fn decode_fixed_string<'a>(
     } else {
         bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())
     };
-    std::str::from_utf8(&bytes[..end])
-        .map_err(|_| Error::InvalidFormat(format!("{context} is not UTF-8")))
+    Ok(String::from_utf8_lossy(&bytes[..end]))
+}
+
+/// Decode a variable-length string payload, trimming trailing NULs; bytes
+/// that aren't UTF-8 become U+FFFD.
+pub(super) fn decode_vlen_string(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&bytes[..end])
 }
