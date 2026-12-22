@@ -320,6 +320,7 @@ impl MutableFile {
         let mut found = None;
         let record_size = usize::from(btree.record_size);
         let mut record_names = Vec::new();
+        let mut heap_cache = crate::format::fractal_heap::FractalHeapManagedObjectCache::new();
         for (idx, record) in leaf_records.chunks_exact(record_size).enumerate() {
             let heap_id = checked_window(record, 0, heap_id_len, "dense attribute heap ID")?;
             let flags = record.get(heap_id_len).copied().ok_or_else(|| {
@@ -330,7 +331,8 @@ impl MutableFile {
                     "mutating shared dense attribute messages is unsupported".into(),
                 ));
             }
-            let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
+            let raw_data =
+                heap.read_managed_object_cached(&mut guard.reader, heap_id, &mut heap_cache)?;
             let attr = decode_attribute_in_file(&mut guard.reader, &raw_data)?;
             if reject_duplicate_name.is_some_and(|name| attr.name == name) {
                 return Err(Error::InvalidFormat(format!(

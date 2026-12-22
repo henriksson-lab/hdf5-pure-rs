@@ -738,21 +738,38 @@ impl Dataset {
                 } else {
                     0
                 };
-                let mut elements = Vec::new();
-                crate::format::fixed_array::read_fixed_array_chunks_into(
+                // Streamed with never-written pages skipped, so a huge,
+                // sparse grid costs only its written pages.
+                // The visitor may read chunks itself, so the reader lock is
+                // released before it runs.
+                let mut stored = Vec::new();
+                crate::format::fixed_array::visit_fixed_array_stored_chunks(
                     &mut self.inner.lock().reader,
                     idx_addr,
                     filtered,
                     chunk_size_len,
-                    &mut elements,
+                    |chunk_index, element| {
+                        if !crate::io::reader::is_undef_addr(element.addr) {
+                            stored.try_reserve(1).map_err(|err| {
+                                Error::InvalidFormat(format!("chunk list allocation failed: {err}"))
+                            })?;
+                            stored.push((chunk_index, element));
+                        }
+                        Ok(())
+                    },
                 )?;
-                self.visit_linear_index_chunk_infos(
-                    elements,
-                    &info,
-                    chunk_dims,
-                    chunk_bytes,
-                    &mut f,
-                )?;
+                let stored_grid = Self::stored_chunk_grid(&info, chunk_dims)?;
+                let default_size = u64_from_usize(chunk_bytes, "linear chunk size")?;
+                let mut offset = Vec::new();
+                for (chunk_index, element) in stored {
+                    stored_grid.coords_into(chunk_index, &mut offset)?;
+                    f(
+                        &offset,
+                        element.filter_mask,
+                        element.addr,
+                        element.nbytes.unwrap_or(default_size),
+                    )?;
+                }
             }
             Some(ChunkIndexType::ExtensibleArray) => {
                 let chunk_size_len = if filtered {

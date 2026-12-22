@@ -43,6 +43,14 @@ struct ChunkBTreeLookupNode {
     final_key: ChunkBTreeKey,
 }
 
+/// Decoded v1 chunk B-tree nodes, shared by the lookups of one read so
+/// each node is read and decoded once rather than once per chunk (libhdf5
+/// keeps them in its metadata cache).
+#[derive(Default)]
+pub(super) struct ChunkBTreeLookupCache {
+    nodes: std::collections::HashMap<u64, std::rc::Rc<ChunkBTreeLookupNode>>,
+}
+
 struct ChunkBTreeKeyDims<'a> {
     chunk_dims: &'a [u64],
     element_size: usize,
@@ -56,6 +64,7 @@ impl Dataset {
         chunk_dims: &[u64],
         element_size: usize,
         chunk_origin: &[u64],
+        cache: &mut ChunkBTreeLookupCache,
     ) -> Result<Option<ChunkBTreeRecord>> {
         if data_ndims != chunk_dims.len() || data_ndims != chunk_origin.len() {
             return Err(Error::InvalidFormat(
@@ -96,6 +105,7 @@ impl Dataset {
             0,
             None,
             &mut visited,
+            cache,
         )?;
         let (lookup_addr, lookup_nbytes, lookup_mask) = found
             .as_ref()
@@ -121,6 +131,7 @@ impl Dataset {
         depth: usize,
         expected_level: Option<u8>,
         visited: &mut Vec<u64>,
+        cache: &mut ChunkBTreeLookupCache,
     ) -> Result<Option<ChunkBTreeRecord>> {
         if depth > MAX_CHUNK_BTREE_V1_RECURSION {
             return Err(Error::InvalidFormat(
@@ -139,7 +150,16 @@ impl Dataset {
         }
         visited.push(addr);
 
-        let node = Self::decode_chunk_btree_lookup_node(reader, addr, data_ndims, key_dims)?;
+        let node = match cache.nodes.get(&addr) {
+            Some(node) => std::rc::Rc::clone(node),
+            None => {
+                let node = std::rc::Rc::new(Self::decode_chunk_btree_lookup_node(
+                    reader, addr, data_ndims, key_dims,
+                )?);
+                cache.nodes.insert(addr, std::rc::Rc::clone(&node));
+                node
+            }
+        };
         if let Some(expected_level) = expected_level {
             if node.level != expected_level {
                 visited.pop();
@@ -189,6 +209,7 @@ impl Dataset {
                     })?,
                     Some(node.level - 1),
                     visited,
+                    cache,
                 )
             }
         } else {

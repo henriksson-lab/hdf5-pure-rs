@@ -358,6 +358,34 @@ where
     dblock::visit_data_block(reader, addr, &header, filtered, chunk_size_len, visitor)
 }
 
+/// Visit each stored chunk record of a fixed array with its element index.
+/// Pages never written are skipped unread, so a huge, sparse array costs
+/// time and memory for its written pages only.
+pub fn visit_fixed_array_stored_chunks<R, F>(
+    reader: &mut HdfReader<R>,
+    addr: u64,
+    filtered: bool,
+    chunk_size_len: usize,
+    visitor: F,
+) -> Result<()>
+where
+    R: Read + Seek,
+    F: FnMut(usize, FixedArrayElement) -> Result<()>,
+{
+    let header = read_header(reader, addr)?;
+    let expected_class = if filtered { 1 } else { 0 };
+    if header.class_id != expected_class {
+        return Err(Error::InvalidFormat(format!(
+            "fixed array class {} does not match filtered={filtered}",
+            header.class_id
+        )));
+    }
+    if is_undef_addr(header.data_block_addr) {
+        return Ok(());
+    }
+    dblock::visit_stored_data_block(reader, addr, &header, filtered, chunk_size_len, visitor)
+}
+
 /// Locate the file offset of an existing fixed-array element.
 ///
 /// The returned offset points at the element address field. For filtered chunk

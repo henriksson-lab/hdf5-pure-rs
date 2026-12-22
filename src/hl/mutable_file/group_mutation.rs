@@ -986,9 +986,15 @@ impl MutableFile {
                     )?;
                     let heap_id_len = usize::from(heap.heap_id_len);
                     let record_size = usize::from(btree.record_size);
+                    let mut heap_cache =
+                        crate::format::fractal_heap::FractalHeapManagedObjectCache::new();
                     for record in leaf_records.chunks_exact(record_size) {
                         let heap_id = checked_window(record, 4, heap_id_len, "dense link heap ID")?;
-                        let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
+                        let raw_data = heap.read_managed_object_cached(
+                            &mut guard.reader,
+                            heap_id,
+                            &mut heap_cache,
+                        )?;
                         let link = LinkMessage::decode(&raw_data, sizeof_addr)?;
                         if link.name == new_name {
                             return Err(Error::InvalidFormat(format!(
@@ -1202,9 +1208,15 @@ impl MutableFile {
                     )?;
                     let heap_id_len = usize::from(heap.heap_id_len);
                     let record_size = usize::from(btree.record_size);
+                    let mut heap_cache =
+                        crate::format::fractal_heap::FractalHeapManagedObjectCache::new();
                     for record in leaf_records.chunks_exact(record_size) {
                         let heap_id = checked_window(record, 4, heap_id_len, "dense link heap ID")?;
-                        let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
+                        let raw_data = heap.read_managed_object_cached(
+                            &mut guard.reader,
+                            heap_id,
+                            &mut heap_cache,
+                        )?;
                         let link = LinkMessage::decode(&raw_data, sizeof_addr)?;
                         if link.name == old_name {
                             if removed_link.is_some() {
@@ -1586,9 +1598,11 @@ impl MutableFile {
         let record_size = usize::from(btree.record_size);
         let mut found = None;
         let mut record_names = Vec::new();
+        let mut heap_cache = crate::format::fractal_heap::FractalHeapManagedObjectCache::new();
         for (idx, record) in leaf_records.chunks_exact(record_size).enumerate() {
             let heap_id = checked_window(record, 4, heap_id_len, "dense link heap ID")?;
-            let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
+            let raw_data =
+                heap.read_managed_object_cached(&mut guard.reader, heap_id, &mut heap_cache)?;
             let link = compact_link_view(&raw_data, guard.superblock.sizeof_addr)?;
             if reject_duplicate_name.is_some_and(|name| link.name == name) {
                 return Err(Error::InvalidFormat(format!(
@@ -2052,9 +2066,15 @@ impl MutableFile {
                     )?;
                     let heap_id_len = usize::from(heap.heap_id_len);
                     let record_size = usize::from(btree.record_size);
+                    let mut heap_cache =
+                        crate::format::fractal_heap::FractalHeapManagedObjectCache::new();
                     for record in leaf_records.chunks_exact(record_size) {
                         let heap_id = checked_window(record, 4, heap_id_len, "dense link heap ID")?;
-                        let raw_data = heap.read_managed_object(&mut guard.reader, heap_id)?;
+                        let raw_data = heap.read_managed_object_cached(
+                            &mut guard.reader,
+                            heap_id,
+                            &mut heap_cache,
+                        )?;
                         let link = LinkMessage::decode(&raw_data, sizeof_addr)?;
                         if link.name == new_name {
                             return Err(Error::InvalidFormat(format!(

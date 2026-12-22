@@ -160,6 +160,7 @@ impl Dataset {
         match index_type {
             Some(ChunkIndexType::BTreeV1) => {
                 let mut guard = self.inner.lock();
+                let mut cache = super::chunk_btree_v1::ChunkBTreeLookupCache::default();
                 for (origin, chunk) in &mut chunks {
                     chunk.storage = Self::lookup_btree_v1_chunk(
                         &mut guard.reader,
@@ -168,6 +169,7 @@ impl Dataset {
                         chunk_dims,
                         element_size,
                         origin,
+                        &mut cache,
                     )?
                     .map(|record| (record.chunk_addr, record.chunk_size, record.filter_mask));
                 }
@@ -564,6 +566,7 @@ impl Dataset {
 
         let mut chunk_index = range_starts.clone();
         let mut chunk_origin = vec![0u64; shape.len()];
+        let mut cache = super::chunk_btree_v1::ChunkBTreeLookupCache::default();
         loop {
             for (dim, origin) in chunk_origin.iter_mut().enumerate() {
                 let chunk_dim = usize_from_u64(chunk_dims[dim], "chunk dimension")?;
@@ -580,6 +583,7 @@ impl Dataset {
                 chunk_dims,
                 elem_size,
                 &chunk_origin,
+                &mut cache,
             )? {
                 reads.push(ChunkRead {
                     coords: record.coords,

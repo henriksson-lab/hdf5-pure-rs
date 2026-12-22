@@ -514,6 +514,53 @@ where
     R: Read + Seek,
     F: FnMut(FixedArrayElement) -> Result<()>,
 {
+    // Elements of pages never initialized are undefined.
+    let undefined = || FixedArrayElement {
+        addr: crate::io::reader::UNDEF_ADDR,
+        nbytes: None,
+        filter_mask: 0,
+    };
+    let mut next = 0usize;
+    visit_stored_data_block_elements(
+        reader,
+        header,
+        prefix,
+        filtered,
+        chunk_size_len,
+        |index, element| {
+            while next < index {
+                visitor(undefined())?;
+                next += 1;
+            }
+            next = index + 1;
+            visitor(element)
+        },
+    )?;
+    let total = usize::try_from(header.elements)
+        .map_err(|_| Error::InvalidFormat("fixed array element count exceeds usize".into()))?;
+    while next < total {
+        visitor(undefined())?;
+        next += 1;
+    }
+    Ok(())
+}
+
+/// Walk a decoded data-block prefix and stream each stored element, with
+/// its index, to `visitor`. Pages the init bitmap marks as never written
+/// are skipped without being read (H5FA__dblock_iterate does the same per
+/// page), so the cost follows the pages in use, not the array size.
+pub(super) fn visit_stored_data_block_elements<R, F>(
+    reader: &mut HdfReader<R>,
+    header: &FixedArrayHeader,
+    prefix: &FixedArrayDataBlockPrefix,
+    filtered: bool,
+    chunk_size_len: usize,
+    mut visitor: F,
+) -> Result<()>
+where
+    R: Read + Seek,
+    F: FnMut(usize, FixedArrayElement) -> Result<()>,
+{
     if prefix.paginated {
         let mut page_image = Vec::new();
         for page_index in 0..prefix.pages {
@@ -545,16 +592,16 @@ where
                 reader.read_bytes_into(&mut page_image)?;
                 cache_dblk_page_verify_chksum(&page_image)?;
                 let mut page_reader = image_reader(&page_image[..page_payload], reader);
-                for _ in 0..page_count {
-                    visitor(read_element(&mut page_reader, filtered, chunk_size_len)?)?;
-                }
-            } else {
-                for _ in 0..page_count {
-                    visitor(FixedArrayElement {
-                        addr: crate::io::reader::UNDEF_ADDR,
-                        nbytes: None,
-                        filter_mask: 0,
-                    })?;
+                let first = checked_usize_mul(
+                    page_index,
+                    prefix.page_elements,
+                    "fixed array page first element",
+                )?;
+                for offset in 0..page_count {
+                    visitor(
+                        first + offset,
+                        read_element(&mut page_reader, filtered, chunk_size_len)?,
+                    )?;
                 }
             }
         }
@@ -581,8 +628,11 @@ where
         verify_trailing_checksum(&image, "fixed array data block")?;
         let payload = &image[prefix_payload_size..prefix_payload_size + payload_size];
         let mut image_reader = image_reader(payload, reader);
-        for _ in 0..header.elements {
-            visitor(read_element(&mut image_reader, filtered, chunk_size_len)?)?;
+        for index in 0..prefix.element_count {
+            visitor(
+                index,
+                read_element(&mut image_reader, filtered, chunk_size_len)?,
+            )?;
         }
     }
     Ok(())
@@ -647,6 +697,24 @@ where
 {
     let prefix = decode_data_block_prefix(reader, header_addr, header, filtered, chunk_size_len)?;
     visit_data_block_elements(reader, header, &prefix, filtered, chunk_size_len, visitor)
+}
+
+/// Protect a fixed-array data block and stream its stored elements, with
+/// their indexes, skipping never-written pages.
+pub(super) fn visit_stored_data_block<R, F>(
+    reader: &mut HdfReader<R>,
+    header_addr: u64,
+    header: &FixedArrayHeader,
+    filtered: bool,
+    chunk_size_len: usize,
+    visitor: F,
+) -> Result<()>
+where
+    R: Read + Seek,
+    F: FnMut(usize, FixedArrayElement) -> Result<()>,
+{
+    let prefix = decode_data_block_prefix(reader, header_addr, header, filtered, chunk_size_len)?;
+    visit_stored_data_block_elements(reader, header, &prefix, filtered, chunk_size_len, visitor)
 }
 
 /// Read a single chunk element (address, optional filtered size and mask) from the reader.

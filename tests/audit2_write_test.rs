@@ -359,3 +359,44 @@ with h5py.File(sys.argv[1], "r") as f:
         );
     }
 }
+
+/// A huge fixed-size grid with a few streamed chunks: the index holds only
+/// the written chunks in memory, and only their fixed-array pages are
+/// written, as libhdf5 does.
+#[test]
+fn huge_sparse_chunk_grids_stream_without_grid_sized_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge_grid.h5");
+    let n: u64 = 1 << 26;
+    {
+        let mut file = WritableFile::create(&path).unwrap();
+        let mut stream = ChunkedDatasetStream::new::<i32>("/", "fa", &[n], &[1]).unwrap();
+        for (coord, value) in [(0, 1i32), (1 << 20, 2), (n - 1, 3)] {
+            stream.write_chunk(&mut file, &[coord], &[value]).unwrap();
+        }
+        stream.finish(&mut file).unwrap();
+        file.flush().unwrap();
+    }
+    let file = File::open(&path).unwrap();
+    let dataset = file.dataset("fa").unwrap();
+    let last = (n - 1) as usize;
+    for (coord, value) in [(0usize, 1i32), (1, 0), (1 << 20, 2), (last, 3)] {
+        assert_eq!(
+            dataset.read_slice::<i32, _>(coord..coord + 1).unwrap(),
+            [value]
+        );
+    }
+    if has_h5py() {
+        run_python(
+            r#"
+import sys, h5py
+with h5py.File(sys.argv[1], "r") as f:
+    d = f["fa"]
+    # (get_num_chunks would make libhdf5 walk every element.)
+    assert d.id.get_chunk_info_by_coord((1 << 20,)).size == 4
+    assert (d[0], d[1], d[1 << 20], d[-1]) == (1, 0, 2, 3)
+"#,
+            &path,
+        );
+    }
+}

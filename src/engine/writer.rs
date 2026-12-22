@@ -199,8 +199,12 @@ struct ChunkBTreeEntry {
 
 enum ChunkIndexEntries<'a> {
     Materialized(&'a [ChunkBTreeEntry]),
-    LinearSlots {
-        slots: &'a [Option<ChunkBTreeEntry>],
+    /// Chunks by index slot, sorted by slot, in an index of `len` slots;
+    /// other slots are empty. Lookups cost a binary search, so a huge,
+    /// sparse chunk grid needs memory only for its chunks.
+    SparseSlots {
+        slots: &'a [(usize, ChunkBTreeEntry)],
+        len: usize,
     },
     Reordered {
         entries: &'a ChunkIndexEntries<'a>,
@@ -278,10 +282,28 @@ enum WriterChunkIndexType {
 }
 
 impl<'a> ChunkIndexEntries<'a> {
+    /// The first slot at or after `from` (and before `end`) holding a chunk.
+    fn next_set_slot(&self, from: usize, end: usize) -> Result<Option<usize>> {
+        let end = end.min(self.len());
+        if let Self::SparseSlots { slots, .. } = self {
+            let at = slots.partition_point(|(slot, _)| *slot < from);
+            return Ok(slots
+                .get(at)
+                .map(|(slot, _)| *slot)
+                .filter(|&slot| slot < end));
+        }
+        for index in from..end {
+            if self.entry_at(index)?.0 != UNDEF_ADDR {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Materialized(entries) => entries.len(),
-            Self::LinearSlots { slots } => slots.len(),
+            Self::SparseSlots { len, .. } => *len,
             Self::Reordered { order, .. } => order.len(),
             Self::Sequential { count, .. } => *count,
         }
@@ -295,13 +317,20 @@ impl<'a> ChunkIndexEntries<'a> {
                 })?;
                 Ok((entry.child_addr, entry.chunk_size, entry.filter_mask))
             }
-            Self::LinearSlots { slots } => match slots.get(index) {
-                Some(Some(entry)) => Ok((entry.child_addr, entry.chunk_size, entry.filter_mask)),
-                Some(None) => Ok((UNDEF_ADDR, 0, 0)),
-                None => Err(Error::InvalidFormat(
-                    "linear chunk index slot out of bounds".into(),
-                )),
-            },
+            Self::SparseSlots { slots, len } => {
+                if index >= *len {
+                    return Err(Error::InvalidFormat(
+                        "sparse chunk index slot out of bounds".into(),
+                    ));
+                }
+                match slots.binary_search_by_key(&index, |(slot, _)| *slot) {
+                    Ok(at) => {
+                        let entry = &slots[at].1;
+                        Ok((entry.child_addr, entry.chunk_size, entry.filter_mask))
+                    }
+                    Err(_) => Ok((UNDEF_ADDR, 0, 0)),
+                }
+            }
             Self::Reordered { entries, order } => {
                 let source = order.get(index).ok_or_else(|| {
                     Error::InvalidFormat("reordered chunk index slot out of bounds".into())
@@ -5309,7 +5338,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             .map_err(|_| Error::InvalidFormat("dataset element size exceeds usize".into()))?;
         validate_deflate_level(compression_level)?;
         let chunk_raw_bytes = validate_chunked_dataset_spec(spec, chunk_dims, element_size)?;
-        let (n_chunks_per_dim, total_chunks) = chunk_grid_counts(spec.shape, chunk_dims)?;
+        let (n_chunks_per_dim, _) = chunk_grid_counts(spec.shape, chunk_dims)?;
 
         chunk_entries.sort_by(|left, right| left.coords.cmp(&right.coords));
 
@@ -5352,48 +5381,43 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 self.sizeof_addr,
             )?;
         } else if chunk_index_type != WriterChunkIndexType::BTreeV2 {
-            let extensible_grid = if chunk_index_type == WriterChunkIndexType::ExtensibleArray {
-                let max_shape = spec.max_shape.unwrap_or(spec.shape);
-                Some(crate::format::chunk_grid::ChunkGrid::new(
-                    max_shape, chunk_dims,
-                )?)
-            } else {
-                None
-            };
-            // Extensible array: slots in its (swizzled, maximum) grid up to the
-            // highest one set (see `chunk_slot_order`).
-            let slot_count = match &extensible_grid {
-                Some(grid) => chunk_entries
-                    .iter()
-                    .map(|entry| grid.index(&entry.coords))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .max()
-                    .map_or(0, |m| m + 1),
-                None => total_chunks,
-            };
-            // The grid can be far larger than memory (a huge, sparse
-            // dataset); fail with an error instead of aborting.
-            let mut linear_slots = Vec::new();
-            linear_slots.try_reserve_exact(slot_count).map_err(|_| {
-                Error::Unsupported(format!(
-                    "chunk grid of {slot_count} chunks is too large to index in memory"
-                ))
-            })?;
-            linear_slots.resize(slot_count, None);
-            for entry in &chunk_entries {
-                let linear_index = if let Some(grid) = &extensible_grid {
-                    grid.index(&entry.coords)?
-                } else {
-                    chunk_linear_index_from_coords(&n_chunks_per_dim, chunk_dims, &entry.coords)?
-                };
-                let slot = linear_slots.get_mut(linear_index).ok_or_else(|| {
-                    Error::InvalidFormat("chunk linear index exceeds chunk grid".into())
-                })?;
-                *slot = Some(entry.clone());
+            // Each chunk's slot in the index: its row-major index in the
+            // maximum-dimension grid for a fixed array, with the unlimited
+            // dimension moved first for an extensible array (see
+            // `chunk_slot_order`). Only written chunks are held, so a huge,
+            // sparse grid costs memory for its chunks alone.
+            let max_shape = spec.max_shape.unwrap_or(spec.shape);
+            let grid = crate::format::chunk_grid::ChunkGrid::new(max_shape, chunk_dims)?;
+            let mut sparse_slots = chunk_entries
+                .iter()
+                .map(|entry| {
+                    // Chunks must lie inside the current extent.
+                    chunk_linear_index_from_coords(&n_chunks_per_dim, chunk_dims, &entry.coords)?;
+                    Ok((grid.index(&entry.coords)?, entry.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            sparse_slots.sort_by_key(|(slot, _)| *slot);
+            if sparse_slots.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(Error::InvalidFormat("chunk written twice".into()));
             }
-            let linear_entries = ChunkIndexEntries::LinearSlots {
-                slots: &linear_slots,
+            let slot_count = match chunk_index_type {
+                WriterChunkIndexType::ExtensibleArray => {
+                    sparse_slots.last().map_or(0, |(slot, _)| slot + 1)
+                }
+                _ => usize::try_from(
+                    max_shape
+                        .iter()
+                        .zip(chunk_dims)
+                        .try_fold(1u64, |acc, (&dim, &chunk)| {
+                            acc.checked_mul(dim.div_ceil(chunk))
+                        })
+                        .ok_or_else(|| Error::InvalidFormat("chunk grid size overflows".into()))?,
+                )
+                .map_err(|_| Error::InvalidFormat("chunk grid size exceeds usize".into()))?,
+            };
+            let linear_entries = ChunkIndexEntries::SparseSlots {
+                slots: &sparse_slots,
+                len: slot_count,
             };
 
             if chunk_index_type == WriterChunkIndexType::SingleChunk {
@@ -5417,25 +5441,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                     self.sizeof_size,
                 )?;
             } else if chunk_index_type == WriterChunkIndexType::FixedArray {
-                let order = chunk_slot_order(
-                    spec.max_shape.unwrap_or(spec.shape),
-                    chunk_dims,
-                    &n_chunks_per_dim,
-                    true,
-                )?;
-                let reordered;
-                let fa_entries = match &order {
-                    Some(order) => {
-                        reordered = ChunkIndexEntries::Reordered {
-                            entries: &linear_entries,
-                            order,
-                        };
-                        &reordered
-                    }
-                    None => &linear_entries,
-                };
                 let fixed_array_addr = self.write_fixed_array_chunk_index(
-                    fa_entries,
+                    &linear_entries,
                     FIXED_ARRAY_CHUNK_PAGE_BITS,
                     has_filters,
                     chunk_raw_bytes,
@@ -5986,18 +5993,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             let page_init_start = data_block.len();
             data_block.resize(page_init_start + page_init_len, 0);
             let mut initialized = vec![false; page_count];
-            for (page_index, page_initialized) in initialized.iter_mut().enumerate() {
-                let entry_start = page_index * page_elements;
-                let entry_end = entry_start.saturating_add(page_elements).min(entry_count);
-                for entry_index in entry_start..entry_end {
-                    if entries.entry_at(entry_index)?.0 != UNDEF_ADDR {
-                        *page_initialized = true;
-                        break;
-                    }
-                }
-                if *page_initialized {
-                    data_block[page_init_start + page_index / 8] |= 0x80 >> (page_index % 8);
-                }
+            let mut from = 0;
+            while let Some(slot) = entries.next_set_slot(from, entry_count)? {
+                let page_index = slot / page_elements;
+                initialized[page_index] = true;
+                data_block[page_init_start + page_index / 8] |= 0x80 >> (page_index % 8);
+                from = (page_index + 1).saturating_mul(page_elements);
             }
             let prefix_checksum = checksum_metadata(&data_block);
             data_block.extend_from_slice(&prefix_checksum.to_le_bytes());
@@ -6128,10 +6129,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let sa = usize::from(self.sizeof_addr);
         let entry_count = entries.len();
         let mut set = Vec::new();
-        for i in 0..entry_count {
-            if entries.entry_at(i)?.0 != UNDEF_ADDR {
-                set.push(i);
-            }
+        let mut from = 0;
+        while let Some(slot) = entries.next_set_slot(from, entry_count)? {
+            set.push(slot);
+            from = slot + 1;
         }
         let Some(&last_set) = set.last() else {
             // libhdf5 creates the index with the first chunk; until then the
