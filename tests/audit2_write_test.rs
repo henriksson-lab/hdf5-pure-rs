@@ -244,3 +244,118 @@ with h5py.File(sys.argv[1], "r") as f:
         );
     }
 }
+
+/// Datasets with no chunks yet get an undefined index address, as libhdf5
+/// writes them with late allocation, instead of being refused; libhdf5
+/// creates the index when it writes the first chunk.
+#[test]
+fn chunked_datasets_without_chunks_are_written_with_an_undefined_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty_index.h5");
+    {
+        let mut file = WritableFile::create(&path).unwrap();
+        file.new_dataset_builder("ea")
+            .shape(&[0])
+            .chunk(&[4])
+            .resizable()
+            .write::<i32>(&[])
+            .unwrap();
+        file.new_dataset_builder("ea2")
+            .shape(&[0, 3])
+            .chunk(&[2, 3])
+            .max_shape(&[u64::MAX, 3])
+            .write::<f64>(&[])
+            .unwrap();
+        ChunkedDatasetStream::new::<i32>("/", "v1", &[8], &[4])
+            .unwrap()
+            .chunk_index(hdf5_pure_rust::ChunkIndexChoice::BTreeV1)
+            .finish(&mut file)
+            .unwrap();
+        file.flush().unwrap();
+    }
+    {
+        let file = File::open(&path).unwrap();
+        assert!(file
+            .dataset("ea")
+            .unwrap()
+            .read::<i32>()
+            .unwrap()
+            .is_empty());
+        assert_eq!(file.dataset("v1").unwrap().read::<i32>().unwrap(), [0; 8]);
+    }
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        let chunk: Vec<u8> = [1i32, 2, 3, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert!(matches!(
+            file.write_chunk("v1", &[0], &chunk),
+            Err(hdf5_pure_rust::Error::Unsupported(_))
+        ));
+    }
+    if has_h5py() {
+        run_python(
+            r#"
+import sys, h5py, numpy as np
+with h5py.File(sys.argv[1], "r+") as f:
+    f["ea"].resize((10,)); f["ea"][:] = np.arange(10)
+    f["ea2"].resize((5, 3)); f["ea2"][:] = np.arange(15).reshape(5, 3)
+    f["v1"][4:8] = [5, 6, 7, 8]
+"#,
+            &path,
+        );
+        let file = File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("ea").unwrap().read::<i32>().unwrap(),
+            (0..10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            file.dataset("ea2").unwrap().read::<f64>().unwrap()[14],
+            14.0
+        );
+        assert_eq!(
+            file.dataset("v1").unwrap().read::<i32>().unwrap(),
+            [0, 0, 0, 0, 5, 6, 7, 8]
+        );
+    }
+}
+
+/// Removing the only link to an object leaves it unreachable (libhdf5
+/// would also free its space) instead of being refused.
+#[test]
+fn unlinking_the_last_hard_link_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unlink.h5");
+    {
+        let mut file = WritableFile::create(&path).unwrap();
+        file.new_dataset_builder("victim")
+            .shape(&[2])
+            .write::<i32>(&[1, 2])
+            .unwrap();
+        file.new_dataset_builder("keep")
+            .shape(&[1])
+            .write::<i32>(&[7])
+            .unwrap();
+        file.create_group("g").unwrap();
+        file.flush().unwrap();
+    }
+    {
+        let mut file = MutableFile::open_rw(&path).unwrap();
+        file.unlink_group_link("/", "victim").unwrap();
+        file.unlink_group_link("/", "g").unwrap();
+    }
+    let file = File::open(&path).unwrap();
+    assert_eq!(file.member_names().unwrap(), ["keep"]);
+    assert_eq!(file.dataset("keep").unwrap().read::<i32>().unwrap(), [7]);
+    if has_h5py() {
+        run_python(
+            r#"
+import sys, h5py
+with h5py.File(sys.argv[1], "r") as f:
+    assert list(f) == ["keep"], list(f)
+"#,
+            &path,
+        );
+    }
+}

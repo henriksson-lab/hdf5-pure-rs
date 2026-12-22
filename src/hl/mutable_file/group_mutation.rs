@@ -627,16 +627,7 @@ impl MutableFile {
             let target_addr = location.hard_link_addr.ok_or_else(|| {
                 Error::InvalidFormat("hard link message is missing target address".into())
             })?;
-            if !self.decrement_object_refcount_if_present(target_addr)? {
-                let same_parent_links =
-                    self.count_compact_hard_links_to_addr(group.addr(), target_addr)?;
-                if same_parent_links <= 1 {
-                    return Err(Error::Unsupported(
-                        "hard-link deletion without explicit object refcount requires another compact hard link to the same target in the parent group"
-                            .into(),
-                    ));
-                }
-            }
+            self.release_hard_link_target(target_addr)?;
         }
         self.remove_object_header_message(&location.message, null_len)?;
         self.write_handle.flush()?;
@@ -651,16 +642,7 @@ impl MutableFile {
             let target_addr = link.hard_link_addr.ok_or_else(|| {
                 Error::InvalidFormat("hard link message is missing target address".into())
             })?;
-            if !self.decrement_object_refcount_if_present(target_addr)? {
-                let same_parent_links =
-                    self.count_dense_hard_links_to_addr(&location, target_addr)?;
-                if same_parent_links <= 1 {
-                    return Err(Error::Unsupported(
-                        "dense hard-link deletion without explicit object refcount requires another dense hard link to the same target in the parent group"
-                            .into(),
-                    ));
-                }
-            }
+            self.release_hard_link_target(target_addr)?;
         }
 
         let record_size = usize::from(location.btree.record_size);
@@ -710,34 +692,6 @@ impl MutableFile {
         self.write_handle.flush()?;
         self.reopen_reader()?;
         Ok(())
-    }
-
-    fn count_dense_hard_links_to_addr(
-        &self,
-        location: &DenseLinkLocation,
-        target_addr: u64,
-    ) -> Result<usize> {
-        let record_size = usize::from(location.btree.record_size);
-        if record_size == 0 || !location.leaf_records.len().is_multiple_of(record_size) {
-            return Err(Error::InvalidFormat(
-                "dense link records have inconsistent sizes".into(),
-            ));
-        }
-
-        let heap_id_len = usize::from(location.heap.heap_id_len);
-        let mut guard = self.inner.lock();
-        let mut count = 0usize;
-        for record in location.leaf_records.chunks_exact(record_size) {
-            let heap_id = checked_window(record, 4, heap_id_len, "dense link heap ID")?;
-            let raw_data = location
-                .heap
-                .read_managed_object(&mut guard.reader, heap_id)?;
-            let link = compact_link_view(&raw_data, guard.superblock.sizeof_addr)?;
-            if link.link_type == LinkType::Hard && link.hard_link_addr == Some(target_addr) {
-                count += 1;
-            }
-        }
-        Ok(count)
     }
 
     /// Rename a link in a compact or supported dense group.
@@ -1902,12 +1856,22 @@ impl MutableFile {
         Ok(())
     }
 
-    fn decrement_object_refcount_if_present(&mut self, object_addr: u64) -> Result<bool> {
-        let Some(update) = self.plan_object_refcount_decrement(object_addr)? else {
-            return Ok(false);
-        };
-        self.apply_object_refcount_decrement(update)?;
-        Ok(true)
+    /// Drop one hard link's reference to `object_addr` (H5O_link with -1).
+    /// With other references left, the refcount message is decremented. The
+    /// last reference leaves the object unreachable: libhdf5 then frees its
+    /// header and storage, while this writer, which never reuses file
+    /// space, leaves them in place as dead space. That also keeps the
+    /// object intact if the file's refcount undercounts its links.
+    fn release_hard_link_target(&mut self, object_addr: u64) -> Result<()> {
+        match self.find_object_refcount_location(object_addr)? {
+            Some(location) if location.count > 1 => {
+                let update = self
+                    .plan_object_refcount_decrement(object_addr)?
+                    .ok_or_else(|| Error::InvalidFormat("object refcount vanished".into()))?;
+                self.apply_object_refcount_decrement(update)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn plan_object_refcount_decrement(
@@ -1948,47 +1912,6 @@ impl MutableFile {
     ) -> Result<Option<ObjectRefcountLocation>> {
         let mut guard = self.inner.lock();
         ObjectHeader::read_with_refcount_location(&mut guard.reader, object_addr)
-    }
-
-    fn count_compact_hard_links_to_addr(&self, oh_addr: u64, target_addr: u64) -> Result<usize> {
-        let mut guard = self.inner.lock();
-        let sizeof_addr = guard.superblock.sizeof_addr;
-        let header = ObjectHeader::read_at(&mut guard.reader, oh_addr)?;
-        if header.version != 2
-            || header
-                .messages
-                .iter()
-                .any(|message| message.msg_type == object_header::MSG_SYMBOL_TABLE)
-        {
-            return Err(Error::Unsupported(
-                "hard-link deletion without explicit refcount supports only v2 compact parent groups"
-                    .into(),
-            ));
-        }
-        if let Some(info) = header
-            .messages
-            .iter()
-            .find(|message| message.msg_type == object_header::MSG_LINK_INFO)
-        {
-            if LinkInfoMessage::decode(&info.data, sizeof_addr)?.has_dense_storage() {
-                return Err(Error::Unsupported(
-                    "hard-link deletion without explicit refcount does not support dense parent links"
-                        .into(),
-                ));
-            }
-        }
-        let mut count = 0;
-        for raw in header
-            .messages
-            .iter()
-            .filter(|message| message.msg_type == object_header::MSG_LINK)
-        {
-            let link = compact_link_view(&raw.data, sizeof_addr)?;
-            if link.link_type == LinkType::Hard && link.hard_link_addr == Some(target_addr) {
-                count += 1;
-            }
-        }
-        Ok(count)
     }
 
     fn compact_messages_for_append(

@@ -132,6 +132,18 @@ impl MutableFile {
             .layout
             .chunk_index_addr
             .ok_or_else(|| Error::InvalidFormat("chunked dataset missing B-tree address".into()))?;
+        if crate::io::reader::is_undef_addr(index_addr)
+            && matches!(
+                index_kind,
+                WritableChunkIndexKind::BTreeV1 | WritableChunkIndexKind::BTreeV2
+            )
+        {
+            // libhdf5 creates the index with the first chunk (late
+            // allocation); this mutator only edits existing indexes.
+            return Err(Error::Unsupported(
+                "write_chunk cannot create the chunk index of a dataset with no chunks yet".into(),
+            ));
+        }
 
         match index_kind {
             WritableChunkIndexKind::BTreeV1 => {

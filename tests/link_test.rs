@@ -696,7 +696,7 @@ fn test_group_compat_unlink_nested_dense_soft_and_external_links() {
 }
 
 #[test]
-fn test_group_compat_unlink_dense_root_hard_link_is_unsupported() {
+fn test_group_compat_unlink_dense_root_last_hard_link() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
         .path()
@@ -715,17 +715,18 @@ fn test_group_compat_unlink_dense_root_hard_link_is_unsupported() {
 
     let file = File::open_rw(&path).unwrap();
     let root = file.root_group().unwrap();
-    let err = root.unlink("data_08").unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)));
-    assert!(root.link_exists("data_08").unwrap());
+    // The only link to the dataset: it becomes unreachable (libhdf5 would
+    // also free it).
+    root.unlink("data_08").unwrap();
+    assert!(!root.link_exists("data_08").unwrap());
     assert!(root.link_exists("soft_alias").unwrap());
-    assert_i32_dataset_values(&file.dataset("data_08").unwrap(), &[8]).unwrap();
 
     let reopened = File::open(&path).unwrap();
-    assert!(file_has_member(&reopened, "data_08").unwrap());
+    assert!(!file_has_member(&reopened, "data_08").unwrap());
     let reopened_root = reopened.root_group().unwrap();
     assert!(reopened_root.link_exists("soft_alias").unwrap());
-    assert_i32_dataset_values(&reopened.dataset("data_08").unwrap(), &[8]).unwrap();
+    assert!(reopened.dataset("data_08").is_err());
+    assert_i32_dataset_values(&reopened.dataset("data_07").unwrap(), &[7]).unwrap();
 }
 
 #[test]

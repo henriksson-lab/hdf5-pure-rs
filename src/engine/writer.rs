@@ -5337,13 +5337,13 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         }
 
         if index == ChunkIndexChoice::BTreeV1 {
-            if chunk_entries.is_empty() {
-                return Err(Error::InvalidFormat(
-                    "a v1 B-tree chunk index needs at least one written chunk".into(),
-                ));
-            }
-            let btree_addr =
-                self.write_btree_v1_chunk_index(&chunk_entries, chunk_dims, element_size_u32)?;
+            // No chunks yet: like libhdf5 with late allocation, the index
+            // address stays undefined until the first chunk is written.
+            let btree_addr = if chunk_entries.is_empty() {
+                UNDEF_ADDR
+            } else {
+                self.write_btree_v1_chunk_index(&chunk_entries, chunk_dims, element_size_u32)?
+            };
             encode_btree_v1_chunk_layout_v3_into(
                 &mut layout_bytes,
                 btree_addr,
@@ -5743,9 +5743,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         unfiltered_chunk_bytes: usize,
     ) -> Result<u64> {
         if entries.is_empty() {
-            return Err(Error::InvalidFormat(
-                "cannot write empty v2 B-tree chunk index".into(),
-            ));
+            // libhdf5 creates the index with the first chunk; until then the
+            // layout's index address is undefined.
+            return Ok(UNDEF_ADDR);
         }
         let chunk_size_len = if filtered {
             filtered_chunk_size_len_v4(unfiltered_chunk_bytes)
@@ -6134,9 +6134,9 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             }
         }
         let Some(&last_set) = set.last() else {
-            return Err(Error::InvalidFormat(
-                "cannot write empty extensible-array chunk index".into(),
-            ));
+            // libhdf5 creates the index with the first chunk; until then the
+            // layout's index address is undefined.
+            return Ok(UNDEF_ADDR);
         };
         let chunk_size_len = if filtered {
             filtered_chunk_size_len_v4(unfiltered_chunk_bytes)
