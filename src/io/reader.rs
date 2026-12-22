@@ -17,6 +17,9 @@ pub struct HdfReader<R: Read + Seek> {
     base_addr: u64,
     superblock_extension: Option<u64>,
     pub(crate) shared_message_indexes: Option<Vec<SharedMessageIndex>>,
+    /// The file is opened for writing (H5F_ACC_RDWR); libhdf5 applies
+    /// extra checks then.
+    write_intent: bool,
 }
 
 impl<R: Read + Seek> HdfReader<R> {
@@ -30,7 +33,18 @@ impl<R: Read + Seek> HdfReader<R> {
             base_addr: 0,
             superblock_extension: None,
             shared_message_indexes: None,
+            write_intent: false,
         }
+    }
+
+    /// Mark the file as opened for writing.
+    pub fn set_write_intent(&mut self, write_intent: bool) {
+        self.write_intent = write_intent;
+    }
+
+    /// Whether the file is opened for writing.
+    pub fn write_intent(&self) -> bool {
+        self.write_intent
     }
 
     /// Set the address size (from superblock).

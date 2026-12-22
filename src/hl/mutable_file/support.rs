@@ -106,6 +106,7 @@ impl MutableFile {
     pub(super) fn reopen_reader(&mut self) -> Result<()> {
         let read_file = fs::File::open(&self.path)?;
         let mut reader = HdfReader::new(BufReader::new(read_file));
+        reader.set_write_intent(true);
         let superblock = Superblock::read(&mut reader)?;
         self.superblock = superblock.clone();
         let mut inner = self.inner.lock();

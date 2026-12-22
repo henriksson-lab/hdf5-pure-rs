@@ -9,6 +9,7 @@
 mod cache;
 mod chunk;
 mod msg;
+pub use msg::validate_message_body;
 mod shared;
 
 pub(crate) use shared::{
@@ -46,7 +47,6 @@ pub(super) const SHARED_REFERENCE_VERSION_1: u8 = 1;
 pub(super) const SHARED_REFERENCE_VERSION_2: u8 = 2;
 pub(super) const SHARED_REFERENCE_VERSION_3: u8 = 3;
 pub(super) const SHARED_TYPE_SOHM: u8 = 1;
-pub(super) const SHARED_TYPE_COMMITTED: u8 = 2;
 pub(super) const SHARED_HEAP_ID_LEN: usize = 8;
 
 // Message type IDs

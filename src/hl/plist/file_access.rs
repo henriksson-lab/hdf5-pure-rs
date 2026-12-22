@@ -47,6 +47,7 @@ pub struct FileAccess {
     ros3_default_page_buffer_applied: bool,
     core_write_tracking: bool,
     map_iterate_hints: Option<String>,
+    relax_file_integrity_checks: u64,
     object_flush_cb: bool,
 }
 
@@ -156,6 +157,7 @@ impl Default for FileAccess {
             core_write_tracking: false,
             map_iterate_hints: None,
             object_flush_cb: false,
+            relax_file_integrity_checks: 0,
         }
     }
 }
@@ -847,10 +849,29 @@ impl FileAccess {
         0
     }
 
-    /// Relaxed file-integrity-check flags.
+    /// Relaxed file-integrity-check flags (H5Pget_relax_file_integrity_checks).
     pub fn relax_file_integrity_checks(&self) -> u64 {
-        0
+        self.relax_file_integrity_checks
     }
+
+    /// Relax file-integrity checks (H5Pset_relax_file_integrity_checks).
+    /// The only flag is [`Self::RFIC_UNUSUAL_NUM_UNUSED_NUMERIC_BITS`]:
+    /// accept numeric types with many unused bits in headers without a
+    /// checksum. Unknown flags are rejected.
+    pub fn set_relax_file_integrity_checks(&mut self, flags: u64) -> crate::Result<()> {
+        if flags & !Self::RFIC_ALL != 0 {
+            return Err(crate::Error::InvalidFormat(format!(
+                "invalid file integrity check flags {flags:#x}"
+            )));
+        }
+        self.relax_file_integrity_checks = flags;
+        Ok(())
+    }
+
+    /// H5F_RFIC_UNUSUAL_NUM_UNUSED_NUMERIC_BITS.
+    pub const RFIC_UNUSUAL_NUM_UNUSED_NUMERIC_BITS: u64 = 0x0001;
+    /// H5F_RFIC_ALL.
+    pub const RFIC_ALL: u64 = Self::RFIC_UNUSUAL_NUM_UNUSED_NUMERIC_BITS;
 
     /// Map API iteration hints. The Map API is intentionally not implemented.
     pub fn map_iterate_hints(&self) -> Option<()> {

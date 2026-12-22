@@ -132,3 +132,95 @@ fn region_references_keep_their_identity_in_values() {
     assert!(matches!(refs[0], H5Value::Raw(_)), "{:?}", refs[0]);
     assert_ne!(refs[0], refs[1], "distinct region references must differ");
 }
+
+#[test]
+fn unallocated_dataset_with_undefined_fill_has_no_data() {
+    // H5D__read: no storage, undefined fill value, fill time "alloc".
+    let file = open("audit2_fill_l0.h5").unwrap();
+    let err = file
+        .dataset("f_t0_a1_d2")
+        .unwrap()
+        .read::<i32>()
+        .unwrap_err();
+    assert!(err.to_string().contains("no data can be read"), "{err}");
+    // A defined fill value (or the default) still reads.
+    assert_eq!(
+        file.dataset("f_t0_a1_d1").unwrap().read::<u32>().unwrap(),
+        [0x1122_3344; 6]
+    );
+    assert_eq!(
+        file.dataset("f_t0_a1_d0").unwrap().read::<i32>().unwrap(),
+        [0; 6]
+    );
+}
+
+#[test]
+fn superblock_extension_is_validated_on_open() {
+    // CVE-2020-10810: truncated file-space info message.
+    assert!(open("cve_2020_10810.h5").is_err());
+    // CVE-2020-10812: metadata cache image beyond the end of the file.
+    assert!(open("cve_2020_10812.h5").is_err());
+    // Version-0 file-space info (old libhdf5) and paged files still open.
+    open("aggr.h5").unwrap();
+}
+
+#[test]
+fn numeric_types_with_mostly_unused_bits_need_relaxed_checks() {
+    use hdf5_pure_rust::hl::plist::file_access::FileAccess;
+    // A 1000-byte type with 32 bits of precision in a v1 (unchecksummed)
+    // header: libhdf5 treats it as corruption unless relaxed.
+    let file = open("tmisc38b.h5").unwrap();
+    let err = file
+        .dataset("unusual_datatype")
+        .unwrap()
+        .info()
+        .unwrap_err();
+    assert!(err.to_string().contains("unused bits"), "{err}");
+    let mut fapl = FileAccess::default();
+    fapl.set_relax_file_integrity_checks(FileAccess::RFIC_UNUSUAL_NUM_UNUSED_NUMERIC_BITS)
+        .unwrap();
+    file.set_access_plist(fapl);
+    file.dataset("unusual_datatype").unwrap().info().unwrap();
+    assert!(FileAccess::default()
+        .set_relax_file_integrity_checks(2)
+        .is_err());
+}
+
+#[test]
+fn compound_types_need_members() {
+    let file = open("bad_compound.h5").unwrap();
+    let err = file.dataset("dataset").unwrap().info().unwrap_err();
+    assert!(err.to_string().contains("members: 0"), "{err}");
+}
+
+#[test]
+fn v3_file_still_marked_open_for_write_refuses_writers() {
+    use hdf5_pure_rust::format::checksum::checksum_metadata;
+    use hdf5_pure_rust::MutableFile;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("marked.h5");
+    // A v3 superblock (libver latest) from the reference set.
+    std::fs::copy(format!("{DIR}/audit2_values_v5.h5"), &path).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes[8], 3, "fixture must have a v3 superblock");
+    let sizeof_addr = usize::from(bytes[9]);
+    let checksum_at = 12 + 4 * sizeof_addr;
+    let set_flags = |bytes: &mut Vec<u8>, flags: u8| {
+        bytes[11] = flags;
+        let sum = checksum_metadata(&bytes[..checksum_at]);
+        bytes[checksum_at..checksum_at + 4].copy_from_slice(&sum.to_le_bytes());
+    };
+    set_flags(&mut bytes, 0x01);
+    std::fs::write(&path, &bytes).unwrap();
+    File::open(&path).expect("readers may open a file a writer left marked");
+    let err = MutableFile::open_rw(&path)
+        .err()
+        .expect("writers are refused");
+    assert!(err.to_string().contains("already open for write"), "{err}");
+    set_flags(&mut bytes, 0x08);
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(
+        File::open(&path).is_err(),
+        "unknown status flag bits are rejected"
+    );
+}

@@ -26,8 +26,7 @@ use super::{
     MSG_HEADER_CONTINUATION, MSG_LAYOUT, MSG_LINK, MSG_LINK_INFO, MSG_MDCI, MSG_NIL,
     MSG_OBJ_REF_COUNT, MSG_SHARED_MSG_TABLE, MSG_SYMBOL_TABLE, SHARED_HEAP_ID_LEN,
     SHARED_MESSAGE_MAX_INDEXES, SHARED_MESSAGE_TABLE_VERSION, SHARED_REFERENCE_VERSION_1,
-    SHARED_REFERENCE_VERSION_2, SHARED_REFERENCE_VERSION_3, SHARED_TYPE_COMMITTED,
-    SHARED_TYPE_SOHM,
+    SHARED_REFERENCE_VERSION_2, SHARED_REFERENCE_VERSION_3, SHARED_TYPE_SOHM,
 };
 
 const MSG_FLAG_DONTSHARE: u8 = 0x04;
@@ -68,8 +67,20 @@ pub(super) fn read_v1_messages<R: Read + Seek>(
 
         let msg_type = reader.read_u16()?;
         let msg_size = u64::from(reader.read_u16()?);
+        // v1 message sizes are multiples of 8 (H5O_ALIGN_OH), and v1
+        // headers can't hold a reference-count message.
+        if msg_size % 8 != 0 {
+            return Err(Error::InvalidFormat(format!(
+                "object header v1 message {msg_type:#06x} size {msg_size} is not aligned"
+            )));
+        }
+        if msg_type == MSG_OBJ_REF_COUNT {
+            return Err(Error::InvalidFormat(
+                "object header version 1 does not support reference count message".into(),
+            ));
+        }
         let msg_flags = reader.read_u8()?;
-        validate_message_flags(msg_type, msg_flags)?;
+        validate_message_flags(msg_type, msg_flags, reader.write_intent())?;
         reader.skip(3)?;
 
         // Aligned message size (v1 messages are 8-byte aligned)
@@ -188,7 +199,7 @@ pub(super) fn read_v2_messages<R: Read + Seek>(
         let msg_type = u16::from(reader.read_u8()?);
         let msg_size = u64::from(reader.read_u16()?);
         let msg_flags = reader.read_u8()?;
-        validate_message_flags(msg_type, msg_flags)?;
+        validate_message_flags(msg_type, msg_flags, reader.write_intent())?;
 
         let creation_index = if has_crt_order {
             Some(reader.read_u16()?)
@@ -352,12 +363,12 @@ fn shared_message_reference_validation_len<R: Read + Seek>(
         )?,
         SHARED_REFERENCE_VERSION_3 => match version_and_type[1] {
             SHARED_TYPE_SOHM => checked_usize_add(2, SHARED_HEAP_ID_LEN, "shared SOHM reference")?,
-            SHARED_TYPE_COMMITTED => checked_usize_add(
+            // Any type other than SOHM is committed (H5O__shared_decode).
+            _ => checked_usize_add(
                 2,
                 usize::from(reader.sizeof_addr()),
                 "shared message v3 address",
             )?,
-            _ => version_and_type.len(),
         },
         _ => version_and_type.len(),
     };
@@ -368,6 +379,25 @@ fn shared_message_reference_validation_len<R: Read + Seek>(
 /// the shared reference; for unshared messages we delegate to each message
 /// type's own `decode`/`validate` routine.
 fn validate_message_payload(
+    msg_type: u16,
+    _msg_flags: u8,
+    data: &[u8],
+    _sizeof_addr: u8,
+    _sizeof_size: u8,
+) -> Result<()> {
+    // H5O__chunk_deserialize decodes only continuation, reference-count
+    // and modification-time messages while reading a header; every other
+    // message is decoded where it is used, so one corrupt or unsupported
+    // message does not make the whole object unreadable.
+    if msg_type == MSG_OBJ_REF_COUNT {
+        decode_refcount_message(data)?;
+    }
+    Ok(())
+}
+
+/// Fully decode a message body (used for the superblock extension, whose
+/// messages libhdf5 reads when the file is opened).
+pub fn validate_message_body(
     msg_type: u16,
     msg_flags: u8,
     data: &[u8],
@@ -620,6 +650,36 @@ fn validate_metadata_cache_image_message(
 fn validate_file_space_info_message(data: &[u8], sizeof_addr: u8, sizeof_size: u8) -> Result<()> {
     let mut pos = 0usize;
     let version = read_u8_at(data, &mut pos, "file-space info version")?;
+    if version == 0 {
+        // Deprecated version 0 (H5O__fsinfo_decode): strategy, threshold,
+        // and for the "all persist" strategy six free-space addresses.
+        let strategy = read_u8_at(data, &mut pos, "file-space info strategy")?;
+        read_le_uint_at(
+            data,
+            &mut pos,
+            usize::from(sizeof_size),
+            "file-space info threshold",
+        )?;
+        match strategy {
+            1 => {
+                for _ in 0..6 {
+                    read_le_uint_at(
+                        data,
+                        &mut pos,
+                        usize::from(sizeof_addr),
+                        "file-space info free-space-manager address",
+                    )?;
+                }
+            }
+            2..=4 => {}
+            _ => {
+                return Err(Error::InvalidFormat(format!(
+                    "invalid file space strategy {strategy}"
+                )))
+            }
+        }
+        return Ok(());
+    }
     if version != 1 {
         return Err(Error::InvalidFormat(format!(
             "file-space info message version {version}"
@@ -670,7 +730,7 @@ fn validate_file_space_info_message(data: &[u8], sizeof_addr: u8, sizeof_size: u
 }
 
 /// Validate message flags against their native object-header meaning.
-fn validate_message_flags(msg_type: u16, msg_flags: u8) -> Result<()> {
+fn validate_message_flags(msg_type: u16, msg_flags: u8, write_intent: bool) -> Result<()> {
     if msg_flags & MSG_FLAG_SHARED != 0 && msg_flags & MSG_FLAG_DONTSHARE != 0 {
         return Err(Error::InvalidFormat(
             "object header message flags contain shared and do-not-share".into(),
@@ -689,7 +749,10 @@ fn validate_message_flags(msg_type: u16, msg_flags: u8) -> Result<()> {
         ));
     }
     let known = msg_type <= MSG_MDCI && msg_type != MSG_BOGUS;
-    if !known && msg_flags & MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS != 0 {
+    if !known
+        && (msg_flags & MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS != 0
+            || (write_intent && msg_flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0))
+    {
         return Err(Error::Unsupported(format!(
             "unknown object header message {msg_type:#06x} requires support"
         )));
@@ -822,7 +885,7 @@ fn validate_shared_message_reference(data: &[u8], sizeof_addr: u8, sizeof_size: 
                     ));
                 }
             }
-            SHARED_TYPE_COMMITTED => {
+            _ => {
                 let expected_len =
                     2usize
                         .checked_add(usize::from(sizeof_addr))
@@ -842,11 +905,6 @@ fn validate_shared_message_reference(data: &[u8], sizeof_addr: u8, sizeof_size: 
                         "shared object-header message address is undefined".into(),
                     ));
                 }
-            }
-            _ => {
-                return Err(Error::InvalidFormat(
-                    "shared object-header message type is invalid".into(),
-                ));
             }
         },
         _ => {
@@ -942,13 +1000,17 @@ mod tests {
 
     #[test]
     fn object_header_messages_reject_bad_flag_combinations() {
-        assert!(validate_message_flags(MSG_DATATYPE, MSG_FLAG_SHAREABLE).is_ok());
-        assert!(validate_message_flags(MSG_LAYOUT, MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS).is_ok());
-        assert!(validate_message_flags(MSG_LAYOUT, MSG_FLAG_SHAREABLE).is_err());
+        assert!(validate_message_flags(MSG_DATATYPE, MSG_FLAG_SHAREABLE, false).is_ok());
+        assert!(validate_message_flags(MSG_LAYOUT, MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, false).is_ok());
+        assert!(validate_message_flags(MSG_LAYOUT, MSG_FLAG_SHAREABLE, false).is_err());
         assert!(matches!(
-            validate_message_flags(0x0100, MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS),
+            validate_message_flags(0x0100, MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS, false),
             Err(Error::Unsupported(_))
         ));
+        // "Fail if unknown and open for write" only applies to writers.
+        let on_write = MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE;
+        assert!(validate_message_flags(0x0100, on_write, false).is_ok());
+        assert!(validate_message_flags(0x0100, on_write, true).is_err());
 
         let mut messages = Vec::new();
         let mut continuations = Vec::new();

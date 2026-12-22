@@ -240,6 +240,12 @@ impl DatatypeMessage {
                     "variable-length datatype has invalid class type".into(),
                 ));
             }
+            // H5O__dtype_decode_helper: "invalid number of members: 0".
+            DatatypeClass::Compound if class_bits[0] == 0 && class_bits[1] == 0 => {
+                return Err(Error::InvalidFormat(
+                    "invalid number of compound datatype members: 0".into(),
+                ));
+            }
             _ => {}
         }
 
@@ -464,6 +470,41 @@ impl DatatypeMessage {
             Some(u16::from(self.class_bits[0]) | (u16::from(self.class_bits[1]) << 8))
         } else {
             None
+        }
+    }
+
+    /// H5T_is_numeric_with_unusual_unused_bits, applied to this type and
+    /// every type nested in it (as each nested decode in
+    /// H5O__dtype_decode_helper checks it): an integer, float or bitfield
+    /// wider than one byte whose precision plus offset covers less than
+    /// half its bits. libhdf5 refuses such types from headers without a
+    /// checksum as likely corruption.
+    pub fn has_unusual_unused_bits(&self) -> bool {
+        match self.class {
+            DatatypeClass::FixedPoint | DatatypeClass::BitField | DatatypeClass::FloatingPoint => {
+                let (Some(precision), Some(offset)) = (self.precision(), self.bit_offset()) else {
+                    return false;
+                };
+                let size_bits = u64::from(self.size) * 8;
+                let precision = u64::from(precision);
+                self.size > 1
+                    && precision < size_bits
+                    && size_bits > 2 * (precision + u64::from(offset))
+            }
+            DatatypeClass::Enum => self
+                .enum_base()
+                .is_ok_and(|base| base.has_unusual_unused_bits()),
+            DatatypeClass::Array => self
+                .array_base()
+                .is_ok_and(|base| base.has_unusual_unused_bits()),
+            DatatypeClass::VarLen => self
+                .vlen_base()
+                .is_ok_and(|base| base.is_some_and(|base| base.has_unusual_unused_bits())),
+            DatatypeClass::Compound => self.compound_fields_iter().is_ok_and(|mut fields| {
+                fields
+                    .any(|field| field.is_ok_and(|field| field.datatype.has_unusual_unused_bits()))
+            }),
+            _ => false,
         }
     }
 

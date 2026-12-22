@@ -8495,7 +8495,9 @@ pub fn H5O_SHARED_DECODE_WITH_CONTEXT(
                 })?;
                 Ok(SharedMessageReference::V3Sohm { heap_id })
             }
-            2 => {
+            // H5O__shared_decode: any type other than SOHM is a committed
+            // (object-header address) reference.
+            _ => {
                 let addr_end =
                     checked_add(2, usize::from(sizeof_addr), "shared message v3 address")?;
                 if bytes.len() < addr_end {
@@ -8516,9 +8518,6 @@ pub fn H5O_SHARED_DECODE_WITH_CONTEXT(
                 }
                 Ok(SharedMessageReference::V3Committed { addr })
             }
-            _ => Err(Error::InvalidFormat(
-                "shared object-header message type is invalid".into(),
-            )),
         },
         _ => Err(Error::InvalidFormat(
             "shared object-header message version is invalid".into(),

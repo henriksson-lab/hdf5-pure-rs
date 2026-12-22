@@ -33,6 +33,24 @@ use hdf5_pure_rust::io::HdfReader;
 
 use std::io::Cursor;
 
+/// Read a header and fully decode each message body. Bodies are decoded
+/// when used (as in libhdf5), so header reads alone no longer check them.
+fn read_and_decode<R: std::io::Read + std::io::Seek>(
+    reader: &mut HdfReader<R>,
+) -> hdf5_pure_rust::Result<ObjectHeader> {
+    let header = ObjectHeader::read_at(reader, 0)?;
+    for msg in &header.messages {
+        hdf5_pure_rust::format::object_header::validate_message_body(
+            msg.msg_type,
+            msg.flags,
+            &msg.data,
+            reader.sizeof_addr(),
+            reader.sizeof_size(),
+        )?;
+    }
+    Ok(header)
+}
+
 #[test]
 fn test_invalid_signature() {
     let data = vec![0u8; 64];
@@ -322,7 +340,7 @@ fn test_object_header_rejects_malformed_shared_message_payloads() {
         let aligned_size = (payload.len() + 7) & !7;
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&msg_type.to_le_bytes());
-        chunk.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        chunk.extend_from_slice(&(aligned_size as u16).to_le_bytes());
         chunk.push(flags);
         chunk.extend_from_slice(&[0; 3]);
         chunk.extend_from_slice(payload);
@@ -358,7 +376,6 @@ fn test_object_header_rejects_malformed_shared_message_payloads() {
         ),
         v1_header(MSG_SHARED_MSG_TABLE, 0, &[0, 64, 0, 0, 0, 0, 0, 0, 0, 0]),
         v1_header(MSG_DATATYPE, shared_flag, &[4, 2, 64, 0, 0, 0, 0, 0, 0, 0]),
-        v1_header(MSG_DATATYPE, shared_flag, &[3, 3, 64, 0, 0, 0, 0, 0, 0, 0]),
         v1_header(MSG_DATATYPE, shared_flag, &[3, 2, 64, 0, 0]),
         v1_header(
             MSG_DATATYPE,
@@ -367,8 +384,8 @@ fn test_object_header_rejects_malformed_shared_message_payloads() {
         ),
     ] {
         let mut reader = HdfReader::new(Cursor::new(data));
-        let err = ObjectHeader::read_at(&mut reader, 0)
-            .expect_err("malformed shared-message payload should fail");
+        let err =
+            read_and_decode(&mut reader).expect_err("malformed shared-message payload should fail");
         assert!(matches!(err, hdf5_pure_rust::Error::InvalidFormat(_)));
     }
 
@@ -377,9 +394,11 @@ fn test_object_header_rejects_malformed_shared_message_payloads() {
         v1_header(MSG_SHARED_MSG_TABLE, 0, &trailing_table),
         v1_header(MSG_DATATYPE, shared_flag, &shared_v3_sohm),
         v1_header(MSG_DATATYPE, shared_flag, &trailing_shared_v3_sohm),
+        // Any v3 type other than SOHM is a committed reference.
+        v1_header(MSG_DATATYPE, shared_flag, &[3, 3, 64, 0, 0, 0, 0, 0, 0, 0]),
     ] {
         let mut reader = HdfReader::new(Cursor::new(data));
-        ObjectHeader::read_at(&mut reader, 0)
+        read_and_decode(&mut reader)
             .expect("H5O__shmesg_decode/H5O__shared_decode tolerate trailing payload bytes");
     }
 }
@@ -502,8 +521,8 @@ fn test_object_header_validates_group_info_and_btree_k_messages_like_libhdf5() {
         (MSG_BTREE_K, vec![1, 32, 0, 16, 0, 4, 0], "B-tree K"),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        let err = ObjectHeader::read_at(&mut reader, 0)
-            .expect_err("malformed object-header message should fail");
+        let err =
+            read_and_decode(&mut reader).expect_err("malformed object-header message should fail");
         assert!(
             format!("{err}").contains(expected),
             "expected {expected} error, got: {err}"
@@ -515,7 +534,7 @@ fn test_object_header_validates_group_info_and_btree_k_messages_like_libhdf5() {
         (MSG_BTREE_K, vec![0, 32, 0, 16, 0, 4, 0, 0xaa]),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        ObjectHeader::read_at(&mut reader, 0)
+        read_and_decode(&mut reader)
             .expect("known group-info/B-tree-K fields should decode with trailing bytes");
     }
 }
@@ -544,8 +563,8 @@ fn test_object_header_validates_fill_value_and_filter_pipeline_messages_like_lib
         (MSG_FILTER_PIPELINE, vec![2, 1], "filter pipeline"),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        let err = ObjectHeader::read_at(&mut reader, 0)
-            .expect_err("malformed object-header message should fail");
+        let err =
+            read_and_decode(&mut reader).expect_err("malformed object-header message should fail");
         assert!(
             format!("{err}").contains(expected),
             "expected {expected} error, got: {err}"
@@ -558,7 +577,7 @@ fn test_object_header_validates_fill_value_and_filter_pipeline_messages_like_lib
         (MSG_FILTER_PIPELINE, vec![2, 0, 0xaa]),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        ObjectHeader::read_at(&mut reader, 0)
+        read_and_decode(&mut reader)
             .expect("known fill-value/filter-pipeline fields should decode with trailing bytes");
     }
 }
@@ -584,8 +603,8 @@ fn test_object_header_validates_datatype_and_attribute_messages_like_libhdf5() {
         (MSG_DATATYPE, vec![0x1f, 0, 0, 0, 1, 0, 0, 0], "datatype"),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        let err = ObjectHeader::read_at(&mut reader, 0)
-            .expect_err("malformed object-header message should fail");
+        let err =
+            read_and_decode(&mut reader).expect_err("malformed object-header message should fail");
         assert!(
             format!("{err}").contains(expected),
             "expected {expected} error, got: {err}"
@@ -603,7 +622,7 @@ fn test_object_header_validates_datatype_and_attribute_messages_like_libhdf5() {
 
     let dtype = vec![0x10, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0, 0xaa];
     let mut reader = HdfReader::new(Cursor::new(v2_header(MSG_DATATYPE, &dtype)));
-    ObjectHeader::read_at(&mut reader, 0)
+    read_and_decode(&mut reader)
         .expect("datatype messages should decode while preserving trailing properties");
 
     let attr_dtype = vec![0x10, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0];
@@ -655,8 +674,8 @@ fn test_object_header_validates_core_message_decoders_like_libhdf5() {
         (MSG_FILE_SPACE_INFO, vec![1, 0, 0, 0], "file-space info"),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        let err = ObjectHeader::read_at(&mut reader, 0)
-            .expect_err("malformed object-header message should fail");
+        let err =
+            read_and_decode(&mut reader).expect_err("malformed object-header message should fail");
         assert!(
             format!("{err}").contains(expected),
             "expected {expected} error, got: {err}"
@@ -696,7 +715,7 @@ fn test_object_header_validates_core_message_decoders_like_libhdf5() {
         }),
     ] {
         let mut reader = HdfReader::new(Cursor::new(v2_header(msg_type, &payload)));
-        ObjectHeader::read_at(&mut reader, 0)
+        read_and_decode(&mut reader)
             .expect("known core message fields should decode with trailing bytes");
     }
 }
@@ -708,7 +727,7 @@ fn test_object_header_v1_skips_reserved_bytes_like_libhdf5() {
         let aligned_size = (payload.len() + 7) & !7;
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&MSG_DATATYPE.to_le_bytes());
-        chunk.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        chunk.extend_from_slice(&(aligned_size as u16).to_le_bytes());
         chunk.push(0);
         chunk.extend_from_slice(&message_reserved);
         chunk.extend_from_slice(&payload);
@@ -751,7 +770,7 @@ fn test_object_header_truncated_synthetic_files_do_not_panic() {
         let aligned_size = (payload.len() + 7) & !7;
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&msg_type.to_le_bytes());
-        chunk.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        chunk.extend_from_slice(&(aligned_size as u16).to_le_bytes());
         chunk.push(flags);
         chunk.extend_from_slice(&[0; 3]);
         chunk.extend_from_slice(payload);
@@ -1952,12 +1971,18 @@ fn test_fill_value_v3_rejects_unknown_flags() {
 
 #[test]
 fn test_fill_value_rejects_invalid_enum_values() {
+    // H5O__fill_new_decode stores v1/v2 times and the defined byte (and
+    // v3 time bits) without range checks.
     for data in [
-        vec![2, 4, 0, 0], // invalid allocation time
-        vec![2, 0, 3, 0], // invalid write time
-        vec![2, 0, 0, 3], // invalid defined-state enum
-        vec![3, 0x0c],    // invalid write time
-        vec![3, 0x30],    // conflicting undefined and value-present flags
+        vec![2, 4, 0, 0],
+        vec![2, 0, 3, 0],
+        vec![2, 0, 0, 3, 0, 0, 0, 0],
+        vec![3, 0x0c],
+    ] {
+        FillValueMessage::decode(&data).expect("libhdf5 accepts unchecked fill times");
+    }
+    for data in [
+        vec![3, 0x30], // conflicting undefined and value-present flags
     ] {
         let err = FillValueMessage::decode(&data).expect_err("invalid fill-value enum should fail");
         let msg = format!("{err}");

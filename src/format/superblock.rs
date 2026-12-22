@@ -109,8 +109,34 @@ impl Superblock {
         if superblock.driver_addr != UNDEF_ADDR {
             Self::check_driver_info(reader, superblock.driver_addr)?;
         }
-        if superblock.version >= 2 && superblock.ext_addr != UNDEF_ADDR {
-            Self::check_extension_driver_info(reader, superblock.ext_addr)?;
+        // libhdf5 2.x and 1.x share these flag bits for every version.
+        const SUPER_WRITE_ACCESS: u8 = 0x01;
+        const SUPER_SWMR_WRITE_ACCESS: u8 = 0x04;
+        const SUPER_ALL_FLAGS: u8 = 0x07;
+        if superblock.status_flags & !SUPER_ALL_FLAGS != 0 {
+            return Err(Error::InvalidFormat(format!(
+                "bad flag value {:#x} for superblock",
+                superblock.status_flags
+            )));
+        }
+        // H5F_open: a v3 file still marked as open for writing (a writer
+        // is active or crashed) can't be opened for writing again.
+        if reader.write_intent()
+            && superblock.version >= 3
+            && superblock.status_flags & (SUPER_WRITE_ACCESS | SUPER_SWMR_WRITE_ACCESS) != 0
+        {
+            return Err(Error::InvalidFormat(
+                "file is already open for write (may use h5clear to clear file consistency flags)"
+                    .into(),
+            ));
+        }
+        if superblock.ext_addr != UNDEF_ADDR {
+            if superblock.version < 2 {
+                return Err(Error::InvalidFormat(
+                    "invalid superblock - extension should not be defined for version < 2".into(),
+                ));
+            }
+            Self::check_superblock_extension(reader, superblock.ext_addr, superblock.eof_addr)?;
             reader.set_superblock_extension(Some(superblock.ext_addr));
         }
         Ok(superblock)
@@ -137,28 +163,75 @@ impl Superblock {
         Self::check_driver_name(&header[8..16])
     }
 
-    /// v2/v3 files keep driver info in a superblock-extension message
-    /// (version, 8-byte driver name, size, info).
-    fn check_extension_driver_info<R: Read + Seek>(
+    /// Open and check the superblock extension as H5F__super_read does:
+    /// its driver info (refusing family/multi files, which keep data in
+    /// other member files), shared-message table, B-tree K, file-space info
+    /// and metadata cache image messages must decode, and a cache image
+    /// must lie inside the file.
+    fn check_superblock_extension<R: Read + Seek>(
         reader: &mut HdfReader<R>,
         ext_addr: u64,
+        eof_addr: u64,
     ) -> Result<()> {
-        use crate::format::object_header::{ObjectHeader, MSG_DRIVER_INFO};
-        // Only the driver message matters here; other extension messages
-        // are validated (or tolerated) where they are used.
-        let Ok(ext) = ObjectHeader::read_at(reader, ext_addr) else {
-            return Ok(());
+        use crate::format::object_header::{
+            validate_message_body, ObjectHeader, MSG_BTREE_K, MSG_DRIVER_INFO, MSG_FILE_SPACE_INFO,
+            MSG_MDCI, MSG_SHARED_MSG_TABLE,
         };
-        for msg in ext
-            .messages
-            .iter()
-            .filter(|msg| msg.msg_type == MSG_DRIVER_INFO)
-        {
-            let name = msg
-                .data
-                .get(1..9)
-                .ok_or_else(|| Error::InvalidFormat("driver info message is truncated".into()))?;
-            Self::check_driver_name(name)?;
+        const MSG_FLAG_WAS_UNKNOWN: u8 = 0x20;
+        let ext = ObjectHeader::read_at(reader, ext_addr).map_err(|err| {
+            Error::InvalidFormat(format!("unable to open file's superblock extension: {err}"))
+        })?;
+        let (sizeof_addr, sizeof_size) = (reader.sizeof_addr(), reader.sizeof_size());
+        for msg in &ext.messages {
+            if !matches!(
+                msg.msg_type,
+                MSG_DRIVER_INFO
+                    | MSG_SHARED_MSG_TABLE
+                    | MSG_BTREE_K
+                    | MSG_FILE_SPACE_INFO
+                    | MSG_MDCI
+            ) {
+                continue;
+            }
+            // A file-space info message marked "was unknown" is skipped.
+            if msg.msg_type == MSG_FILE_SPACE_INFO && msg.flags & MSG_FLAG_WAS_UNKNOWN != 0 {
+                continue;
+            }
+            validate_message_body(msg.msg_type, msg.flags, &msg.data, sizeof_addr, sizeof_size)
+                .map_err(|err| {
+                    Error::InvalidFormat(format!(
+                        "superblock extension message {:#06x}: {err}",
+                        msg.msg_type
+                    ))
+                })?;
+            match msg.msg_type {
+                MSG_DRIVER_INFO => {
+                    let name = msg.data.get(1..9).ok_or_else(|| {
+                        Error::InvalidFormat("driver info message is truncated".into())
+                    })?;
+                    Self::check_driver_name(name)?;
+                }
+                MSG_MDCI => {
+                    let addr_len = usize::from(sizeof_addr);
+                    let size_len = usize::from(sizeof_size);
+                    let field = |start: usize, len: usize| -> u64 {
+                        msg.data[start..start + len]
+                            .iter()
+                            .rev()
+                            .fold(0u64, |acc, &byte| (acc << 8) | u64::from(byte))
+                    };
+                    let addr = field(1, addr_len);
+                    let size = field(1 + addr_len, size_len);
+                    let undefined = addr_len >= 8 && addr == u64::MAX
+                        || addr_len < 8 && addr == (1u64 << (addr_len * 8)) - 1;
+                    if !undefined && addr.checked_add(size).is_none_or(|end| end > eof_addr) {
+                        return Err(Error::InvalidFormat(format!(
+                            "metadata cache image at {addr} ({size} bytes) lies beyond the end of the file"
+                        )));
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

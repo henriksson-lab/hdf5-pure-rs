@@ -444,6 +444,7 @@ impl File {
 
         let buf = BufReader::new(f);
         let mut reader = HdfReader::new(buf);
+        reader.set_write_intent(intent == FileIntent::ReadWrite);
 
         let superblock = Superblock::read(&mut reader)?;
 

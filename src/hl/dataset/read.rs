@@ -303,6 +303,7 @@ impl Dataset {
         let total_bytes = total_elements
             .checked_mul(element_size)
             .ok_or_else(|| Error::InvalidFormat("fill buffer size overflow".into()))?;
+        Self::ensure_unallocated_data_readable(info, total_elements)?;
         let Some(fill) = &info.fill_value else {
             return Self::allocate_raw_read_buffer(total_bytes);
         };
@@ -325,6 +326,45 @@ impl Dataset {
         Ok(out)
     }
 
+    /// H5D__read: a dataset with no storage allocated at all, no external
+    /// files and an undefined fill value that would be written at
+    /// allocation or "if set" has no data to return
+    /// ("dataset doesn't exist, no data can be read"). Partly written
+    /// chunked datasets read their missing chunks as zeros, as in libhdf5.
+    fn ensure_unallocated_data_readable(info: &DatasetInfo, total_elements: usize) -> Result<()> {
+        let Some(fill) = &info.fill_value else {
+            return Ok(());
+        };
+        // The old fill message (version 0) has no undefined state.
+        if total_elements == 0
+            || fill.version == 0
+            || fill.defined
+            || fill.fill_time == FILL_TIME_NEVER
+        {
+            return Ok(());
+        }
+        let unallocated = match info.layout.layout_class {
+            LayoutClass::Contiguous => {
+                info.external_file_list.is_none()
+                    && info
+                        .layout
+                        .contiguous_addr
+                        .is_some_and(crate::io::reader::is_undef_addr)
+            }
+            LayoutClass::Chunked => info
+                .layout
+                .chunk_index_addr
+                .is_some_and(crate::io::reader::is_undef_addr),
+            _ => false,
+        };
+        if unallocated {
+            return Err(Error::InvalidFormat(
+                "dataset has no storage and an undefined fill value; no data can be read".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn filled_data_into(
         total_elements: usize,
         element_size: usize,
@@ -340,6 +380,7 @@ impl Dataset {
                 out.len()
             )));
         }
+        Self::ensure_unallocated_data_readable(info, total_elements)?;
         let Some(fill) = &info.fill_value else {
             out.fill(0);
             return Ok(());

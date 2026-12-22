@@ -352,6 +352,7 @@ fn refresh_shared_reader(
 
     let read_file = fs::File::open(&path)?;
     let mut reader = HdfReader::new(BufReader::new(read_file));
+    reader.set_write_intent(true);
     let superblock = Superblock::read(&mut reader)?;
     let root_addr = superblock.root_addr;
     *inner.lock() = FileInner {
@@ -561,6 +562,7 @@ impl Group {
 
         let read_file = fs::File::open(&path)?;
         let mut reader = HdfReader::new(BufReader::new(read_file));
+        reader.set_write_intent(true);
         let superblock = Superblock::read(&mut reader)?;
         *self.inner.lock() = FileInner {
             reader,

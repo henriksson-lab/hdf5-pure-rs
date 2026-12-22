@@ -2,9 +2,6 @@ use crate::error::{Error, Result};
 
 pub const FILL_TIME_NEVER: u8 = 1;
 const FILL_V3_FLAGS_ALL: u8 = 0x3f;
-const FILL_ALLOC_TIME_MAX: u8 = 3;
-const FILL_WRITE_TIME_MAX: u8 = 2;
-const FILL_DEFINED_MAX: u8 = 2;
 
 /// Parsed Fill Value message (types 0x0004 old and 0x0005 new).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,17 +44,12 @@ impl FillValueMessage {
             return Err(Error::InvalidFormat("fill value v2 too short".into()));
         }
 
+        // H5O__fill_new_decode stores these bytes unchecked; an unknown
+        // write time is treated like any time other than "never", and any
+        // nonzero defined byte means defined.
         let alloc_time = data[1];
         let fill_time = data[2];
-        validate_alloc_time(alloc_time, "fill value v2 allocation time")?;
-        validate_fill_time(fill_time, "fill value v2 write time")?;
         let defined_state = data[3];
-        if defined_state > FILL_DEFINED_MAX {
-            return Err(Error::InvalidFormat(format!(
-                "fill value v2 defined state {} is invalid",
-                defined_state
-            )));
-        }
         let defined = defined_state != 0;
         let value_payload = if defined {
             if data.len() < 8 {
@@ -108,8 +100,6 @@ impl FillValueMessage {
         }
         let alloc_time = flags & 0x03;
         let fill_time = (flags >> 2) & 0x03;
-        validate_alloc_time(alloc_time, "fill value v3 allocation time")?;
-        validate_fill_time(fill_time, "fill value v3 write time")?;
         let undefined = flags & 0x10 != 0;
         let have_value = flags & 0x20 != 0;
         if undefined && have_value {
@@ -196,24 +186,6 @@ impl FillValueMessage {
         trace_fill_value(data, 0, 2, 2, message.defined, &message.value);
         Ok(message)
     }
-}
-
-fn validate_alloc_time(value: u8, context: &str) -> Result<()> {
-    if value > FILL_ALLOC_TIME_MAX {
-        return Err(Error::InvalidFormat(format!(
-            "{context} {value} is invalid"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_fill_time(value: u8, context: &str) -> Result<()> {
-    if value > FILL_WRITE_TIME_MAX {
-        return Err(Error::InvalidFormat(format!(
-            "{context} {value} is invalid"
-        )));
-    }
-    Ok(())
 }
 
 fn checked_end(pos: usize, len: usize, context: &str) -> Result<usize> {

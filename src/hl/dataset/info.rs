@@ -169,7 +169,9 @@ impl Dataset {
         let mut guard = self.inner.lock();
         let oh = ObjectHeader::read_at(&mut guard.reader, self.addr)?;
 
-        Self::parse_info(&oh.messages, &mut guard.reader)
+        let info = Self::parse_info(&oh.messages, &mut guard.reader)?;
+        check_unused_bits_integrity(&info.datatype, oh.version, &guard.access_plist)?;
+        Ok(info)
     }
 
     pub(super) fn parse_info<R: Read + Seek>(
@@ -946,4 +948,29 @@ impl Dataset {
         *out = next;
         Ok(())
     }
+}
+
+/// H5O__dtype_decode_helper: a numeric type with an unusually large number
+/// of unused bits, read from an object header without a checksum (v1), is
+/// treated as corruption unless the file access property list relaxes the
+/// check.
+pub(crate) fn check_unused_bits_integrity(
+    datatype: &DatatypeMessage,
+    header_version: u8,
+    access: &crate::hl::plist::file_access::FileAccess,
+) -> Result<()> {
+    use crate::hl::plist::file_access::FileAccess;
+    if header_version == 1
+        && access.relax_file_integrity_checks() & FileAccess::RFIC_UNUSUAL_NUM_UNUSED_NUMERIC_BITS
+            == 0
+        && datatype.has_unusual_unused_bits()
+    {
+        return Err(Error::InvalidFormat(format!(
+            "datatype has unusually large # of unused bits (prec = {} bits, size = {} bytes), \
+             possibly corrupted file; relax_file_integrity_checks allows it",
+            datatype.precision().unwrap_or(0),
+            datatype.size
+        )));
+    }
+    Ok(())
 }
