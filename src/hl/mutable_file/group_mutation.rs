@@ -652,11 +652,6 @@ impl MutableFile {
             ));
         }
         let record_count = location.leaf_records.len() / record_size;
-        if record_count <= 1 {
-            return Err(Error::Unsupported(
-                "dense link deletion cannot collapse the final dense name-index record yet".into(),
-            ));
-        }
         if location.record_index >= record_count {
             return Err(Error::InvalidFormat(
                 "dense link record index is invalid".into(),
@@ -1659,6 +1654,16 @@ impl MutableFile {
         btree: &BTreeV2Header,
         records: &mut Vec<u8>,
     ) -> Result<()> {
+        if crate::io::reader::is_undef_addr(btree.root_addr) {
+            // An empty index (every link removed) has no root node.
+            if btree.root_nrecords != 0 || btree.total_records != 0 {
+                return Err(Error::InvalidFormat(
+                    "dense link name index has records but no root node".into(),
+                ));
+            }
+            records.clear();
+            return Ok(());
+        }
         let record_size = usize::from(btree.record_size);
         let record_count = usize::from(btree.root_nrecords);
         let records_len = record_size
@@ -1705,23 +1710,16 @@ impl MutableFile {
             ));
         }
         let record_count = location.leaf_records.len() / record_size;
-
-        let mut leaf = Vec::with_capacity(
-            6usize
-                .checked_add(location.leaf_records.len())
-                .and_then(|len| len.checked_add(4))
-                .ok_or_else(|| Error::InvalidFormat("dense link leaf size overflow".into()))?,
-        );
-        leaf.extend_from_slice(b"BTLF");
-        leaf.push(0);
-        leaf.push(location.btree.tree_type);
-        leaf.extend_from_slice(&location.leaf_records);
-        let checksum = checksum_metadata(&leaf);
-        leaf.extend_from_slice(&checksum.to_le_bytes());
-        let leaf_pos =
-            self.physical_addr(location.btree.root_addr, "dense link name index leaf")?;
-        self.write_handle.seek(SeekFrom::Start(leaf_pos))?;
-        self.write_handle.write_all(&leaf)?;
+        // Removing the last record empties the tree: like H5B2_remove, the
+        // root node is dropped and the header's root address undefined.
+        let root_addr = if record_count == 0 {
+            crate::io::reader::UNDEF_ADDR
+        } else {
+            location.btree.root_addr
+        };
+        if record_count != 0 {
+            self.write_dense_link_name_leaf(location)?;
+        }
 
         let record_count_u16 = Self::usize_to_u16(record_count, "dense link record count")?;
         let record_count_u64 = Self::usize_to_u64(record_count, "dense link record count")?;
@@ -1742,7 +1740,7 @@ impl MutableFile {
         header.push(location.btree.merge_pct);
         let mut scratch = [0u8; 8];
         header.extend_from_slice(Self::encode_uint_le_into(
-            location.btree.root_addr,
+            root_addr,
             &mut scratch,
             sa,
             "dense link B-tree root address",
@@ -1760,6 +1758,27 @@ impl MutableFile {
             self.physical_addr(location.btree_header_addr, "dense link name index header")?;
         self.write_handle.seek(SeekFrom::Start(header_pos))?;
         self.write_handle.write_all(&header)?;
+        Ok(())
+    }
+
+    /// Rewrite the single leaf of a dense link name index in place.
+    fn write_dense_link_name_leaf(&mut self, location: &DenseLinkLocation) -> Result<()> {
+        let mut leaf = Vec::with_capacity(
+            6usize
+                .checked_add(location.leaf_records.len())
+                .and_then(|len| len.checked_add(4))
+                .ok_or_else(|| Error::InvalidFormat("dense link leaf size overflow".into()))?,
+        );
+        leaf.extend_from_slice(b"BTLF");
+        leaf.push(0);
+        leaf.push(location.btree.tree_type);
+        leaf.extend_from_slice(&location.leaf_records);
+        let checksum = checksum_metadata(&leaf);
+        leaf.extend_from_slice(&checksum.to_le_bytes());
+        let leaf_pos =
+            self.physical_addr(location.btree.root_addr, "dense link name index leaf")?;
+        self.write_handle.seek(SeekFrom::Start(leaf_pos))?;
+        self.write_handle.write_all(&leaf)?;
         Ok(())
     }
 

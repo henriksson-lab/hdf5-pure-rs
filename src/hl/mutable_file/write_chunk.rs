@@ -9,6 +9,7 @@ use crate::format::messages::filter_pipeline::{
     FilterPipelineMessage, FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_SHUFFLE,
 };
 
+use super::chunk_implicit::NewIndexChunks;
 use super::MutableFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,17 +133,23 @@ impl MutableFile {
             .layout
             .chunk_index_addr
             .ok_or_else(|| Error::InvalidFormat("chunked dataset missing B-tree address".into()))?;
-        if crate::io::reader::is_undef_addr(index_addr)
-            && matches!(
+        if crate::io::reader::is_undef_addr(index_addr) {
+            // No chunk written yet (late allocation): create the index with
+            // this chunk in it, as libhdf5 does on the first write.
+            self.write_first_chunk(
+                ds.addr(),
+                &info,
                 index_kind,
-                WritableChunkIndexKind::BTreeV1 | WritableChunkIndexKind::BTreeV2
-            )
-        {
-            // libhdf5 creates the index with the first chunk (late
-            // allocation); this mutator only edits existing indexes.
-            return Err(Error::Unsupported(
-                "write_chunk cannot create the chunk index of a dataset with no chunks yet".into(),
-            ));
+                chunk_coords,
+                chunk_data_dims,
+                &chunk_data,
+                fill_heaps,
+                expected_len,
+            )?;
+            self.rewrite_superblock_eof()?;
+            self.write_handle.flush()?;
+            self.reopen_reader()?;
+            return Ok(());
         }
 
         match index_kind {
@@ -209,6 +216,91 @@ impl MutableFile {
         self.reopen_reader()?;
 
         Ok(())
+    }
+
+    /// Write the first chunk of a dataset whose index address is undefined,
+    /// creating the index around it. Every check that can fail runs before
+    /// anything is appended, and the layout message is pointed at the new
+    /// index only once it is complete.
+    #[allow(clippy::too_many_arguments)]
+    fn write_first_chunk(
+        &mut self,
+        dataset_addr: u64,
+        info: &crate::hl::dataset::DatasetInfo,
+        index_kind: WritableChunkIndexKind,
+        chunk_coords: &[u64],
+        chunk_dims: &[u64],
+        chunk_data: &[u8],
+        fill_heaps: &[u8],
+        unfiltered_chunk_bytes: usize,
+    ) -> Result<()> {
+        let chunk_size = Self::usize_to_u64(chunk_data.len(), "stored chunk size")?;
+        let one = NewIndexChunks::One(chunk_coords);
+        let ones = vec![1; chunk_coords.len()];
+        enum Prepared {
+            BTreeV1(super::chunk_btree_v1::NewBTreeV1ChunkIndex),
+            BTreeV2(super::chunk_btree_v2::NewBTreeV2ChunkIndex),
+            ExtensibleArray(super::chunk_extensible_array::NewExtensibleArrayChunkIndex),
+            FixedArray,
+        }
+        let prepared = match index_kind {
+            WritableChunkIndexKind::BTreeV1 => Prepared::BTreeV1(
+                self.prepare_new_btree_v1_chunk_index(dataset_addr, info, chunk_dims, &ones)?,
+            ),
+            WritableChunkIndexKind::BTreeV2 => Prepared::BTreeV2(
+                self.prepare_new_btree_v2_chunk_index(dataset_addr, info, chunk_dims, &ones)?,
+            ),
+            WritableChunkIndexKind::ExtensibleArray => {
+                // The array must reach this chunk's element.
+                let counts = chunk_coords
+                    .iter()
+                    .zip(chunk_dims)
+                    .map(|(&coord, &dim)| coord / dim + 1)
+                    .collect::<Vec<_>>();
+                Prepared::ExtensibleArray(self.prepare_new_extensible_array_chunk_index(
+                    dataset_addr,
+                    info,
+                    chunk_dims,
+                    &counts,
+                )?)
+            }
+            WritableChunkIndexKind::FixedArray => Prepared::FixedArray,
+        };
+        let chunk_addr = self.append_chunk_storage(chunk_data, fill_heaps, chunk_size)?;
+        let use_chunk = |_: &mut Self, _: &[u64], size_width: usize| {
+            if size_width != 0 {
+                Self::encode_uint_le_into(
+                    chunk_size,
+                    &mut [0; 8],
+                    size_width,
+                    "stored chunk size",
+                )?;
+            }
+            Ok((chunk_addr, chunk_size))
+        };
+        match prepared {
+            Prepared::BTreeV1(index) => {
+                self.allocate_new_btree_v1_chunk_index(index, one, chunk_dims, use_chunk)
+            }
+            Prepared::BTreeV2(index) => {
+                self.allocate_new_btree_v2_chunk_index(index, one, chunk_dims, use_chunk)
+            }
+            Prepared::ExtensibleArray(index) => self.allocate_new_extensible_array_chunk_index(
+                index,
+                info,
+                one,
+                chunk_dims,
+                unfiltered_chunk_bytes,
+                use_chunk,
+            ),
+            Prepared::FixedArray => self.allocate_new_fixed_array_chunk_index(
+                dataset_addr,
+                info,
+                one,
+                chunk_dims,
+                use_chunk,
+            ),
+        }
     }
 
     pub(super) fn append_chunk_storage(

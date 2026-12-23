@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::format::object_header::{ObjectHeader, MSG_BTREE_K, MSG_LAYOUT};
 use crate::io::reader::{is_undef_addr, HdfReader};
 
-use super::chunk_implicit::visit_new_chunks;
+use super::chunk_implicit::NewIndexChunks;
 use super::MutableFile;
 
 #[derive(Debug, Clone)]
@@ -111,11 +111,10 @@ impl MutableFile {
         })
     }
 
-    pub(super) fn allocate_new_btree_v1_for_resize(
+    pub(super) fn allocate_new_btree_v1_chunk_index(
         &mut self,
         index: NewBTreeV1ChunkIndex,
-        old_counts: &[u64],
-        new_counts: &[u64],
+        chunks: NewIndexChunks<'_>,
         chunk_dims: &[u64],
         mut allocate_chunk: impl FnMut(&mut Self, &[u64], usize) -> Result<(u64, u64)>,
     ) -> Result<()> {
@@ -126,7 +125,7 @@ impl MutableFile {
             .map_err(|err| {
                 Error::InvalidFormat(format!("v1 B-tree chunk record allocation failed: {err}"))
             })?;
-        visit_new_chunks(old_counts, new_counts, chunk_dims, |offset| {
+        chunks.visit(chunk_dims, |offset| {
             let (addr, size) = allocate_chunk(self, offset, 4)?;
             entries.push(ChunkBTreeEntry {
                 coords: offset.to_vec(),

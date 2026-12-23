@@ -11,6 +11,7 @@ use crate::format::fixed_array::{
 use crate::format::object_header;
 use crate::io::reader::{is_undef_addr, UNDEF_ADDR};
 
+use super::chunk_implicit::NewIndexChunks;
 use super::MutableFile;
 
 impl MutableFile {
@@ -114,6 +115,47 @@ impl MutableFile {
         let new_index_addr =
             self.append_fixed_array_chunk_index(&elements, page_bits, filtered, chunk_size_len)?;
         self.rewrite_fixed_array_layout_index_addr(dataset_addr, index_addr, new_index_addr)
+    }
+
+    /// Create the fixed array of a chunked dataset that has none yet
+    /// (H5D__farray_idx_create on the first chunk write), holding `chunks`.
+    /// It has one slot per chunk of the maximum extent.
+    pub(super) fn allocate_new_fixed_array_chunk_index(
+        &mut self,
+        dataset_addr: u64,
+        info: &crate::hl::dataset::DatasetInfo,
+        chunks: NewIndexChunks<'_>,
+        chunk_dims: &[u64],
+        mut allocate_chunk: impl FnMut(&mut Self, &[u64], usize) -> Result<(u64, u64)>,
+    ) -> Result<()> {
+        let max_dims = info
+            .dataspace
+            .max_dims
+            .as_deref()
+            .unwrap_or(&info.dataspace.dims);
+        let count = Self::fixed_array_chunk_count(max_dims, chunk_dims)?;
+        let (filtered, chunk_size_len) = self.array_chunk_entry_format(info, chunk_dims)?;
+        let page_bits = self.fixed_array_page_bits_from_layout(dataset_addr)?;
+        let mut elements = Self::empty_fixed_array_elements(count, filtered)?;
+        let grid = Self::array_chunk_grid(info, chunk_dims)?;
+        chunks.visit(chunk_dims, |offset| {
+            let slot = grid.index(offset)?;
+            if slot >= elements.len() {
+                return Err(Error::InvalidFormat(
+                    "fixed-array chunk slot is out of bounds".into(),
+                ));
+            }
+            let (addr, len) = allocate_chunk(self, offset, chunk_size_len)?;
+            elements[slot] = FixedArrayElement {
+                addr,
+                nbytes: filtered.then_some(len),
+                filter_mask: 0,
+            };
+            Ok(())
+        })?;
+        let index_addr =
+            self.append_fixed_array_chunk_index(&elements, page_bits, filtered, chunk_size_len)?;
+        self.rewrite_fixed_array_layout_index_addr(dataset_addr, UNDEF_ADDR, index_addr)
     }
 
     fn empty_fixed_array_elements(count: usize, filtered: bool) -> Result<Vec<FixedArrayElement>> {

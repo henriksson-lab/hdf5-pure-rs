@@ -3,7 +3,7 @@ use hdf5_pure_rust::{Error, File, MutableFile};
 use std::process::Command;
 
 #[test]
-fn rejected_fixed_array_chunk_writes_leave_file_byte_for_byte_unchanged() {
+fn fixed_array_chunk_writes_create_or_update_the_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixed_array_write_preflight.h5");
     let created = Command::new("python3")
@@ -45,13 +45,16 @@ with h5py.File(sys.argv[1], "w", libver=("v110", "v110")) as f:
                 Some(ChunkIndexType::FixedArray)
             );
         }
+        // A write into a dataset with no chunks yet creates its index, and
+        // a rejected write leaves the file byte for byte unchanged.
+        file.write_chunk("empty", &[0, 0], &replacement).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_ne!(before, original);
         let err = file
-            .write_chunk("empty", &[0, 0], &replacement)
+            .write_chunk("empty", &[8, 0], &replacement)
             .unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported(message) if message.contains("unallocated fixed-array chunk index"))
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         file.write_chunk("sparse", &[1], &replacement).unwrap();
     }
     let file = File::open(&path).unwrap();
@@ -72,7 +75,9 @@ import h5py
 import numpy as np
 
 with h5py.File(sys.argv[1], "r") as f:
-    np.testing.assert_array_equal(f["empty"][:], np.full((8, 8), -3))
+    expected_empty = np.full((8, 8), -3)
+    expected_empty[0, 0] = 83
+    np.testing.assert_array_equal(f["empty"][:], expected_empty)
     expected = np.full(4096, -3)
     expected[[0, 1, 2048]] = [11, 83, 22]
     np.testing.assert_array_equal(f["sparse"][:], expected)

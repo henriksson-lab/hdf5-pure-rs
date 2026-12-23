@@ -325,6 +325,28 @@ pub(super) fn resize_chunk_counts(shape: &[u64], chunks: &[u64]) -> Vec<u64> {
         .collect()
 }
 
+/// The chunks a newly created chunk index starts with: those a resize
+/// makes visible (allocated early), or the one chunk `write_chunk` writes
+/// into a dataset that had none.
+#[derive(Clone, Copy)]
+pub(super) enum NewIndexChunks<'a> {
+    Grown { old: &'a [u64], new: &'a [u64] },
+    One(&'a [u64]),
+}
+
+impl NewIndexChunks<'_> {
+    pub(super) fn visit(
+        self,
+        chunk_dims: &[u64],
+        mut visitor: impl FnMut(&[u64]) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Grown { old, new } => visit_new_chunks(old, new, chunk_dims, visitor),
+            Self::One(offset) => visitor(offset),
+        }
+    }
+}
+
 pub(super) fn visit_new_chunks(
     old: &[u64],
     new: &[u64],

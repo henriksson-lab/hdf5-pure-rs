@@ -50,7 +50,6 @@ with h5py.File(sys.argv[1], 'w', libver=('v110', 'v110')) as f:
     {
         let mut file = MutableFile::open_rw(&path).unwrap();
         for (name, offset, expected) in [
-            ("fill_only", 0, "missing extensible-array"),
             ("inline", 4, "sparse extensible-array direct elements"),
             ("spillover", 40, "unallocated extensible-array data block"),
             ("spillover", 618, "sparse extensible-array super-block"),
@@ -72,6 +71,8 @@ with h5py.File(sys.argv[1], 'w', libver=('v110', 'v110')) as f:
             assert_eq!(fs::read(&path).unwrap(), original);
         }
 
+        // A never-written array gets its index created by the first chunk.
+        file.write_chunk("fill_only", &[488], &bytes).unwrap();
         file.write_chunk("inline", &[2], &bytes).unwrap();
         file.write_chunk("spillover", &[616], &bytes).unwrap();
     }
@@ -85,7 +86,9 @@ import numpy as np
 
 with h5py.File(sys.argv[1], 'r') as f:
     expected = np.full((640,), -5, dtype='<i4')
+    expected[488:490] = [31, 32]
     np.testing.assert_array_equal(f['fill_only'][:], expected)
+    expected[488:490] = -5
     expected[0:4] = [1, 2, 31, 32]
     np.testing.assert_array_equal(f['inline'][:], expected)
     expected[0:4] = -5

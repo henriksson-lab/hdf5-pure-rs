@@ -12,7 +12,7 @@ use super::chunk_btree_v1::NewBTreeV1ChunkIndex;
 use super::chunk_btree_v2::NewBTreeV2ChunkIndex;
 use super::chunk_extensible_array::NewExtensibleArrayChunkIndex;
 use super::chunk_fill::{ResizeChunkFill, ALLOC_TIME_EARLY};
-use super::chunk_implicit::{resize_chunk_counts, visit_new_chunks};
+use super::chunk_implicit::{resize_chunk_counts, visit_new_chunks, NewIndexChunks};
 use super::MutableFile;
 
 pub(super) struct ObjectHeaderMessageLocation {
@@ -372,27 +372,22 @@ impl MutableFile {
             Ok((addr, len))
         };
         if let Some(index) = new_index {
+            let grown = NewIndexChunks::Grown {
+                old: &old_counts,
+                new: &new_counts,
+            };
             match index {
-                NewChunkIndex::BTreeV1(index) => self.allocate_new_btree_v1_for_resize(
-                    index,
-                    &old_counts,
-                    &new_counts,
-                    chunk_dims,
-                    append_chunk,
-                )?,
-                NewChunkIndex::BTreeV2(index) => self.allocate_new_btree_v2_for_resize(
-                    index,
-                    &old_counts,
-                    &new_counts,
-                    chunk_dims,
-                    append_chunk,
-                )?,
+                NewChunkIndex::BTreeV1(index) => {
+                    self.allocate_new_btree_v1_chunk_index(index, grown, chunk_dims, append_chunk)?
+                }
+                NewChunkIndex::BTreeV2(index) => {
+                    self.allocate_new_btree_v2_chunk_index(index, grown, chunk_dims, append_chunk)?
+                }
                 NewChunkIndex::ExtensibleArray(index) => self
-                    .allocate_new_extensible_array_for_resize(
+                    .allocate_new_extensible_array_chunk_index(
                         index,
                         info,
-                        &old_counts,
-                        &new_counts,
+                        grown,
                         chunk_dims,
                         unfiltered_chunk_bytes,
                         append_chunk,

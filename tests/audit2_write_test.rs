@@ -289,10 +289,14 @@ fn chunked_datasets_without_chunks_are_written_with_an_undefined_index() {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        assert!(matches!(
-            file.write_chunk("v1", &[0], &chunk),
-            Err(hdf5_pure_rust::Error::Unsupported(_))
-        ));
+        // The first chunk creates the v1 B-tree.
+        file.write_chunk("v1", &[0], &chunk).unwrap();
+        drop(file);
+        let file = File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("v1").unwrap().read::<i32>().unwrap(),
+            [1, 2, 3, 4, 0, 0, 0, 0]
+        );
     }
     if has_h5py() {
         run_python(
@@ -316,7 +320,7 @@ with h5py.File(sys.argv[1], "r+") as f:
         );
         assert_eq!(
             file.dataset("v1").unwrap().read::<i32>().unwrap(),
-            [0, 0, 0, 0, 5, 6, 7, 8]
+            [1, 2, 3, 4, 5, 6, 7, 8]
         );
     }
 }

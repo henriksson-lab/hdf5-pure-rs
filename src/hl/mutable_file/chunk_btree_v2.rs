@@ -6,7 +6,7 @@ use crate::format::checksum::checksum_metadata;
 use crate::format::object_header::MSG_LAYOUT;
 use crate::io::reader::HdfReader;
 
-use super::chunk_implicit::visit_new_chunks;
+use super::chunk_implicit::NewIndexChunks;
 use super::MutableFile;
 
 struct BTreeV2RecordLocation {
@@ -114,11 +114,10 @@ impl MutableFile {
         })
     }
 
-    pub(super) fn allocate_new_btree_v2_for_resize(
+    pub(super) fn allocate_new_btree_v2_chunk_index(
         &mut self,
         mut index: NewBTreeV2ChunkIndex,
-        old_counts: &[u64],
-        new_counts: &[u64],
+        chunks: NewIndexChunks<'_>,
         chunk_dims: &[u64],
         mut allocate_chunk: impl FnMut(&mut Self, &[u64], usize) -> Result<(u64, u64)>,
     ) -> Result<()> {
@@ -133,7 +132,7 @@ impl MutableFile {
             .map_err(|err| {
                 Error::InvalidFormat(format!("v2 B-tree chunk record allocation failed: {err}"))
             })?;
-        visit_new_chunks(old_counts, new_counts, chunk_dims, |offset| {
+        chunks.visit(chunk_dims, |offset| {
             let scaled = Self::scaled_chunk_coords(offset, chunk_dims)?;
             let (addr, size) = allocate_chunk(self, offset, index.chunk_size_width)?;
             let record = Self::encode_btree_v2_chunk_record(

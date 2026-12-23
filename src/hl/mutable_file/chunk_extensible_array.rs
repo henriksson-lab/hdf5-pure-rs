@@ -9,7 +9,7 @@ use crate::format::extensible_array::{bit_is_set, page_init_bit_stride};
 use crate::format::object_header::MSG_LAYOUT;
 use crate::io::reader::{is_undef_addr, HdfReader};
 
-use super::chunk_implicit::visit_new_chunks;
+use super::chunk_implicit::NewIndexChunks;
 use super::MutableFile;
 
 #[derive(Debug, Clone)]
@@ -200,12 +200,11 @@ impl MutableFile {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn allocate_new_extensible_array_for_resize(
+    pub(super) fn allocate_new_extensible_array_chunk_index(
         &mut self,
         mut index: NewExtensibleArrayChunkIndex,
         info: &crate::hl::dataset::DatasetInfo,
-        old_counts: &[u64],
-        new_counts: &[u64],
+        chunks: NewIndexChunks<'_>,
         chunk_dims: &[u64],
         unfiltered_chunk_bytes: usize,
         mut allocate_chunk: impl FnMut(&mut Self, &[u64], usize) -> Result<(u64, u64)>,
@@ -244,7 +243,7 @@ impl MutableFile {
         let seed_len = Self::usize_to_u64(index.seed.len(), "extensible-array index seed size")?;
         self.append_chunk_storage(&index.seed, &[], seed_len)?;
         self.reopen_reader()?;
-        visit_new_chunks(old_counts, new_counts, chunk_dims, |offset| {
+        chunks.visit(chunk_dims, |offset| {
             let (addr, size) = allocate_chunk(self, offset, index.chunk_size_width)?;
             self.rewrite_extensible_array_chunk(
                 header_addr,
