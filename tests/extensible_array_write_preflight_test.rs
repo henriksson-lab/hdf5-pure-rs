@@ -19,7 +19,7 @@ fn run_h5py(path: &Path, script: &str) {
 }
 
 #[test]
-fn rejected_extensible_array_chunk_writes_preserve_stock_file() {
+fn sparse_extensible_array_chunk_writes_match_libhdf5() {
     if !Command::new("python3")
         .args(["-c", "import h5py"])
         .output()
@@ -45,15 +45,12 @@ with h5py.File(sys.argv[1], 'w', libver=('v110', 'v110')) as f:
 "#,
     );
 
-    let original = fs::read(&path).unwrap();
     let bytes: Vec<_> = [31, 32].into_iter().flat_map(i32::to_le_bytes).collect();
     {
         let mut file = MutableFile::open_rw(&path).unwrap();
-        for (name, offset, expected) in [
-            ("inline", 4, "sparse extensible-array direct elements"),
-            ("spillover", 40, "unallocated extensible-array data block"),
-            ("spillover", 618, "sparse extensible-array super-block"),
-        ] {
+        // Sparse writes the in-place update cannot place (rebuilt), then
+        // one outside the extent, which is refused without a change.
+        for (name, offset) in [("inline", 4), ("spillover", 40), ("spillover", 618)] {
             assert_eq!(
                 file.dataset(name)
                     .unwrap()
@@ -63,13 +60,14 @@ with h5py.File(sys.argv[1], 'w', libver=('v110', 'v110')) as f:
                     .chunk_index_type,
                 Some(ChunkIndexType::ExtensibleArray)
             );
-            let result = file.write_chunk(name, &[offset], &bytes);
-            assert!(
-                matches!(&result, Err(Error::Unsupported(message)) if message.contains(expected)),
-                "{name} at coordinate {offset}: {result:?}"
-            );
-            assert_eq!(fs::read(&path).unwrap(), original);
+            file.write_chunk(name, &[offset], &bytes).unwrap();
         }
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            file.write_chunk("spillover", &[640], &bytes),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
 
         // A never-written array gets its index created by the first chunk.
         file.write_chunk("fill_only", &[488], &bytes).unwrap();
@@ -89,11 +87,12 @@ with h5py.File(sys.argv[1], 'r') as f:
     expected[488:490] = [31, 32]
     np.testing.assert_array_equal(f['fill_only'][:], expected)
     expected[488:490] = -5
-    expected[0:4] = [1, 2, 31, 32]
+    expected[0:6] = [1, 2, 31, 32, 31, 32]
     np.testing.assert_array_equal(f['inline'][:], expected)
-    expected[0:4] = -5
+    expected[0:6] = -5
     expected[488:490] = [3, 4]
-    expected[616:618] = [31, 32]
+    expected[40:42] = [31, 32]
+    expected[616:620] = [31, 32, 31, 32]
     np.testing.assert_array_equal(f['spillover'][:], expected)
 "#,
     );

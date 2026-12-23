@@ -164,14 +164,36 @@ impl MutableFile {
                 chunk_data_dims,
                 expected_len,
             )?,
-            WritableChunkIndexKind::ExtensibleArray => self.validate_extensible_array_chunk_write(
-                index_addr,
-                &info,
-                chunk_coords,
-                chunk_data_dims,
-                expected_len,
-                allocating_extent,
-            )?,
+            WritableChunkIndexKind::ExtensibleArray => {
+                match self.validate_extensible_array_chunk_write(
+                    index_addr,
+                    &info,
+                    chunk_coords,
+                    chunk_data_dims,
+                    expected_len,
+                    allocating_extent,
+                ) {
+                    Ok(()) => {}
+                    // A sparse region the in-place update cannot extend:
+                    // write the whole array anew with this chunk in it.
+                    Err(Error::Unsupported(_)) => {
+                        self.rebuild_extensible_array_with_chunk(
+                            ds.addr(),
+                            index_addr,
+                            &info,
+                            chunk_coords,
+                            chunk_data_dims,
+                            &chunk_data,
+                            fill_heaps,
+                        )?;
+                        self.rewrite_superblock_eof()?;
+                        self.write_handle.flush()?;
+                        self.reopen_reader()?;
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             WritableChunkIndexKind::BTreeV2 => self.validate_btree_v2_chunk_index(
                 index_addr,
                 &info,
