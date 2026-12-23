@@ -2270,36 +2270,45 @@ fn test_group_len() {
 }
 
 #[test]
-fn test_path_component_length_cap_rejects_oversized_segment() {
-    // A single path component longer than 1024 bytes must be rejected
-    // before traversal starts. The shape of the rest of the path doesn't
-    // matter; we just need to confirm the cap fires with the documented
-    // error rather than returning a generic "not found".
-    let f = File::open("tests/data/simple_v0.h5").unwrap();
-    let huge = "a".repeat(1025);
-    let msg = match f.group(&huge) {
-        Ok(_) => panic!("oversized component must not resolve"),
-        Err(e) => format!("{e}"),
-    };
-    assert!(
-        msg.contains("path component exceeds 1024-byte limit"),
-        "expected length-cap error, got: {msg}"
-    );
+fn long_link_names_open() {
+    // HDF5 link names have no length limit.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.h5");
+    let name = "n".repeat(1500);
+    {
+        let mut file = hdf5_pure_rust::WritableFile::create(&path).unwrap();
+        file.create_group(&name).unwrap();
+        file.close().unwrap();
+    }
+    let f = File::open(&path).unwrap();
+    assert_eq!(f.group(&name).unwrap().name(), format!("/{name}"));
+    let missing = "m".repeat(1500);
+    assert!(f.group(&missing).is_err());
 }
 
 #[test]
-fn test_path_component_length_cap_accepts_at_limit() {
-    // Exactly 1024 bytes must NOT trigger the cap (it's a strict >, not >=).
-    // The lookup will of course fail with a "not found" error — we just
-    // assert the failure mode is *not* the length-cap one.
-    let f = File::open("tests/data/simple_v0.h5").unwrap();
-    let at_limit = "a".repeat(1024);
-    let msg = match f.group(&at_limit) {
-        Ok(_) => panic!("a 1024-byte component should not resolve in this fixture"),
-        Err(e) => format!("{e}"),
-    };
-    assert!(
-        !msg.contains("path component exceeds"),
-        "1024-byte component should pass the cap, but got: {msg}"
+fn link_queries_walk_intermediate_path_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paths.h5");
+    {
+        let mut file = hdf5_pure_rust::WritableFile::create(&path).unwrap();
+        let mut a = file.create_group("a").unwrap();
+        a.create_group("b").unwrap();
+        a.link_soft("s", "/a").unwrap();
+        file.close().unwrap();
+    }
+    let file = hdf5_pure_rust::File::open(&path).unwrap();
+    let root = file.root_group().unwrap();
+    assert!(root.link_exists("a/b").unwrap());
+    assert!(root.link_exists("/a/b/").unwrap());
+    assert!(root.link_exists("a/s/b").unwrap());
+    assert!(!root.link_exists("a/missing").unwrap());
+    assert!(!root.link_exists("missing/b").unwrap());
+    assert_eq!(
+        root.link_type("a/s").unwrap(),
+        hdf5_pure_rust::format::messages::link::LinkType::Soft
     );
+    let a = root.open_group("a").unwrap();
+    assert!(a.link_exists("/a/b").unwrap());
+    assert!(a.link_info("s/b").is_ok());
 }

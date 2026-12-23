@@ -305,8 +305,10 @@ impl Location for crate::hl::dataset::Dataset {
 
 /// Check if a named member exists in a group.
 pub fn link_exists(group: &crate::hl::group::Group, name: &str) -> crate::Result<bool> {
-    match group.find_link_by_name(name) {
-        Ok(_) => Ok(true),
+    // A missing intermediate component also means "no such link"
+    // (H5L__exists_inter_cb).
+    match group.with_link_by_name(name, |_| Ok(())) {
+        Ok(()) => Ok(true),
         Err(crate::Error::InvalidFormat(msg)) if msg.contains("not found") => Ok(false),
         Err(err) => Err(err),
     }

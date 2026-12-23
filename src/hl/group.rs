@@ -399,6 +399,11 @@ impl Group {
         })
     }
 
+    /// The file this group was opened from.
+    pub(crate) fn file_inner(&self) -> &Arc<Mutex<FileInner<BufReader<fs::File>>>> {
+        &self.inner
+    }
+
     /// Get the group name.
     pub fn name(&self) -> &str {
         &self.name
@@ -455,21 +460,9 @@ impl Group {
         for msg in &oh.messages {
             if msg.msg_type == object_header::MSG_SYMBOL_TABLE {
                 let stab = SymbolTableMessage::decode(&msg.data, sizeof_addr)?;
-                let mut found = None;
-                Self::visit_v1_group_members(
-                    reader,
-                    stab.btree_addr,
-                    stab.name_heap_addr,
-                    |member_name, member| {
-                        if member_name == name {
-                            found = Some(match member {
-                                V1Member::Hard(addr) => Some(addr),
-                                V1Member::Soft(_) => None,
-                            });
-                        }
-                        Ok(())
-                    },
-                )?;
+                let found =
+                    Self::find_v1_group_member(reader, stab.btree_addr, stab.name_heap_addr, name)?
+                        .map(|link| link.hard_link_addr);
                 if let Some(addr) = found {
                     return addr.ok_or_else(|| {
                         Error::InvalidFormat(format!(
@@ -865,19 +858,7 @@ impl Group {
                     if name.is_empty() {
                         continue;
                     }
-                    // Cache type 2 is a soft link whose target string sits in
-                    // the group's name heap (H5G__ent_to_link).
-                    let member = match (entry.cache_type, entry.cached_link_offset) {
-                        (2, Some(offset)) => {
-                            let offset = usize::try_from(offset).map_err(|_| {
-                                Error::InvalidFormat(
-                                    "symbol-table soft link offset does not fit in usize".into(),
-                                )
-                            })?;
-                            V1Member::Soft(String::from_utf8_lossy(heap.get_bytes(offset)?))
-                        }
-                        _ => V1Member::Hard(entry.obj_header_addr),
-                    };
+                    let member = Self::v1_member(heap, entry)?;
                     visitor(&name, member)?;
                 }
             }
@@ -897,6 +878,122 @@ impl Group {
             }
         }
         Ok(())
+    }
+
+    /// What a symbol-table entry links to. Cache type 2 is a soft link
+    /// whose target string sits in the group's name heap (H5G__ent_to_link).
+    fn v1_member<'h>(
+        heap: &'h LocalHeap,
+        entry: &crate::format::symbol_table::SymbolTableEntry,
+    ) -> Result<V1Member<'h>> {
+        Ok(match (entry.cache_type, entry.cached_link_offset) {
+            (2, Some(offset)) => {
+                let offset = usize::try_from(offset).map_err(|_| {
+                    Error::InvalidFormat(
+                        "symbol-table soft link offset does not fit in usize".into(),
+                    )
+                })?;
+                V1Member::Soft(String::from_utf8_lossy(heap.get_bytes(offset)?))
+            }
+            _ => V1Member::Hard(entry.obj_header_addr),
+        })
+    }
+
+    /// Look a name up in a v1 group as H5G__stab_lookup does: descend the
+    /// group B-tree by its name keys (H5B_find, H5G__node_cmp3) and
+    /// binary-search the symbol-table node (H5G__node_found), comparing
+    /// names as bytes (strcmp). Names that are not valid UTF-8 come back
+    /// lossily decoded, so a name holding U+FFFD falls back to a scan.
+    fn find_v1_group_member<R>(
+        reader: &mut HdfReader<R>,
+        btree_addr: u64,
+        heap_addr: u64,
+        name: &str,
+    ) -> Result<Option<LinkMessage>>
+    where
+        R: std::io::Read + std::io::Seek,
+    {
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            let mut found = None;
+            Self::visit_v1_group_members(reader, btree_addr, heap_addr, |member_name, member| {
+                if found.is_none() && member_name == name {
+                    found = Some(member.into_link(member_name));
+                }
+                Ok(())
+            })?;
+            return Ok(found);
+        }
+        const MAX_GROUP_BTREE_DEPTH: usize = 64;
+        let heap = LocalHeap::read_at(reader, heap_addr)?;
+        let key_name = |offset: u64| -> Result<&[u8]> {
+            let offset = usize::try_from(offset).map_err(|_| {
+                Error::InvalidFormat("symbol-table name offset does not fit in usize".into())
+            })?;
+            heap.get_bytes(offset)
+        };
+        let target = name.as_bytes();
+        let mut addr = btree_addr;
+        let mut expected_level = None;
+        for _ in 0..=MAX_GROUP_BTREE_DEPTH {
+            if crate::io::reader::is_undef_addr(addr) {
+                return Err(Error::InvalidFormat(
+                    "v1 group B-tree address is undefined".into(),
+                ));
+            }
+            let node = BTreeV1Node::read_at(reader, addr)?;
+            if node.node_type != BTreeType::Group {
+                return Err(Error::InvalidFormat("expected group B-tree".into()));
+            }
+            if expected_level.is_some_and(|expected| expected != node.level) {
+                return Err(Error::InvalidFormat(
+                    "B-tree node level is not as expected, possibly corrupted".into(),
+                ));
+            }
+            if node.keys.len() < node.children.len() + 1 {
+                return Err(Error::InvalidFormat(
+                    "v1 group B-tree node is missing keys".into(),
+                ));
+            }
+            // Child i holds the names in (key[i], key[i + 1]].
+            let (mut lo, mut hi) = (0, node.children.len());
+            let mut child = None;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if target <= key_name(node.keys[mid])? {
+                    hi = mid;
+                } else if target > key_name(node.keys[mid + 1])? {
+                    lo = mid + 1;
+                } else {
+                    child = Some(node.children[mid]);
+                    break;
+                }
+            }
+            let Some(child) = child else {
+                return Ok(None);
+            };
+            if node.level > 0 {
+                addr = child;
+                expected_level = Some(node.level - 1);
+                continue;
+            }
+            let snod = SymbolTableNode::read_at(reader, child)?;
+            let (mut lo, mut hi) = (0, snod.entries.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let entry = &snod.entries[mid];
+                match target.cmp(key_name(entry.name_offset)?) {
+                    std::cmp::Ordering::Less => hi = mid,
+                    std::cmp::Ordering::Greater => lo = mid + 1,
+                    std::cmp::Ordering::Equal => {
+                        return Ok(Some(Self::v1_member(&heap, entry)?.into_link(name)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Err(Error::InvalidFormat(
+            "v1 group B-tree recursion depth exceeded".into(),
+        ))
     }
 
     /// Visit dense links from fractal heap + v2 B-tree as full LinkMessage objects.
@@ -970,6 +1067,43 @@ impl Group {
         let target_hash = checksum_lookup3(name.as_bytes(), 0);
         let heap_id_len = usize::from(heap.heap_id_len);
         let mut heap_ids = Vec::new();
+        if name.contains(char::REPLACEMENT_CHARACTER) {
+            // Names that are not UTF-8 are listed lossily decoded, and the
+            // index hashes the stored bytes, so look such names up by scan.
+            Self::collect_dense_link_heap_ids(reader, link_info, heap_id_len, &mut heap_ids)?;
+        } else {
+            Self::collect_dense_link_heap_ids_by_hash(
+                reader,
+                link_info,
+                heap_id_len,
+                target_hash,
+                &mut heap_ids,
+            )?;
+        }
+
+        let mut cache = FractalHeapManagedObjectCache::new();
+        for heap_id in &heap_ids {
+            let link_data = heap.read_managed_object_cached(reader, heap_id, &mut cache)?;
+            let link = LinkMessage::decode(&link_data, sizeof_addr)?;
+            if link.name == name {
+                return Ok(Some(link));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Heap IDs of the dense links whose name hashes to `target_hash`.
+    fn collect_dense_link_heap_ids_by_hash<R>(
+        reader: &mut crate::io::reader::HdfReader<R>,
+        link_info: &LinkInfoMessage,
+        heap_id_len: usize,
+        target_hash: u32,
+        heap_ids: &mut Vec<Vec<u8>>,
+    ) -> Result<()>
+    where
+        R: std::io::Read + std::io::Seek,
+    {
         btree_v2::visit_matching_records(
             reader,
             link_info.name_btree_addr,
@@ -984,18 +1118,7 @@ impl Group {
                 heap_ids.push(heap_id.to_vec());
                 Ok(())
             },
-        )?;
-
-        let mut cache = FractalHeapManagedObjectCache::new();
-        for heap_id in &heap_ids {
-            let link_data = heap.read_managed_object_cached(reader, heap_id, &mut cache)?;
-            let link = LinkMessage::decode(&link_data, sizeof_addr)?;
-            if link.name == name {
-                return Ok(Some(link));
-            }
-        }
-
-        Ok(None)
+        )
     }
 
     /// Find a specific link by name, checking both inline messages and dense storage.
@@ -1009,17 +1132,11 @@ impl Group {
         for msg in &oh.messages {
             if msg.msg_type == object_header::MSG_SYMBOL_TABLE {
                 let stab = SymbolTableMessage::decode(&msg.data, sizeof_addr)?;
-                let mut found = None;
-                Self::visit_v1_group_members(
+                let found = Self::find_v1_group_member(
                     &mut guard.reader,
                     stab.btree_addr,
                     stab.name_heap_addr,
-                    |member_name, member| {
-                        if member_name == name {
-                            found = Some(member.into_link(member_name));
-                        }
-                        Ok(())
-                    },
+                    name,
                 )?;
                 if let Some(link) = found {
                     return Ok(link);
@@ -1062,7 +1179,20 @@ impl Group {
     where
         F: FnOnce(&LinkMessage) -> Result<R>,
     {
-        visitor(&self.find_link_by_name(name)?)
+        match split_link_path(name) {
+            // Like H5L__get_info / H5L__exists: walk the intermediate
+            // components (following links), then look up the last one in
+            // the group they lead to.
+            Some((parent, last)) => {
+                let parent = if parent.is_empty() {
+                    File::from_inner(self.inner.clone()).root_group()?
+                } else {
+                    self.open_group(parent)?
+                };
+                visitor(&parent.find_link_by_name(last)?)
+            }
+            None => visitor(&self.find_link_by_name(name)?),
+        }
     }
 
     /// Open a sub-group by name.
@@ -1186,7 +1316,7 @@ impl Group {
             }
         }
         for name in fallback_names {
-            if self.member_type(&name)? == ObjectType::Group {
+            if self.resolvable_member_type(&name)? == Some(ObjectType::Group) {
                 groups.push(self.open_group(&name)?);
             }
         }
@@ -1216,7 +1346,7 @@ impl Group {
             }
         }
         for name in fallback_names {
-            if self.member_type(&name)? == ObjectType::Dataset {
+            if self.resolvable_member_type(&name)? == Some(ObjectType::Dataset) {
                 datasets.push(self.open_dataset(&name)?);
             }
         }
@@ -1242,12 +1372,23 @@ impl Group {
             }
         }
         for name in fallback_names {
-            if self.member_type(&name)? == ObjectType::NamedDatatype {
+            if self.resolvable_member_type(&name)? == Some(ObjectType::NamedDatatype) {
                 let addr = self.hard_link_addr_by_name(&name)?;
                 datatypes.push(self.named_datatype_at(addr)?);
             }
         }
         Ok(datatypes)
+    }
+
+    /// The type of the object a soft or external link leads to, or `None`
+    /// when it dangles: member listings skip such links, as hdf5-metno does.
+    fn resolvable_member_type(&self, name: &str) -> Result<Option<ObjectType>> {
+        match self.member_type(name) {
+            Ok(kind) => Ok(Some(kind)),
+            Err(Error::InvalidFormat(message)) if message.contains("not found") => Ok(None),
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn objinfo(&self, name: &str) -> Result<ObjectInfo> {
@@ -1824,6 +1965,19 @@ fn dense_link_heap_id(record: &[u8], heap_id_len: usize) -> Result<Option<&[u8]>
 fn dense_link_name_hash(record: &[u8]) -> Option<u32> {
     let bytes = record.get(0..4)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Split a link path with more than one component into the group path
+/// and the last link name (`"a/b/c"` -> `("a/b", "c")`, `"/c"` ->
+/// `("", "c")`). Trailing slashes are ignored, as in H5G_traverse. `None`
+/// for a plain name.
+fn split_link_path(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim_end_matches('/');
+    let (parent, last) = trimmed.rsplit_once('/')?;
+    if last.is_empty() {
+        return None;
+    }
+    Some((parent.trim_end_matches('/'), last))
 }
 
 fn group_child_path(parent: &str, child: &str) -> String {

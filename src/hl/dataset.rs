@@ -55,6 +55,11 @@ pub struct Dataset {
 }
 
 impl Dataset {
+    /// The file this dataset was opened from.
+    pub(crate) fn file_inner(&self) -> &Arc<Mutex<FileInner<BufReader<fs::File>>>> {
+        &self.inner
+    }
+
     pub(crate) fn new(
         inner: Arc<Mutex<FileInner<BufReader<fs::File>>>>,
         name: &str,

@@ -45,13 +45,13 @@ impl MutableFile {
 
     /// Delete a group attribute by group path and attribute name.
     pub fn delete_group_attr(&mut self, group_path: &str, name: &str) -> Result<()> {
-        let group = self.group(group_path)?;
+        let group = self.local_group(group_path)?;
         self.delete_attr_at(group.addr(), name)
     }
 
     /// Delete a dataset attribute by dataset path and attribute name.
     pub fn delete_dataset_attr(&mut self, dataset_path: &str, name: &str) -> Result<()> {
-        let dataset = self.dataset(dataset_path)?;
+        let dataset = self.local_dataset(dataset_path)?;
         self.delete_attr_at(dataset.addr(), name)
     }
 
@@ -70,7 +70,7 @@ impl MutableFile {
         old_name: &str,
         new_name: &str,
     ) -> Result<()> {
-        let group = self.group(group_path)?;
+        let group = self.local_group(group_path)?;
         self.rename_attr_at(group.addr(), old_name, new_name)
     }
 
@@ -81,7 +81,7 @@ impl MutableFile {
         old_name: &str,
         new_name: &str,
     ) -> Result<()> {
-        let dataset = self.dataset(dataset_path)?;
+        let dataset = self.local_dataset(dataset_path)?;
         self.rename_attr_at(dataset.addr(), old_name, new_name)
     }
 
@@ -571,6 +571,12 @@ impl MutableFile {
             .ok_or_else(|| Error::InvalidFormat("dense attribute leaf size overflow".into()))?;
 
         records.clear();
+        if total_len > usize::try_from(btree.node_size).unwrap_or(usize::MAX) {
+            // The root holds at most one node's worth of records.
+            return Err(Error::InvalidFormat(
+                "dense B-tree leaf records exceed the node size".into(),
+            ));
+        }
         records.resize(total_len, 0);
         reader.seek(btree.root_addr)?;
         reader.read_bytes_into(records)?;

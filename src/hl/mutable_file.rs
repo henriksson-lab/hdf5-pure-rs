@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::format::superblock::Superblock;
 use crate::hl::dataset::Dataset;
 use crate::hl::file::{FileInner, FileIntent};
@@ -111,6 +111,56 @@ impl MutableFile {
             current.open_dataset(ds_name)
         } else {
             self.root_group()?.open_dataset(path_str)
+        }
+    }
+
+    /// Open a dataset to change it: one in this file. A path through an
+    /// external link leads to an object in another file, whose address
+    /// means nothing here; libhdf5 would change it in that file, which this
+    /// handle cannot write.
+    pub(crate) fn local_dataset(&self, path: &str) -> Result<Dataset> {
+        let dataset = self.dataset(path)?;
+        self.ensure_local(dataset.file_inner(), path)?;
+        Ok(dataset)
+    }
+
+    /// Open a group to change it: one in this file (see `local_dataset`).
+    pub(crate) fn local_group(&self, path: &str) -> Result<Group> {
+        let group = self.group(path)?;
+        self.ensure_local(group.file_inner(), path)?;
+        Ok(group)
+    }
+
+    fn ensure_local(
+        &self,
+        target: &Arc<Mutex<FileInner<BufReader<fs::File>>>>,
+        path: &str,
+    ) -> Result<()> {
+        if Arc::ptr_eq(&self.inner, target) || self.is_same_physical_file(target)? {
+            return Ok(());
+        }
+        Err(Error::Unsupported(format!(
+            "'{path}' leads through an external link to another file, which MutableFile cannot modify"
+        )))
+    }
+
+    fn is_same_physical_file(
+        &self,
+        target: &Mutex<FileInner<BufReader<fs::File>>>,
+    ) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source = self.write_handle.metadata()?;
+            let target = target.lock().reader.get_ref().get_ref().metadata()?;
+            Ok((source.dev(), source.ino()) == (target.dev(), target.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            match target.lock().path.clone() {
+                Some(target) => Ok(fs::canonicalize(&self.path)? == fs::canonicalize(target)?),
+                None => Ok(false),
+            }
         }
     }
 

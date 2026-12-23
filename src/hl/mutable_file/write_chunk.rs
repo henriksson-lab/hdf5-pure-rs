@@ -81,7 +81,7 @@ impl MutableFile {
         storage_dims: Option<&[u64]>,
         fill_heaps: &[u8],
     ) -> Result<()> {
-        let ds = self.dataset(dataset_path)?;
+        let ds = self.local_dataset(dataset_path)?;
         let info = ds.info()?;
         let index_kind = Self::writable_chunk_index_kind(&info);
         if info.layout.layout_class != LayoutClass::Chunked {

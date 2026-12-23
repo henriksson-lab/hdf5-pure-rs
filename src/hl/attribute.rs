@@ -1494,7 +1494,7 @@ fn decode_fixed_string_slice_with_padding(bytes: &[u8], padding: u8) -> Result<C
 }
 
 /// Borrow just the name field from an encoded attribute message.
-fn attribute_message_name(raw: &[u8]) -> Result<&str> {
+fn attribute_message_name(raw: &[u8]) -> Result<Cow<'_, str>> {
     if raw.len() < 6 {
         return Err(Error::InvalidFormat("attribute message too short".into()));
     }
@@ -1550,7 +1550,9 @@ fn attribute_message_name(raw: &[u8]) -> Result<&str> {
     decode_attribute_name_slice(raw, pos, name_size)
 }
 
-fn decode_attribute_name_slice(raw: &[u8], pos: usize, name_size: usize) -> Result<&str> {
+/// Names are decoded lossily, as AttributeMessage::decode does, so one
+/// name that is not UTF-8 does not make an object's attributes unlistable.
+fn decode_attribute_name_slice(raw: &[u8], pos: usize, name_size: usize) -> Result<Cow<'_, str>> {
     if name_size <= 1 {
         return Err(Error::InvalidFormat(
             "attribute message name length is invalid".into(),
@@ -1563,8 +1565,7 @@ fn decode_attribute_name_slice(raw: &[u8], pos: usize, name_size: usize) -> Resu
             "attribute name has different length than stored length".into(),
         ));
     }
-    std::str::from_utf8(name_text)
-        .map_err(|_| Error::InvalidFormat("attribute name is not UTF-8".into()))
+    Ok(String::from_utf8_lossy(name_text))
 }
 
 fn align8(len: usize, context: &str) -> Result<usize> {
@@ -1660,10 +1661,10 @@ fn visit_encoded_attributes(
         };
         let mut cache = FractalHeapManagedObjectCache::new();
         for entry in heap_refs {
-            let raw = dense_attribute_payload(&mut inner.lock().reader, &heap, &entry, &mut cache);
-            if let Ok(raw) = raw {
-                visitor(&raw, entry.creation_order)?;
-            }
+            // An unreadable attribute fails the listing, as in libhdf5,
+            // rather than silently shrinking it.
+            let raw = dense_attribute_payload(&mut inner.lock().reader, &heap, &entry, &mut cache)?;
+            visitor(&raw, entry.creation_order)?;
         }
     }
     Ok(())
@@ -1918,7 +1919,7 @@ pub(crate) fn visit_attribute_names<F>(
 where
     F: FnMut(&str) -> Result<()>,
 {
-    visit_encoded_attributes(inner, addr, |raw, _| visitor(attribute_message_name(raw)?))
+    visit_encoded_attributes(inner, addr, |raw, _| visitor(&attribute_message_name(raw)?))
 }
 
 /// Get attribute names from an object header.

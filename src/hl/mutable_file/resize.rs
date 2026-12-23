@@ -53,7 +53,7 @@ impl MutableFile {
     /// Shrinking discards data outside the new extent. The dataset's fill
     /// policy applies to newly visible regions without stored chunk values.
     pub fn resize_dataset(&mut self, path: &str, new_dims: &[u64]) -> Result<()> {
-        let ds = self.dataset(path)?;
+        let ds = self.local_dataset(path)?;
         let info = ds.info()?;
 
         if info.layout.layout_class != LayoutClass::Chunked {

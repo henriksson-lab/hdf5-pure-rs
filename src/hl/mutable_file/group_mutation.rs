@@ -394,6 +394,10 @@ impl MutableFile {
                 "dataset creation in existing files requires a v2/v3 superblock".into(),
             ));
         }
+        // Check the parent and the name before appending anything, so a
+        // refused creation leaves the file as it was.
+        let parent_addr = self.compact_link_parent_addr(parent_path, "dataset creation")?;
+        self.messages_for_append(parent_addr, spec.name, "dataset creation")?;
 
         let data_addr = if spec.data.is_empty() {
             crate::io::reader::UNDEF_ADDR
@@ -476,12 +480,7 @@ impl MutableFile {
     ) -> Result<()> {
         let parent_addr = self.compact_link_parent_addr(parent_path, operation)?;
         let (_, mut messages) = self.messages_for_append(parent_addr, name, operation)?;
-        messages.push(OwnedObjectHeaderMessage {
-            msg_type: object_header::MSG_LINK,
-            flags: 0,
-            creation_index: None,
-            data: link,
-        });
+        push_new_link_message(&mut messages, link.clone())?;
         match self.plan_v2_object_header_replacement(parent_addr, &messages, &mut eof, &mut writes)
         {
             Ok(()) => self.apply_object_header_replacements(writes, eof),
@@ -495,7 +494,6 @@ impl MutableFile {
                         .map(|link| link.ancestor_addr)
                         .chain(std::iter::once(parent_addr)),
                 )?;
-                let link = messages.pop().expect("link was appended above").data;
                 if !writes.is_empty() {
                     self.apply_object_header_replacements(writes, eof)?;
                 }
@@ -528,12 +526,7 @@ impl MutableFile {
             })?;
         let (parent_flags, mut parent_messages) =
             self.messages_for_append(old_parent_addr, name, operation)?;
-        parent_messages.push(OwnedObjectHeaderMessage {
-            msg_type: object_header::MSG_LINK,
-            flags: 0,
-            creation_index: None,
-            data: link,
-        });
+        push_new_link_message(&mut parent_messages, link)?;
 
         let mut new_child_addr =
             self.append_owned_v2_object_header(&parent_messages, parent_flags)?;
@@ -590,12 +583,7 @@ impl MutableFile {
         link: Vec<u8>,
     ) -> Result<()> {
         if !link.is_empty() {
-            root_messages.push(OwnedObjectHeaderMessage {
-                msg_type: object_header::MSG_LINK,
-                flags: 0,
-                creation_index: None,
-                data: link,
-            });
+            push_new_link_message(&mut root_messages, link)?;
         }
 
         let new_root_addr = self.append_owned_v2_object_header(&root_messages, root_flags)?;
@@ -611,7 +599,7 @@ impl MutableFile {
     /// This is an in-place hdf5-metno compatibility mutation. It currently
     /// supports only v2 object headers with compact link messages.
     pub fn unlink_group_link(&mut self, group_path: &str, name: &str) -> Result<()> {
-        let group = self.group(group_path)?;
+        let group = self.local_group(group_path)?;
         let location = match self.find_compact_link_in_oh(group.addr(), name, None) {
             Ok(location) => location,
             Err(Error::Unsupported(msg))
@@ -700,10 +688,14 @@ impl MutableFile {
         // skip the check and accept "/" or NUL in the new name.
         validate_direct_child_link_name(new_name)?;
         if old_name == new_name {
+            // Nothing to change, but H5Lmove still fails for a missing link.
+            if !self.local_group(group_path)?.link_exists(old_name)? {
+                return Err(Error::InvalidFormat(format!("link '{old_name}' not found")));
+            }
             return Ok(());
         }
 
-        let group = self.group(group_path)?;
+        let group = self.local_group(group_path)?;
         let location = match self.find_compact_link_in_oh(group.addr(), old_name, Some(new_name)) {
             Ok(location) => location,
             Err(Error::Unsupported(msg))
@@ -1562,12 +1554,20 @@ impl MutableFile {
     ) -> Result<DenseLinkLocation> {
         let mut guard = self.inner.lock();
         let link_info = Self::read_dense_link_info_message(&mut guard.reader, group_addr)?;
+        let creation_order_indexed = link_info.corder_btree_addr.is_some();
         if !link_info.has_dense_storage() {
+            if creation_order_indexed {
+                // Compact links with an indexed creation order come here
+                // from the compact paths, which refuse them.
+                return Err(Error::Unsupported(
+                    "changing links in a compact group with indexed creation order is not implemented"
+                        .into(),
+                ));
+            }
             return Err(Error::InvalidFormat(format!(
                 "link '{target_name}' not found"
             )));
         }
-        let creation_order_indexed = link_info.corder_btree_addr.is_some();
         if creation_order_indexed && !allow_creation_order_indexed {
             return Err(Error::Unsupported(
                 "mutating creation-order indexed dense links is not implemented".into(),
@@ -1675,6 +1675,12 @@ impl MutableFile {
         let total_len = check_len
             .checked_add(4)
             .ok_or_else(|| Error::InvalidFormat("dense link leaf size overflow".into()))?;
+        if total_len > usize::try_from(btree.node_size).unwrap_or(usize::MAX) {
+            // The root holds at most one node's worth of records.
+            return Err(Error::InvalidFormat(
+                "dense B-tree leaf records exceed the node size".into(),
+            ));
+        }
 
         records.clear();
         records.resize(total_len, 0);
@@ -2543,6 +2549,63 @@ struct OwnedObjectHeaderMessage {
     flags: u8,
     creation_index: Option<u16>,
     data: Vec<u8>,
+}
+
+/// Add a new link to a group's messages. A group that tracks creation
+/// order gives the link the next creation-order value and bumps the link
+/// info message's maximum, as H5G__obj_insert does (H5Gobj.c).
+fn push_new_link_message(
+    messages: &mut Vec<OwnedObjectHeaderMessage>,
+    link: Vec<u8>,
+) -> Result<()> {
+    let mut link = link;
+    if let Some(info) = messages
+        .iter_mut()
+        .find(|message| message.msg_type == object_header::MSG_LINK_INFO)
+    {
+        if info.data.get(1).is_some_and(|flags| flags & 0x01 != 0) {
+            let max = info
+                .data
+                .get(2..10)
+                .ok_or_else(|| Error::InvalidFormat("link info message is truncated".into()))?;
+            let order = u64::from_le_bytes(max.try_into().expect("eight bytes"));
+            let next = order
+                .checked_add(1)
+                .filter(|next| i64::try_from(*next).is_ok())
+                .ok_or_else(|| {
+                    Error::Unsupported("group link creation order is exhausted".into())
+                })?;
+            link = link_message_with_creation_order(&link, order)?;
+            info.data[2..10].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    messages.push(OwnedObjectHeaderMessage {
+        msg_type: object_header::MSG_LINK,
+        flags: 0,
+        creation_index: None,
+        data: link,
+    });
+    Ok(())
+}
+
+/// Give an encoded link message a creation-order field (flag 0x04, eight
+/// bytes after the optional link type), replacing any it has.
+fn link_message_with_creation_order(link: &[u8], order: u64) -> Result<Vec<u8>> {
+    let [version, flags, ..] = *link else {
+        return Err(Error::InvalidFormat("link message is truncated".into()));
+    };
+    let at = 2 + usize::from(flags & 0x08 != 0);
+    let skip = if flags & 0x04 != 0 { 8 } else { 0 };
+    if link.len() < at + skip {
+        return Err(Error::InvalidFormat("link message is truncated".into()));
+    }
+    let mut out = Vec::with_capacity(link.len() + 8 - skip);
+    out.push(version);
+    out.push(flags | 0x04);
+    out.extend_from_slice(&link[2..at]);
+    out.extend_from_slice(&order.to_le_bytes());
+    out.extend_from_slice(&link[at + skip..]);
+    Ok(out)
 }
 
 fn link_info_for_compact_storage(

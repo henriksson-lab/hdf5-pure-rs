@@ -209,6 +209,13 @@ impl ReadConversion {
                     "cannot convert {class:?} data to a numeric type"
                 )));
             }
+            // Nor to a compound or enum: copying same-size bytes into a
+            // declared struct or enum would reinterpret them unconverted.
+            class if T::compound_fields().is_some() || T::enum_base_type().is_some() => {
+                return Err(Error::Unsupported(format!(
+                    "cannot convert {class:?} data to a compound or enum type"
+                )));
+            }
             _ => Self::kind_for_passthrough(requested, stored)?,
         };
 
@@ -842,7 +849,6 @@ fn convert_enum_bytes_into(
     }
 
     let mut next = zeroed_conversion_output(bytes.len(), src_size, dst_size)?;
-    let mut numeric_layouts = None;
     for (record, output) in bytes
         .chunks_exact(src_size)
         .zip(next.chunks_exact_mut(dst_size))
@@ -854,35 +860,13 @@ fn convert_enum_bytes_into(
                 "destination enum has no member '{name}'"
             )));
         } else {
-            if allow_unmatched_names && src_size != dst_size {
-                return Err(Error::InvalidFormat(
-                    "enum value has no matching destination member".into(),
-                ));
-            }
-            // Typed reads historically reinterpreted same-width codes. Keep
-            // their signed representation until the Rust type validates it.
-            let (src, dst) = match numeric_layouts {
-                Some(layouts) => layouts,
-                None => {
-                    let src = IntegerLayout::from_datatype(source, src_size)?;
-                    let dst = if allow_unmatched_names {
-                        IntegerLayout::full(dst_size, src.signed)
-                    } else {
-                        IntegerLayout::from_datatype(destination, dst_size)?
-                    };
-                    let layouts = (src, dst);
-                    numeric_layouts = Some(layouts);
-                    layouts
-                }
-            };
-            convert_integer_bytes_into(
-                record,
-                src,
-                source.byte_order(),
-                output,
-                dst,
-                destination.byte_order(),
-            )?;
+            // A value that is no member of the source enum has no
+            // destination member either; libhdf5 flags it (fills 0xff,
+            // H5Tconv_enum.c) rather than mapping it, and copying the
+            // numeric code would land on an unrelated member.
+            return Err(Error::InvalidFormat(
+                "enum value is not a member of its enum datatype".into(),
+            ));
         }
     }
     *out = next;
