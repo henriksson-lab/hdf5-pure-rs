@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -386,8 +386,19 @@ impl TsRwLock {
 
     pub fn rec_rwlock_destroy(self) {}
 
-    pub fn rec_rwlock_rdlock(&self) {
+    /// Take a recursive read lock. A thread that holds the write lock is
+    /// refused (returns false), as in `H5TS__rec_rwlock_rdlock`
+    /// (H5TSrec_rwlock.c).
+    pub fn rec_rwlock_rdlock(&self) -> bool {
+        let current = thread::current().id();
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.writer == Some(current) {
+                return false;
+            }
+        }
         self.rdlock(true);
+        true
     }
 
     pub fn rec_rwlock_wrlock(&self) {
@@ -460,42 +471,153 @@ impl TsRwLock {
     }
 }
 
+type PoolTask = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct PoolState {
+    queue: VecDeque<PoolTask>,
+    /// Tasks queued or running.
+    pending: usize,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct PoolShared {
+    state: Mutex<PoolState>,
+    work: Condvar,
+    idle: Condvar,
+}
+
+/// Task pool with a fixed number of worker threads, as `H5TS_pool_t`
+/// (H5TSpool.c). Tasks queue up and the workers take them in order.
 pub struct TsThreadPool {
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    shared: Arc<PoolShared>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    num_threads: usize,
 }
 
 impl Default for TsThreadPool {
+    /// A pool with one worker per available CPU.
     fn default() -> Self {
-        Self {
-            tasks: Mutex::new(Vec::new()),
-        }
+        let num_threads = thread::available_parallelism().map_or(1, usize::from);
+        Self::with_threads(num_threads)
     }
 }
 
 impl TsThreadPool {
+    /// Create a pool with `num_threads` workers. Like `H5TS_pool_create`,
+    /// zero threads is refused.
+    pub fn pool_create(num_threads: usize) -> Option<Self> {
+        (num_threads > 0).then(|| Self::with_threads(num_threads))
+    }
+
+    fn with_threads(num_threads: usize) -> Self {
+        Self {
+            shared: Arc::new(PoolShared::default()),
+            workers: Mutex::new(Vec::new()),
+            num_threads,
+        }
+    }
+
+    /// Number of worker threads the pool uses.
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    /// Queue a task. Workers are started on demand, never more than the
+    /// pool's thread count.
     pub fn pool_add_task<F>(&self, task: F)
     where
         F: FnOnce() + Send + 'static,
     {
-        self.tasks
-            .lock()
-            .expect("pool poisoned")
-            .push(thread::spawn(task));
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.queue.push_back(Box::new(task));
+            state.pending += 1;
+        }
+        self.shared.work.notify_one();
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        if workers.len() < self.num_threads {
+            let shared = Arc::clone(&self.shared);
+            workers.push(thread::spawn(move || Self::worker(&shared)));
+        }
     }
 
+    /// Worker loop (H5TS__pool_do): run queued tasks until shutdown.
+    fn worker(shared: &PoolShared) {
+        loop {
+            let task = {
+                let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(task) = state.queue.pop_front() {
+                        break task;
+                    }
+                    if state.shutdown {
+                        return;
+                    }
+                    state = shared
+                        .work
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            // A panicking task must not leave `pending` counted forever.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending -= 1;
+            if state.pending == 0 {
+                shared.idle.notify_all();
+            }
+        }
+    }
+
+    /// Wait until every queued task has finished.
     pub fn pool_do(&self) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        for task in tasks.drain(..) {
-            let _ = task.join();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while state.pending > 0 {
+            state = self
+                .shared
+                .idle
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     pub fn pool_free(self) {
-        self.pool_do();
+        drop(self);
     }
 
+    /// Finish queued tasks, then stop and join the workers
+    /// (H5TS_pool_destroy).
     pub fn pool_destroy(self) {
-        self.pool_do();
+        drop(self);
+    }
+}
+
+impl Drop for TsThreadPool {
+    fn drop(&mut self) {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutdown = true;
+        self.shared.work.notify_all();
+        let workers = std::mem::take(
+            self.workers
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for worker in workers {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -725,6 +847,7 @@ mod tests {
         atomic_fetch_add_int, atomic_init_int, atomic_load_int, TsKey, TsMutex, TsRwLock,
         TsThreadPool,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
 
@@ -773,6 +896,38 @@ mod tests {
     }
 
     #[test]
+    fn thread_pool_uses_a_fixed_number_of_workers() {
+        assert!(TsThreadPool::pool_create(0).is_none());
+        let pool = TsThreadPool::pool_create(2).unwrap();
+        let running = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        for _ in 0..50 {
+            let running = running.clone();
+            let peak = peak.clone();
+            pool.pool_add_task(move || {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        pool.pool_do();
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(pool.workers.lock().unwrap().len(), 2);
+        pool.pool_destroy();
+    }
+
+    #[test]
+    fn recursive_read_lock_is_refused_to_the_writer() {
+        let lock = TsRwLock::rec_rwlock_init();
+        lock.rec_rwlock_wrlock();
+        assert!(!lock.rec_rwlock_rdlock());
+        lock.rec_rwlock_wrunlock();
+        assert!(lock.rec_rwlock_rdlock());
+        lock.rec_rwlock_rdunlock();
+    }
+
+    #[test]
     fn threading_key_supports_borrowed_and_owned_access() {
         #[derive(Debug, PartialEq, Eq)]
         struct NoClone(String);
@@ -791,7 +946,7 @@ mod tests {
     #[test]
     fn recursive_rwlock_stats_into_replaces_stale_output() {
         let lock = TsRwLock::rec_rwlock_init();
-        lock.rec_rwlock_rdlock();
+        assert!(lock.rec_rwlock_rdlock());
         lock.rec_rwlock_rdunlock();
         lock.rec_rwlock_wrlock();
         lock.rec_rwlock_wrunlock();

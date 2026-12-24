@@ -343,23 +343,28 @@ impl HandleRegistry {
         self.remove_verify_internal(id, expected)
     }
 
-    /// Clear all handles of a type. Returns the number removed.
-    pub fn clear_type(&self, handle_type: HandleType) -> usize {
+    /// Clear handles of a type and return the number removed.
+    ///
+    /// Without `force`, handles still referenced elsewhere (refcount
+    /// above one) are kept, as `H5Iclear_type(type, false)` does
+    /// (H5Iint.c `H5I__clear_type_cb`).
+    pub fn clear_type(&self, handle_type: HandleType, force: bool) -> usize {
         let mut entries = self.entries.write();
         let before = entries.len();
-        entries.retain(|_, entry| entry.handle_type != handle_type);
+        entries
+            .retain(|_, entry| entry.handle_type != handle_type || (!force && entry.refcount > 1));
         before - entries.len()
     }
 
     /// Public clear-type alias.
-    pub fn clear_type_api(&self, handle_type: HandleType) -> usize {
-        self.clear_type(handle_type)
+    pub fn clear_type_api(&self, handle_type: HandleType, force: bool) -> usize {
+        self.clear_type(handle_type, force)
     }
 
     /// Destroy all handles of a type and remove its type metadata.
     pub fn destroy_type(&self, handle_type: HandleType) -> usize {
         self.type_refcounts.write().remove(&handle_type);
-        self.clear_type(handle_type)
+        self.clear_type(handle_type, true)
     }
 
     /// Internal destroy-type alias.
@@ -386,12 +391,17 @@ impl HandleRegistry {
         self.nmembers(handle_type)
     }
 
-    /// Increment a type reference count.
+    /// Increment a type reference count. Returns -1 for a type that isn't
+    /// registered, like `H5Iinc_type_ref` ("invalid type").
     pub fn inc_type_ref(&self, handle_type: HandleType) -> i32 {
         let mut refs = self.type_refcounts.write();
-        let value = refs.entry(handle_type).or_insert(0);
-        *value += 1;
-        *value
+        match refs.get_mut(&handle_type) {
+            Some(value) => {
+                *value += 1;
+                *value
+            }
+            None => -1,
+        }
     }
 
     /// Internal increment type-ref alias.
@@ -400,13 +410,18 @@ impl HandleRegistry {
     }
 
     /// Decrement a type reference count.
+    ///
+    /// When the count reaches 0 the type is destroyed together with all of
+    /// its IDs (H5Iint.c `H5I_dec_type_ref` -> `H5I__destroy_type`).
     pub fn dec_type_ref(&self, handle_type: HandleType) -> Option<i32> {
-        let mut refs = self.type_refcounts.write();
-        let value = refs.get_mut(&handle_type)?;
-        *value -= 1;
-        let out = *value;
+        let out = {
+            let mut refs = self.type_refcounts.write();
+            let value = refs.get_mut(&handle_type)?;
+            *value -= 1;
+            *value
+        };
         if out <= 0 {
-            refs.remove(&handle_type);
+            self.destroy_type(handle_type);
         }
         Some(out)
     }
@@ -778,13 +793,13 @@ pub fn H5Iremove_verify(registry: &HandleRegistry, id: Hid, expected: HandleType
 }
 
 #[allow(non_snake_case)]
-pub fn H5I_clear_type(registry: &HandleRegistry, handle_type: HandleType) -> usize {
-    registry.clear_type(handle_type)
+pub fn H5I_clear_type(registry: &HandleRegistry, handle_type: HandleType, force: bool) -> usize {
+    registry.clear_type(handle_type, force)
 }
 
 #[allow(non_snake_case)]
-pub fn H5Iclear_type(registry: &HandleRegistry, handle_type: HandleType) -> usize {
-    registry.clear_type_api(handle_type)
+pub fn H5Iclear_type(registry: &HandleRegistry, handle_type: HandleType, force: bool) -> usize {
+    registry.clear_type_api(handle_type, force)
 }
 
 #[allow(non_snake_case)]
@@ -1056,7 +1071,7 @@ mod tests {
         assert_eq!(reg.with::<&str, _, _>(a, |data| *data), Some("replacement"));
         assert!(reg.remove_verify(a, HandleType::Dataset));
         assert!(!reg.is_valid(a));
-        assert_eq!(reg.clear_type_api(HandleType::Dataset), 1);
+        assert_eq!(reg.clear_type_api(HandleType::Dataset, true), 1);
         assert_eq!(reg.nmembers_api(HandleType::Dataset), 0);
         reg.term_package();
         assert!(reg.is_empty());
@@ -1223,8 +1238,8 @@ mod tests {
         assert!(H5I__remove_common(&reg, common));
         let removed = H5I_register(&reg, HandleType::Datatype, "removed");
         assert!(H5I_remove(&reg, removed));
-        assert_eq!(H5I_clear_type(&reg, HandleType::File), 1);
-        assert_eq!(H5Iclear_type(&reg, HandleType::Group), 1);
+        assert_eq!(H5I_clear_type(&reg, HandleType::File, true), 1);
+        assert_eq!(H5Iclear_type(&reg, HandleType::Group, true), 1);
         assert_eq!(H5I__destroy_type(&reg, HandleType::Datatype), 0);
         assert_eq!(H5Idestroy_type(&reg, HandleType::Dataset), 0);
         H5I_term_package(&reg);
@@ -1266,5 +1281,23 @@ mod tests {
         let mut function_iterated = Vec::new();
         H5I_visit_ids_for_type(&reg, HandleType::Group, |id| function_iterated.push(id));
         assert_eq!(function_iterated, vec![group]);
+    }
+
+    #[test]
+    fn clear_and_type_refs_follow_h5i() {
+        let reg = HandleRegistry::new();
+        let held = reg.register(HandleType::Dataset, 1u32);
+        reg.incref(held);
+        let loose = reg.register(HandleType::Dataset, 2u32);
+        assert_eq!(reg.clear_type(HandleType::Dataset, false), 1);
+        assert!(reg.is_valid(held));
+        assert!(!reg.is_valid(loose));
+        assert_eq!(reg.clear_type(HandleType::Dataset, true), 1);
+
+        let group = reg.register(HandleType::Group, 3u32);
+        assert_eq!(reg.dec_type_ref(HandleType::Group), Some(0));
+        assert!(!reg.is_valid(group));
+        assert!(!reg.type_exists(HandleType::Group));
+        assert_eq!(reg.inc_type_ref(HandleType::Attribute), -1);
     }
 }

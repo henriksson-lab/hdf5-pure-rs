@@ -745,18 +745,33 @@ fn driver_info_block_payload_len_u32(block: &DriverInfoBlock<'_>) -> Result<u32>
 /// Close callback invoked for each open file when the file ID class is destroyed.
 pub fn H5F__close_cb(_file: FileApiState) {}
 
-/// Parse the `HDF5_USE_FILE_LOCKING` environment variable into a tri-state setting.
-pub fn H5F__parse_file_lock_env_var(value: Option<&str>) -> Result<Option<bool>> {
+/// File-locking overrides from `HDF5_USE_FILE_LOCKING`; `None` means the
+/// variable doesn't override that setting (libhdf5's `FAIL`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileLockEnvSetting {
+    pub use_locks: Option<bool>,
+    pub ignore_disabled_locks: Option<bool>,
+}
+
+/// Parse the `HDF5_USE_FILE_LOCKING` environment variable value, as
+/// `H5F__parse_file_lock_env_var` (H5Fint.c): exact, case-sensitive
+/// matches of `FALSE`/`0`, `BEST_EFFORT` and `TRUE`/`1`; anything else is
+/// treated as unset.
+pub fn H5F__parse_file_lock_env_var(value: Option<&str>) -> FileLockEnvSetting {
     match value {
-        None => Ok(None),
-        Some("0") => Ok(Some(false)),
-        Some("1") => Ok(Some(true)),
-        Some(value) if value.eq_ignore_ascii_case("FALSE") => Ok(Some(false)),
-        Some(value) if value.eq_ignore_ascii_case("TRUE") => Ok(Some(true)),
-        Some(value) if value.eq_ignore_ascii_case("BEST_EFFORT") => Ok(Some(true)),
-        Some(other) => Err(Error::InvalidFormat(format!(
-            "invalid HDF5 file locking environment value '{other}'"
-        ))),
+        Some("FALSE" | "0") => FileLockEnvSetting {
+            use_locks: Some(false),
+            ignore_disabled_locks: None,
+        },
+        Some("BEST_EFFORT") => FileLockEnvSetting {
+            use_locks: Some(true),
+            ignore_disabled_locks: Some(true),
+        },
+        Some("TRUE" | "1") => FileLockEnvSetting {
+            use_locks: Some(true),
+            ignore_disabled_locks: Some(false),
+        },
+        _ => FileLockEnvSetting::default(),
     }
 }
 
@@ -2570,16 +2585,32 @@ mod tests {
     }
 
     #[test]
-    fn file_lock_env_parser_rejects_invalid_values() {
-        assert_eq!(H5F__parse_file_lock_env_var(None).unwrap(), None);
+    fn file_lock_env_parser_follows_h5fint() {
+        let unset = FileLockEnvSetting::default();
+        assert_eq!(H5F__parse_file_lock_env_var(None), unset);
         assert_eq!(
-            H5F__parse_file_lock_env_var(Some("0")).unwrap(),
-            Some(false)
+            H5F__parse_file_lock_env_var(Some("0")),
+            FileLockEnvSetting {
+                use_locks: Some(false),
+                ignore_disabled_locks: None,
+            }
         );
         assert_eq!(
-            H5F__parse_file_lock_env_var(Some("BEST_EFFORT")).unwrap(),
-            Some(true)
+            H5F__parse_file_lock_env_var(Some("BEST_EFFORT")),
+            FileLockEnvSetting {
+                use_locks: Some(true),
+                ignore_disabled_locks: Some(true),
+            }
         );
-        assert!(H5F__parse_file_lock_env_var(Some("maybe")).is_err());
+        assert_eq!(
+            H5F__parse_file_lock_env_var(Some("TRUE")),
+            FileLockEnvSetting {
+                use_locks: Some(true),
+                ignore_disabled_locks: Some(false),
+            }
+        );
+        // Case-sensitive; unknown values count as unset.
+        assert_eq!(H5F__parse_file_lock_env_var(Some("false")), unset);
+        assert_eq!(H5F__parse_file_lock_env_var(Some("maybe")), unset);
     }
 }

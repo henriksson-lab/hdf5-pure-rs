@@ -33,10 +33,13 @@ impl FreeListManager {
             blocks: Vec::new(),
             arrays: Vec::new(),
             factories: Vec::new(),
-            max_regular: usize::MAX,
-            max_block: usize::MAX,
-            max_array: usize::MAX,
-            max_factory: usize::MAX,
+            // Byte limits from H5FL.c: regular 1 MiB, array 4 MiB, block and
+            // factory 16 MiB (the global limits; this model keeps one list
+            // per kind).
+            max_regular: 1024 * 1024,
+            max_block: 16 * 1024 * 1024,
+            max_array: 4 * 1024 * 1024,
+            max_factory: 16 * 1024 * 1024,
         }
     }
 
@@ -76,6 +79,24 @@ impl FreeListManager {
         }
         buf.resize(new_size, 0);
         Ok(())
+    }
+
+    /// Put a freed buffer on a list; when the list then holds more than
+    /// `max_bytes`, garbage-collect it, as H5FL does when a free list
+    /// passes its memory limit.
+    fn push_limited(list: &mut Vec<Vec<u8>>, mut buf: Vec<u8>, max_bytes: usize) {
+        buf.fill(0);
+        list.push(buf);
+        if list.iter().map(Vec::len).sum::<usize>() > max_bytes {
+            list.clear();
+        }
+    }
+
+    /// Garbage-collect a list that holds more than `max_bytes`.
+    fn enforce_limit(list: &mut Vec<Vec<u8>>, max_bytes: usize) {
+        if list.iter().map(Vec::len).sum::<usize>() > max_bytes {
+            list.clear();
+        }
     }
 
     fn take_reusable_buffer(list: &mut Vec<Vec<u8>>, size: usize) -> Option<Vec<u8>> {
@@ -187,11 +208,8 @@ impl FreeListManager {
         Ok(())
     }
 
-    pub fn blk_free(&mut self, mut buf: Vec<u8>) {
-        if self.blocks.len() < self.max_block {
-            buf.fill(0);
-            self.blocks.push(buf);
-        }
+    pub fn blk_free(&mut self, buf: Vec<u8>) {
+        Self::push_limited(&mut self.blocks, buf, self.max_block);
     }
 
     pub fn blk_realloc_in_place(&mut self, buf: &mut Vec<u8>, new_size: usize) -> Result<()> {
@@ -214,11 +232,8 @@ impl FreeListManager {
         self.arrays.clear();
     }
 
-    pub fn arr_free(&mut self, mut buf: Vec<u8>) {
-        if self.arrays.len() < self.max_array {
-            buf.fill(0);
-            self.arrays.push(buf);
-        }
+    pub fn arr_free(&mut self, buf: Vec<u8>) {
+        Self::push_limited(&mut self.arrays, buf, self.max_array);
     }
 
     pub fn arr_malloc_into(
@@ -308,11 +323,8 @@ impl FreeListManager {
         self.factories.clear();
     }
 
-    pub fn fac_free(&mut self, mut buf: Vec<u8>) {
-        if self.factories.len() < self.max_factory {
-            buf.fill(0);
-            self.factories.push(buf);
-        }
+    pub fn fac_free(&mut self, buf: Vec<u8>) {
+        Self::push_limited(&mut self.factories, buf, self.max_factory);
     }
 
     fn fac_malloc_vec(&mut self, size: usize) -> Result<Vec<u8>> {
@@ -363,21 +375,32 @@ impl FreeListManager {
         self.fac_gc();
     }
 
+    /// Set the byte limits of the free lists, as `H5set_free_list_limits`
+    /// (H5.c): global and per-list limits for regular, array and block
+    /// lists, with factory lists sharing the block limits. A negative limit
+    /// means no limit. This model keeps one list per kind, so each list is
+    /// held to the smaller of its global and per-list limit.
     pub fn set_free_list_limits(
         &mut self,
-        regular: usize,
-        block: usize,
-        array: usize,
-        factory: usize,
+        reg_global: i64,
+        reg_list: i64,
+        arr_global: i64,
+        arr_list: i64,
+        blk_global: i64,
+        blk_list: i64,
     ) {
-        self.max_regular = regular;
-        self.max_block = block;
-        self.max_array = array;
-        self.max_factory = factory;
-        self.regular.truncate(regular);
-        self.blocks.truncate(block);
-        self.arrays.truncate(array);
-        self.factories.truncate(factory);
+        let limit = |global: i64, list: i64| {
+            let to_bytes = |v: i64| usize::try_from(v).unwrap_or(usize::MAX);
+            to_bytes(global).min(to_bytes(list))
+        };
+        self.max_regular = limit(reg_global, reg_list);
+        self.max_array = limit(arr_global, arr_list);
+        self.max_block = limit(blk_global, blk_list);
+        self.max_factory = self.max_block;
+        Self::enforce_limit(&mut self.regular, self.max_regular);
+        Self::enforce_limit(&mut self.arrays, self.max_array);
+        Self::enforce_limit(&mut self.blocks, self.max_block);
+        Self::enforce_limit(&mut self.factories, self.max_factory);
     }
 
     pub fn get_free_list_sizes(&self) -> FreeListStats {
@@ -393,6 +416,21 @@ impl FreeListManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_lists_are_capped_in_bytes() {
+        let mut lists = FreeListManager::new();
+        for _ in 0..64 {
+            lists.blk_free(vec![0; 1024 * 1024]);
+        }
+        assert!(lists.get_free_list_sizes().block_bytes <= 16 * 1024 * 1024);
+        lists.set_free_list_limits(-1, -1, -1, -1, 65536, -1);
+        assert!(lists.get_free_list_sizes().block_bytes <= 65536);
+        lists.blk_free(vec![0; 1024]);
+        assert_eq!(lists.get_free_list_sizes().block_bytes, 1024);
+        lists.fac_free(vec![0; 100_000]);
+        assert_eq!(lists.get_free_list_sizes().factory_bytes, 0);
+    }
 
     fn assert_invalid_format(result: Result<()>) {
         assert!(matches!(result, Err(Error::InvalidFormat(_))));
