@@ -78,7 +78,8 @@ impl Default for DirectFileConfig {
         Self {
             memory_alignment: 4096,
             block_size: 4096,
-            copy_buffer_size: 1024 * 1024,
+            // CBSIZE_DEF (H5FDdirect.h).
+            copy_buffer_size: 16 * 1024 * 1024,
         }
     }
 }
@@ -86,8 +87,9 @@ impl Default for DirectFileConfig {
 impl Default for CoreFileConfig {
     fn default() -> Self {
         Self {
-            increment: 64 * 1024,
-            backing_store: false,
+            // H5FD_core_default_config_g (H5FDcore.c): 1 MiB, backing store on.
+            increment: 1024 * 1024,
+            backing_store: true,
         }
     }
 }
@@ -131,8 +133,11 @@ impl LocalFileDriver {
     }
 
     /// `sec2` VFD: set the end-of-allocation address.
-    pub fn sec2_set_eoa(&mut self, eoa: u64) {
-        self.eoa = eoa;
+    ///
+    /// Refuses `HADDR_UNDEF` and addresses past the driver's maxaddr
+    /// (`H5FDset_eoa`, H5FD.c).
+    pub fn sec2_set_eoa(&mut self, eoa: u64) -> Result<()> {
+        self.set_eoa_checked(eoa)
     }
 
     /// `sec2` VFD: get the end-of-file address.
@@ -160,14 +165,15 @@ impl LocalFileDriver {
         self.driver_truncate()
     }
 
-    /// `sec2` VFD: acquire an advisory file lock.
-    pub fn sec2_lock(&mut self) {
-        self.locked = true;
+    /// `sec2` VFD: acquire a non-blocking advisory file lock, exclusive when
+    /// `read_write` is true and shared otherwise (`H5FD__sec2_lock`).
+    pub fn sec2_lock(&mut self, read_write: bool) -> Result<()> {
+        self.driver_lock(read_write)
     }
 
     /// `sec2` VFD: release an advisory file lock.
-    pub fn sec2_unlock(&mut self) {
-        self.locked = false;
+    pub fn sec2_unlock(&mut self) -> Result<()> {
+        self.driver_unlock()
     }
 
     /// `sec2` VFD: delete the file.
@@ -176,10 +182,11 @@ impl LocalFileDriver {
     }
 
     /// `sec2` VFD: invoke a driver-specific control op.
-    pub fn sec2_ctl(&mut self, eoa: Option<u64>) {
+    pub fn sec2_ctl(&mut self, eoa: Option<u64>) -> Result<()> {
         if let Some(eoa) = eoa {
-            self.eoa = eoa;
+            self.set_eoa_checked(eoa)?;
         }
+        Ok(())
     }
 
     /// `stdio` VFD: register.
@@ -230,8 +237,11 @@ impl LocalFileDriver {
     }
 
     /// `stdio` VFD: set the end-of-allocation address.
-    pub fn stdio_set_eoa(&mut self, eoa: u64) {
-        self.eoa = eoa;
+    ///
+    /// Refuses `HADDR_UNDEF` and addresses past the driver's maxaddr
+    /// (`H5FDset_eoa`, H5FD.c).
+    pub fn stdio_set_eoa(&mut self, eoa: u64) -> Result<()> {
+        self.set_eoa_checked(eoa)
     }
 
     /// `stdio` VFD: get the end-of-file address.
@@ -264,14 +274,15 @@ impl LocalFileDriver {
         self.driver_truncate()
     }
 
-    /// `stdio` VFD: acquire an advisory file lock.
-    pub fn stdio_lock(&mut self) {
-        self.locked = true;
+    /// `stdio` VFD: acquire a non-blocking advisory file lock, exclusive when
+    /// `read_write` is true and shared otherwise (`H5FD__stdio_lock`).
+    pub fn stdio_lock(&mut self, read_write: bool) -> Result<()> {
+        self.driver_lock(read_write)
     }
 
     /// `stdio` VFD: release an advisory file lock.
-    pub fn stdio_unlock(&mut self) {
-        self.locked = false;
+    pub fn stdio_unlock(&mut self) -> Result<()> {
+        self.driver_unlock()
     }
 
     /// `stdio` VFD: delete the file.
@@ -338,8 +349,11 @@ impl LocalFileDriver {
     }
 
     /// `direct` VFD: set the end-of-allocation address.
-    pub fn direct_set_eoa(&mut self, eoa: u64) {
-        self.eoa = eoa;
+    ///
+    /// Refuses `HADDR_UNDEF` and addresses past the driver's maxaddr
+    /// (`H5FDset_eoa`, H5FD.c).
+    pub fn direct_set_eoa(&mut self, eoa: u64) -> Result<()> {
+        self.set_eoa_checked(eoa)
     }
 
     /// `direct` VFD: get the end-of-allocation address.
@@ -377,14 +391,15 @@ impl LocalFileDriver {
         self.driver_truncate()
     }
 
-    /// `direct` VFD: acquire an advisory file lock.
-    pub fn direct_lock(&mut self) {
-        self.locked = true;
+    /// `direct` VFD: acquire a non-blocking advisory file lock, exclusive when
+    /// `read_write` is true and shared otherwise (`H5FD__direct_lock`).
+    pub fn direct_lock(&mut self, read_write: bool) -> Result<()> {
+        self.driver_lock(read_write)
     }
 
     /// `direct` VFD: release an advisory file lock.
-    pub fn direct_unlock(&mut self) {
-        self.locked = false;
+    pub fn direct_unlock(&mut self) -> Result<()> {
+        self.driver_unlock()
     }
 
     /// `direct` VFD: delete the file.
@@ -426,20 +441,11 @@ impl LocalFileDriver {
     }
 
     /// `core` VFD: set the end-of-allocation address.
-    pub fn core_set_eoa(&mut self, eoa: u64) {
-        self.eoa = eoa;
-        if let Ok(eoa) = usize::try_from(eoa) {
-            // Grow only if the memory is available; a failed reservation
-            // leaves the image to grow on write, which reports the error.
-            if self.core_image.len() < eoa
-                && self
-                    .core_image
-                    .try_reserve(eoa - self.core_image.len())
-                    .is_ok()
-            {
-                self.core_image.resize(eoa, 0);
-            }
-        }
+    ///
+    /// Like `H5FD__core_set_eoa` this only records the address; the image
+    /// grows on write and reads past its end are zero-filled.
+    pub fn core_set_eoa(&mut self, eoa: u64) -> Result<()> {
+        self.set_eoa_checked(eoa)
     }
 
     /// `core` VFD: get the end-of-file address.
@@ -495,14 +501,11 @@ impl LocalFileDriver {
     }
 
     /// `core` VFD: mark a byte range dirty for later writeback.
+    ///
+    /// The dirty list is not modelled; this only validates the region. The
+    /// EOA is not changed (`H5FD__core_add_dirty_region`).
     pub fn core_add_dirty_region(&mut self, addr: u64, size: u64) -> Result<()> {
-        let end = addr
-            .checked_add(size)
-            .ok_or_else(|| Error::InvalidFormat("core VFD dirty region overflow".into()))?;
-        if end > self.eoa {
-            self.core_set_eoa(end);
-        }
-        Ok(())
+        check_io_region(addr, size)
     }
 
     /// `core` VFD: clear the in-memory dirty region list.
@@ -521,21 +524,52 @@ impl LocalFileDriver {
     /// VFD: free a previously allocated region.
     pub fn free(&mut self, _addr: u64, _size: u64) {}
 
-    /// VFD: try to extend the file by `extra` bytes.
-    /// Only a block ending exactly at the EOA can be extended
-    /// (`H5FD_try_extend`); extending one in the middle would overlap the
-    /// blocks after it.
+    /// VFD: try to extend the block `[addr, addr + old_size)` by `extra`
+    /// bytes.
+    ///
+    /// As in `H5FD_try_extend` (H5FDspace.c) the block is only extended when
+    /// it ends exactly at the EOA; otherwise `Ok(false)` is returned. The new
+    /// EOA may not pass the driver's maxaddr.
     pub fn try_extend(&mut self, addr: u64, old_size: u64, extra: u64) -> Result<bool> {
-        let block_end = addr
+        if extra == 0 {
+            return Err(Error::InvalidFormat("VFD extend: zero-size request".into()));
+        }
+        let blk_end = addr
             .checked_add(old_size)
             .ok_or_else(|| Error::InvalidFormat("VFD extension overflow".into()))?;
-        if block_end != self.eoa {
+        if blk_end != self.eoa {
             return Ok(false);
         }
-        self.eoa = block_end
-            .checked_add(extra)
-            .ok_or_else(|| Error::InvalidFormat("VFD extension overflow".into()))?;
+        self.extend_eoa(extra)?;
         Ok(true)
+    }
+
+    /// Validate and store a new EOA (`H5FDset_eoa`: the address must be
+    /// defined and not exceed the driver's maxaddr).
+    fn set_eoa_checked(&mut self, eoa: u64) -> Result<()> {
+        if eoa == HADDR_UNDEF || eoa > H5FD_MAXADDR {
+            return Err(Error::InvalidFormat(format!(
+                "invalid end-of-address value {eoa}"
+            )));
+        }
+        self.eoa = eoa;
+        Ok(())
+    }
+
+    /// Grow the EOA by `size` bytes and return the old EOA
+    /// (`H5FD__extend`, H5FDspace.c:109).
+    fn extend_eoa(&mut self, size: u64) -> Result<u64> {
+        let old = self.eoa;
+        let new_eoa = old
+            .checked_add(size)
+            .filter(|eoa| *eoa <= H5FD_MAXADDR)
+            .ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "VFD address overflow: eoa {old} + size {size} exceeds maxaddr"
+                ))
+            })?;
+        self.eoa = new_eoa;
+        Ok(old)
     }
 
     /// Internal helper: open the on-disk file for the given driver kind.
@@ -557,43 +591,86 @@ impl LocalFileDriver {
             options.write(true).create(true).truncate(true);
         }
         let file = options.open(path.as_ref())?;
-        let eoa = file.metadata()?.len();
+        // `H5FD__sec2_open` / `H5FD_stdio_open` only record the EOF; the EOA
+        // starts at 0 until the library sets it from the superblock.
         Ok(Self {
             kind,
             path: Some(path.as_ref().to_path_buf()),
             file: Some(file),
             core_image: Vec::new(),
-            eoa,
+            eoa: 0,
             locked: false,
         })
     }
 
     /// Dispatch [`cmp`] to the active driver implementation.
+    ///
+    /// File-backed drivers compare by device and inode like
+    /// `H5FD__sec2_cmp`, so two paths naming the same file compare equal.
     fn driver_cmp(&self, other: &Self) -> Ordering {
-        self.kind
-            .cmp(&other.kind)
-            .then_with(|| self.path.cmp(&other.path))
+        self.kind.cmp(&other.kind).then_with(|| {
+            match (self.file_identity(), other.file_identity()) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                _ => self.path.cmp(&other.path),
+            }
+        })
+    }
+
+    /// Return the `(device, inode)` pair of the open file, when available.
+    fn file_identity(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = self.file.as_ref()?.metadata().ok()?;
+            Some((meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Dispatch [`query`] to the active driver implementation.
     fn driver_query(&self) -> u64 {
-        match self.kind {
-            FileDriverKind::Sec2 | FileDriverKind::Stdio | FileDriverKind::Direct => 0x01,
-            FileDriverKind::Core => 0x03,
-        }
+        driver_kind_feature_flags(self.kind)
     }
 
-    /// Dispatch [`alloc`] to the active driver implementation.
-    fn driver_alloc(&mut self, size: u64) -> Result<u64> {
-        let addr = self.eoa;
-        self.eoa = self
-            .eoa
-            .checked_add(size)
-            .ok_or_else(|| Error::InvalidFormat("VFD allocation overflow".into()))?;
-        if self.kind == FileDriverKind::Core {
-            self.core_set_eoa(self.eoa);
+    /// Place a non-blocking advisory lock on the file (`H5FD__sec2_lock`).
+    fn driver_lock(&mut self, read_write: bool) -> Result<()> {
+        if let Some(file) = self.file.as_ref() {
+            let locked = if read_write {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            locked.map_err(|err| match err {
+                std::fs::TryLockError::WouldBlock => {
+                    Error::InvalidFormat("unable to lock file: already locked".into())
+                }
+                std::fs::TryLockError::Error(err) => err.into(),
+            })?;
         }
-        Ok(addr)
+        self.locked = true;
+        Ok(())
+    }
+
+    /// Release an advisory lock on the file (`H5FD__sec2_unlock`).
+    fn driver_unlock(&mut self) -> Result<()> {
+        if let Some(file) = self.file.as_ref() {
+            file.unlock()?;
+        }
+        self.locked = false;
+        Ok(())
+    }
+
+    /// Dispatch [`alloc`] to the active driver implementation
+    /// (`H5FD_alloc` / `H5FD__extend`: zero-size requests and allocations
+    /// past maxaddr are refused).
+    fn driver_alloc(&mut self, size: u64) -> Result<u64> {
+        if size == 0 {
+            return Err(Error::InvalidFormat("VFD alloc: zero-size request".into()));
+        }
+        self.extend_eoa(size)
     }
 
     /// Dispatch [`get_eof`] to the active driver implementation.
@@ -609,17 +686,21 @@ impl LocalFileDriver {
     }
 
     /// Dispatch [`read`] to the active driver implementation.
+    ///
+    /// Bytes between the EOF and the end of the request are zero-filled, as
+    /// in `H5FD__sec2_read` (H5FDsec2.c), `H5FD_stdio_read` and
+    /// `H5FD__core_read`. The EOA is checked by the `H5FD*` wrappers.
     fn driver_read(&mut self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        check_io_region(addr, usize_to_u64(buf.len())?)?;
         if self.kind == FileDriverKind::Core {
-            let start = usize::try_from(addr)
-                .map_err(|_| Error::InvalidFormat("core VFD read address too large".into()))?;
-            let end = start
-                .checked_add(buf.len())
-                .ok_or_else(|| Error::InvalidFormat("core VFD read span overflow".into()))?;
-            if end > self.core_image.len() {
-                return Err(Error::InvalidFormat("core VFD read past EOF".into()));
+            buf.fill(0);
+            let Ok(start) = usize::try_from(addr) else {
+                return Ok(());
+            };
+            if start < self.core_image.len() {
+                let avail = (self.core_image.len() - start).min(buf.len());
+                buf[..avail].copy_from_slice(&self.core_image[start..start + avail]);
             }
-            buf.copy_from_slice(&self.core_image[start..end]);
             return Ok(());
         }
         let file = self
@@ -627,17 +708,26 @@ impl LocalFileDriver {
             .as_mut()
             .ok_or_else(|| Error::InvalidFormat("VFD file handle is closed".into()))?;
         file.seek(SeekFrom::Start(addr))?;
-        file.read_exact(buf)?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        buf[filled..].fill(0);
         Ok(())
     }
 
     /// Dispatch [`write`] to the active driver implementation.
+    ///
+    /// Writes never change the EOA (`H5FD__sec2_write` only moves the EOF).
     fn driver_write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        let data_len = u64::try_from(data.len())
-            .map_err(|_| Error::InvalidFormat("VFD write length exceeds u64".into()))?;
-        let end = addr
-            .checked_add(data_len)
-            .ok_or_else(|| Error::InvalidFormat("VFD write span overflow".into()))?;
+        let data_len = usize_to_u64(data.len())?;
+        check_io_region(addr, data_len)?;
+        let end = addr + data_len;
         if self.kind == FileDriverKind::Core {
             let start = usize::try_from(addr)
                 .map_err(|_| Error::InvalidFormat("core VFD write address too large".into()))?;
@@ -660,9 +750,6 @@ impl LocalFileDriver {
                 .ok_or_else(|| Error::InvalidFormat("VFD file handle is closed".into()))?;
             file.seek(SeekFrom::Start(addr))?;
             file.write_all(data)?;
-        }
-        if end > self.eoa {
-            self.eoa = end;
         }
         Ok(())
     }
@@ -706,13 +793,90 @@ impl PartialOrd for FileDriverKind {
     }
 }
 
-/// Delete the file at `path` if it exists, ignoring not-found errors.
-fn delete_existing(path: impl AsRef<Path>) -> Result<()> {
-    match fs::remove_file(path.as_ref()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
+/// Maximum address of the sec2, stdio, direct and core drivers
+/// (`H5FD_MAXADDR`, 2^63 - 1).
+const H5FD_MAXADDR: u64 = i64::MAX as u64;
+
+/// The undefined address (`HADDR_UNDEF`).
+const HADDR_UNDEF: u64 = u64::MAX;
+
+/// Feature flags reported by each local driver's `query` callback.
+///
+/// Values follow `H5FD__sec2_query`, `H5FD_stdio_query`,
+/// `H5FD__direct_query` and `H5FD__core_query` (core without a backing
+/// store).
+fn driver_kind_feature_flags(kind: FileDriverKind) -> u64 {
+    const AGGREGATE_METADATA: u64 = 0x0001;
+    const ACCUMULATE_METADATA: u64 = 0x0006;
+    const DATA_SIEVE: u64 = 0x0008;
+    const AGGREGATE_SMALLDATA: u64 = 0x0010;
+    const POSIX_COMPAT_HANDLE: u64 = 0x0080;
+    const ALLOW_FILE_IMAGE: u64 = 0x0400;
+    const CAN_USE_FILE_IMAGE_CALLBACKS: u64 = 0x0800;
+    const SUPPORTS_SWMR_IO: u64 = 0x1000;
+    const DEFAULT_VFD_COMPATIBLE: u64 = 0x8000;
+    const READWRITE_NO_H5_CALLS: u64 = 0x20000;
+    let common = AGGREGATE_METADATA | ACCUMULATE_METADATA | DATA_SIEVE | AGGREGATE_SMALLDATA;
+    match kind {
+        FileDriverKind::Sec2 => {
+            common
+                | POSIX_COMPAT_HANDLE
+                | SUPPORTS_SWMR_IO
+                | DEFAULT_VFD_COMPATIBLE
+                | READWRITE_NO_H5_CALLS
+        }
+        FileDriverKind::Stdio | FileDriverKind::Direct => {
+            common | DEFAULT_VFD_COMPATIBLE | READWRITE_NO_H5_CALLS
+        }
+        FileDriverKind::Core => {
+            common | ALLOW_FILE_IMAGE | CAN_USE_FILE_IMAGE_CALLBACKS | READWRITE_NO_H5_CALLS
+        }
     }
+}
+
+/// Convert a buffer length to a file size.
+fn usize_to_u64(len: usize) -> Result<u64> {
+    u64::try_from(len).map_err(|_| Error::InvalidFormat("VFD I/O length exceeds u64".into()))
+}
+
+/// Driver-level region check: the address must be defined and the region
+/// must not pass maxaddr (`ADDR_OVERFLOW` / `REGION_OVERFLOW` in
+/// H5FDsec2.c).
+fn check_io_region(addr: u64, size: u64) -> Result<()> {
+    if addr == HADDR_UNDEF || addr > H5FD_MAXADDR {
+        return Err(Error::InvalidFormat(format!(
+            "VFD address {addr} is undefined or too large"
+        )));
+    }
+    match addr.checked_add(size) {
+        Some(end) if end <= H5FD_MAXADDR => Ok(()),
+        _ => Err(Error::InvalidFormat(format!(
+            "VFD region overflow: addr {addr}, size {size}"
+        ))),
+    }
+}
+
+/// `H5FD_read` / `H5FD_write` check (H5FDint.c): the request must lie
+/// within the EOA. Zero-length requests are a no-op and always allowed.
+fn check_io_against_eoa(driver: &LocalFileDriver, addr: u64, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let size = usize_to_u64(len)?;
+    match addr.checked_add(size) {
+        Some(end) if end <= driver.eoa => Ok(()),
+        _ => Err(Error::InvalidFormat(format!(
+            "addr overflow, addr = {addr}, size = {size}, eoa = {}",
+            driver.eoa
+        ))),
+    }
+}
+
+/// Delete the file at `path`; a missing file is an error, as in
+/// `H5FD__sec2_delete` (`HDremove` failure).
+fn delete_existing(path: impl AsRef<Path>) -> Result<()> {
+    fs::remove_file(path.as_ref())?;
+    Ok(())
 }
 
 /// Render a [`VfdMemType`] as its short name.
@@ -800,6 +964,14 @@ pub fn H5FDunregister(registry: &mut VfdRegistry, name: &str) -> Option<u64> {
 /// Register a VFD driver by name.
 #[allow(non_snake_case)]
 pub fn H5FD_register_driver_by_name(registry: &mut VfdRegistry, name: &str, value: u64) -> u64 {
+    // Drop stale mappings so `by_name` and `by_value` stay inverse maps when a
+    // name or value is reused.
+    if let Some(old_value) = registry.by_name.remove(name) {
+        registry.by_value.remove(&old_value);
+    }
+    if let Some(old_name) = registry.by_value.remove(&value) {
+        registry.by_name.remove(&old_name);
+    }
     registry.by_name.insert(name.to_string(), value);
     registry.by_value.insert(value, name.to_string());
     value
@@ -998,10 +1170,11 @@ pub fn H5FDget_eoa(driver: &LocalFileDriver) -> u64 {
     driver.eoa
 }
 
-/// Public API: set the current EOA.
+/// Public API: set the current EOA. `HADDR_UNDEF` and addresses past the
+/// driver's maxaddr are refused (H5FD.c `H5FDset_eoa`).
 #[allow(non_snake_case)]
-pub fn H5FDset_eoa(driver: &mut LocalFileDriver, eoa: u64) {
-    driver.eoa = eoa;
+pub fn H5FDset_eoa(driver: &mut LocalFileDriver, eoa: u64) -> Result<()> {
+    driver.set_eoa_checked(eoa)
 }
 
 /// Public API: return the current EOF.
@@ -1013,7 +1186,7 @@ pub fn H5FDget_eof(driver: &mut LocalFileDriver) -> Result<u64> {
 /// Return the maximum addressable file offset for the pure-Rust backend.
 #[allow(non_snake_case)]
 pub fn H5FD_get_maxaddr() -> u64 {
-    u64::MAX
+    H5FD_MAXADDR
 }
 
 /// `H5FD_set_base_addr`: VFD base address relocation is not supported by this backend.
@@ -1038,11 +1211,14 @@ pub fn H5FDdriver_query(registry: &VfdRegistry, driver_id: u64) -> Result<u64> {
             "VFD driver id {driver_id} is not registered"
         )));
     }
+    let flags = driver_kind_feature_flags;
     match driver_id {
-        id if id == file_driver_kind_id(FileDriverKind::Sec2) => Ok(0x01),
-        id if id == file_driver_kind_id(FileDriverKind::Stdio) => Ok(0x01),
-        id if id == file_driver_kind_id(FileDriverKind::Direct) => Ok(0x01),
-        id if id == file_driver_kind_id(FileDriverKind::Core) => Ok(0x03),
+        id if id == file_driver_kind_id(FileDriverKind::Sec2) => Ok(flags(FileDriverKind::Sec2)),
+        id if id == file_driver_kind_id(FileDriverKind::Stdio) => Ok(flags(FileDriverKind::Stdio)),
+        id if id == file_driver_kind_id(FileDriverKind::Direct) => {
+            Ok(flags(FileDriverKind::Direct))
+        }
+        id if id == file_driver_kind_id(FileDriverKind::Core) => Ok(flags(FileDriverKind::Core)),
         _ => Err(unsupported_vfd_driver("custom registered")),
     }
 }
@@ -1066,6 +1242,10 @@ pub fn H5FD_set_feature_flags(_driver: &mut LocalFileDriver, _flags: u64) {}
 #[allow(non_snake_case)]
 #[deprecated(note = "use driver-specific read methods")]
 pub fn H5FDread(driver: &mut LocalFileDriver, addr: u64, buf: &mut [u8]) -> Result<()> {
+    check_io_against_eoa(driver, addr, buf.len())?;
+    if buf.is_empty() {
+        return Ok(());
+    }
     driver.driver_read(addr, buf)
 }
 
@@ -1073,6 +1253,10 @@ pub fn H5FDread(driver: &mut LocalFileDriver, addr: u64, buf: &mut [u8]) -> Resu
 #[allow(non_snake_case)]
 #[deprecated(note = "use driver-specific write methods")]
 pub fn H5FDwrite(driver: &mut LocalFileDriver, addr: u64, data: &[u8]) -> Result<()> {
+    check_io_against_eoa(driver, addr, data.len())?;
+    if data.is_empty() {
+        return Ok(());
+    }
     driver.driver_write(addr, data)
 }
 
@@ -1117,23 +1301,21 @@ pub fn H5FDtruncate(driver: &mut LocalFileDriver) -> Result<()> {
 
 /// Public API: acquire a VFD lock.
 #[allow(non_snake_case)]
-pub fn H5FDlock(driver: &mut LocalFileDriver, _read_write: bool) -> Result<()> {
-    driver.locked = true;
-    Ok(())
+pub fn H5FDlock(driver: &mut LocalFileDriver, read_write: bool) -> Result<()> {
+    driver.driver_lock(read_write)
 }
 
 /// Public API: release a VFD lock.
 #[allow(non_snake_case)]
 pub fn H5FDunlock(driver: &mut LocalFileDriver) -> Result<()> {
-    driver.locked = false;
-    Ok(())
+    driver.driver_unlock()
 }
 
 /// Public API: dispatch a simple VFD control operation.
 #[allow(non_snake_case)]
 pub fn H5FDctl(driver: &mut LocalFileDriver, new_eoa: Option<u64>) -> Result<()> {
     if let Some(eoa) = new_eoa {
-        driver.eoa = eoa;
+        driver.set_eoa_checked(eoa)?;
     }
     Ok(())
 }
@@ -1253,6 +1435,9 @@ pub fn H5FD__write_selection_translate(requests: &[VfdIoRequest]) -> Vec<VfdIoRe
 #[allow(non_snake_case)]
 pub fn H5FD_write_selection(driver: &mut LocalFileDriver, requests: &[VfdIoRequest]) -> Result<()> {
     for request in requests {
+        check_io_against_eoa(driver, request.addr, request.bytes.len())?;
+    }
+    for request in requests.iter().filter(|request| !request.bytes.is_empty()) {
         driver.driver_write(request.addr, &request.bytes)?;
     }
     Ok(())
@@ -1274,7 +1459,13 @@ pub fn H5FD_read_vector_from_selection(
     driver: &mut LocalFileDriver,
     requests: &mut [VfdIoRequest],
 ) -> Result<()> {
-    for request in requests {
+    for request in requests.iter() {
+        check_io_against_eoa(driver, request.addr, request.bytes.len())?;
+    }
+    for request in requests
+        .iter_mut()
+        .filter(|request| !request.bytes.is_empty())
+    {
         driver.driver_read(request.addr, &mut request.bytes)?;
     }
     Ok(())
@@ -3758,10 +3949,15 @@ pub fn H5FD__onion_revision_index_init() -> OnionRevisionIndex {
 
 /// `H5FD__onion_revision_index_resize`: distributed/cloud driver, not supported by the pure-Rust backend.
 #[allow(non_snake_case)]
-pub fn H5FD__onion_revision_index_resize(index: &mut OnionRevisionIndex, capacity: usize) {
-    if index.records.capacity() < capacity {
-        index.records.reserve(capacity - index.records.capacity());
-    }
+pub fn H5FD__onion_revision_index_resize(
+    index: &mut OnionRevisionIndex,
+    capacity: usize,
+) -> Result<()> {
+    let additional = capacity.saturating_sub(index.records.len());
+    index
+        .records
+        .try_reserve(additional)
+        .map_err(|_| Error::InvalidFormat("onion revision index resize failed".into()))
 }
 
 /// `H5FD__onion_revision_index_insert`: distributed/cloud driver, not supported by the pure-Rust backend.
@@ -3941,15 +4137,21 @@ pub fn H5FD__onion_commit_new_revision_record(
     index: &mut OnionRevisionIndex,
     address: u64,
     size: u64,
-) -> OnionRevisionRecord {
-    let revision = index.records.last().map_or(0, |record| record.revision + 1);
+) -> Result<OnionRevisionRecord> {
+    let revision = match index.records.last() {
+        None => 0,
+        Some(record) => record
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidFormat("onion revision number overflow".into()))?,
+    };
     let record = OnionRevisionRecord {
         revision,
         address,
         size,
     };
     H5FD__onion_revision_index_insert(index, record.clone());
-    record
+    Ok(record)
 }
 
 /// `H5FD__onion_close`: distributed/cloud driver, not supported by the pure-Rust backend.
@@ -5115,14 +5317,14 @@ mod tests {
             std::process::id(),
             "get_eoa_flush"
         ));
-        LocalFileDriver::direct_delete(&path).unwrap();
+        let _ = LocalFileDriver::direct_delete(&path);
 
         assert!(LocalFileDriver::direct_open(&path, true).is_err());
         let mut driver = LocalFileDriver::direct_create(&path).unwrap();
         assert_eq!(driver.direct_get_eoa(), 0);
         assert_eq!(driver.direct_get_eof().unwrap(), 0);
 
-        driver.direct_set_eoa(8);
+        driver.direct_set_eoa(8).unwrap();
         assert_eq!(driver.direct_get_eoa(), 8);
         driver.direct_write(0, b"abcd").unwrap();
         driver.direct_flush().unwrap();
@@ -5176,7 +5378,7 @@ mod tests {
         assert_eq!(
             super::H5FDdriver_query(&registry, super::file_driver_kind_id(FileDriverKind::Sec2))
                 .unwrap(),
-            0x01
+            0x2909f
         );
         let mut flags = 0;
         super::H5FDdriver_query_into(
@@ -5185,11 +5387,11 @@ mod tests {
             &mut flags,
         )
         .unwrap();
-        assert_eq!(flags, 0x01);
+        assert_eq!(flags, 0x2909f);
         assert_eq!(
             super::H5FDdriver_query(&registry, super::file_driver_kind_id(FileDriverKind::Core))
                 .unwrap(),
-            0x03
+            0x20c1f
         );
         assert!(matches!(
             super::H5FDdriver_query(&registry, 99).unwrap_err(),
@@ -5222,10 +5424,10 @@ mod tests {
         super::H5FD_free(&mut driver, 0, 6);
         assert_eq!(super::H5FDget_eoa(&driver), 6);
         super::H5FDquery_into(&driver, &mut flags).unwrap();
-        assert_eq!(flags, 0x03);
+        assert_eq!(flags, 0x20c1f);
 
         driver.core_write(0, b"abcdef").unwrap();
-        super::H5FDset_eoa(&mut driver, 3);
+        super::H5FDset_eoa(&mut driver, 3).unwrap();
         super::H5FDtruncate(&mut driver).unwrap();
         assert_eq!(driver.core_get_handle().unwrap(), b"abc");
         assert!(matches!(
@@ -5248,7 +5450,7 @@ mod tests {
             std::process::id(),
             "public"
         ));
-        LocalFileDriver::sec2_delete(&handle_path).unwrap();
+        let _ = LocalFileDriver::sec2_delete(&handle_path);
         let handle_driver = LocalFileDriver::sec2_create(&handle_path).unwrap();
         let mut file_handle = None;
         super::H5FDget_vfd_handle_into(&handle_driver, &mut file_handle).unwrap();
@@ -5275,11 +5477,173 @@ mod tests {
         assert!(path.exists());
         super::H5FDdelete(&path, FileDriverKind::Sec2).unwrap();
         assert!(!path.exists());
-        super::H5FDdelete(&path, FileDriverKind::Sec2).unwrap();
+        // H5FD__sec2_delete fails when remove() fails.
+        assert!(super::H5FDdelete(&path, FileDriverKind::Sec2).is_err());
         assert!(matches!(
             super::H5FDdelete(&path, FileDriverKind::Core).unwrap_err(),
             Error::Unsupported(_)
         ));
+    }
+
+    fn vfd_temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "hdf5_pure_rust_vfd_sem_{}_{}.bin",
+            std::process::id(),
+            tag
+        ))
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn sec2_eoa_eof_semantics_match_libhdf5() {
+        let path = vfd_temp_path("eoa_eof");
+        std::fs::write(&path, (1u8..=100).collect::<Vec<_>>()).unwrap();
+        let mut fd = super::H5FDopen(&path, FileDriverKind::Sec2, true).unwrap();
+        // H5FD__sec2_open only sets the EOF.
+        assert_eq!(super::H5FDget_eoa(&fd), 0);
+        assert_eq!(super::H5FDget_eof(&mut fd).unwrap(), 100);
+
+        let mut buf = [0xaa_u8; 20];
+        // H5FD_read refuses accesses past the EOA (H5FDint.c "addr overflow").
+        assert!(super::H5FDread(&mut fd, 10, &mut buf).is_err());
+        super::H5FDread(&mut fd, 10, &mut []).unwrap();
+
+        super::H5FDset_eoa(&mut fd, 200).unwrap();
+        // Bytes between the EOF and the EOA read back as zeros.
+        super::H5FDread(&mut fd, 90, &mut buf).unwrap();
+        assert_eq!(&buf[8..12], &[99, 100, 0, 0]);
+        assert!(super::H5FDread(&mut fd, 190, &mut buf).is_err());
+
+        // Writes past the EOA fail and never move the EOA.
+        assert!(super::H5FDwrite(&mut fd, 250, &buf[..10]).is_err());
+        assert_eq!(super::H5FDget_eoa(&fd), 200);
+        super::H5FDwrite(&mut fd, 150, &buf[..10]).unwrap();
+        assert_eq!(super::H5FDget_eoa(&fd), 200);
+        assert_eq!(super::H5FDget_eof(&mut fd).unwrap(), 160);
+
+        // Vector and selection variants check the EOA too.
+        let mut reqs = vec![super::VfdIoRequest {
+            addr: 195,
+            bytes: vec![0; 10],
+        }];
+        assert!(super::H5FDread_vector(&mut fd, &mut reqs).is_err());
+        assert!(super::H5FDwrite_selection(&mut fd, &reqs).is_err());
+        drop(fd);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn vfd_eoa_mutators_respect_maxaddr_and_refuse_zero_alloc() {
+        let path = vfd_temp_path("maxaddr");
+        std::fs::write(&path, [0_u8; 16]).unwrap();
+        let mut fd = super::H5FDopen(&path, FileDriverKind::Sec2, true).unwrap();
+        super::H5FDset_eoa(&mut fd, 200).unwrap();
+        assert_eq!(super::H5FD_get_maxaddr(), i64::MAX as u64);
+        assert!(super::H5FDset_eoa(&mut fd, 1_u64 << 63).is_err());
+        assert!(super::H5FDset_eoa(&mut fd, u64::MAX).is_err());
+        assert!(super::H5FDctl(&mut fd, Some(u64::MAX)).is_err());
+        assert!(fd.sec2_set_eoa(1_u64 << 63).is_err());
+        assert_eq!(super::H5FDget_eoa(&fd), 200);
+
+        assert!(super::H5FDalloc(&mut fd, 0).is_err());
+        assert!(super::H5FDalloc(&mut fd, (1_u64 << 63) - 100).is_err());
+        assert!(super::H5FDalloc(&mut fd, u64::MAX - 200).is_err());
+        assert_eq!(super::H5FDget_eoa(&fd), 200);
+        assert_eq!(super::H5FDalloc(&mut fd, 8).unwrap(), 200);
+        assert_eq!(super::H5FDget_eoa(&fd), 208);
+
+        // H5FD_try_extend only extends a block that ends at the EOA.
+        assert!(!super::H5FD_try_extend(&mut fd, 0, 100, 4).unwrap());
+        assert!(super::H5FD_try_extend(&mut fd, 200, 8, 4).unwrap());
+        assert_eq!(super::H5FDget_eoa(&fd), 212);
+        assert!(super::H5FD_try_extend(&mut fd, 200, 12, u64::MAX - 300).is_err());
+        assert_eq!(super::H5FDget_eoa(&fd), 212);
+
+        let mut buf = [0_u8; 4];
+        assert!(fd.sec2_read(u64::MAX, &mut buf).is_err());
+        assert!(fd.sec2_write(i64::MAX as u64 - 1, &buf).is_err());
+        drop(fd);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn sec2_cmp_lock_and_query_follow_libhdf5() {
+        let path = vfd_temp_path("cmp_lock");
+        std::fs::write(&path, [0_u8; 4]).unwrap();
+        let dotted = path
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(path.file_name().unwrap());
+        let mut fd = LocalFileDriver::sec2_open(&path, true).unwrap();
+        let mut fd2 = LocalFileDriver::sec2_open(&dotted, true).unwrap();
+        assert_eq!(super::H5FDcmp(&fd, &fd2), std::cmp::Ordering::Equal);
+        assert_eq!(super::H5FDquery(&fd), 0x2909f);
+
+        super::H5FDlock(&mut fd, true).unwrap();
+        assert!(super::H5FDlock(&mut fd2, true).is_err());
+        assert!(super::H5FDlock(&mut fd2, false).is_err());
+        super::H5FDunlock(&mut fd).unwrap();
+        super::H5FDlock(&mut fd2, false).unwrap();
+        super::H5FDlock(&mut fd, false).unwrap();
+        super::H5FDunlock(&mut fd).unwrap();
+        super::H5FDunlock(&mut fd2).unwrap();
+        drop((fd, fd2));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn core_set_eoa_does_not_grow_image_and_reads_zero_fill() {
+        let mut driver = LocalFileDriver {
+            kind: super::FileDriverKind::Core,
+            path: None,
+            file: None,
+            core_image: Vec::new(),
+            eoa: 0,
+            locked: false,
+        };
+        driver.core_set_eoa(1 << 30).unwrap();
+        assert!(driver.core_image.is_empty());
+        driver.core_write(4, b"ab").unwrap();
+        let mut out = [0xff_u8; 8];
+        driver.core_read(2, &mut out).unwrap();
+        assert_eq!(out, [0, 0, b'a', b'b', 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn vfd_registry_stays_consistent_when_value_is_reused() {
+        let mut registry = super::VfdRegistry::default();
+        super::H5FDregister(&mut registry, "a", 7);
+        super::H5FDregister(&mut registry, "b", 7);
+        assert_eq!(super::H5FD_get_driver_id_by_name(&registry, "a"), None);
+        assert_eq!(super::H5FD_get_driver_id_by_name(&registry, "b"), Some(7));
+        super::H5FDregister(&mut registry, "b", 8);
+        assert_eq!(super::H5FD_get_driver_id_by_value(&registry, 7), None);
+        assert_eq!(super::H5FD_get_driver_id_by_value(&registry, 8), Some("b"));
+    }
+
+    #[test]
+    fn onion_helpers_refuse_overflow_instead_of_panicking() {
+        let mut index = super::OnionRevisionIndex::default();
+        assert!(super::H5FD__onion_revision_index_resize(&mut index, usize::MAX).is_err());
+        super::H5FD__onion_revision_index_resize(&mut index, 4).unwrap();
+        index.records.push(OnionRevisionRecord {
+            revision: u64::MAX,
+            address: 0,
+            size: 0,
+        });
+        assert!(super::H5FD__onion_commit_new_revision_record(&mut index, 1, 1).is_err());
+    }
+
+    #[test]
+    fn local_driver_default_configs_match_libhdf5() {
+        let core = super::CoreFileConfig::default();
+        assert_eq!(core.increment, 1024 * 1024);
+        assert!(core.backing_store);
+        assert_eq!(
+            super::DirectFileConfig::default().copy_buffer_size,
+            16 * 1024 * 1024
+        );
     }
 
     #[test]
