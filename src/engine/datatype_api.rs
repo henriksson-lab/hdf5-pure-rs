@@ -17,7 +17,6 @@ pub struct RuntimeDatatype {
     pub committed: bool,
     pub immutable: bool,
     pub loc: Option<String>,
-    pub tag: Option<String>,
     pub force_conv: bool,
     pub owned_vol_obj: Option<String>,
 }
@@ -93,6 +92,13 @@ fn collect_compound_fields(message: &DatatypeMessage) -> Result<Vec<CompoundFiel
         .collect()
 }
 
+/// Whether a datatype may no longer be modified: locked (predefined),
+/// immutable, or committed (libhdf5 refuses changes unless the type's state
+/// is `H5T_STATE_TRANSIENT`).
+fn is_read_only(dtype: &RuntimeDatatype) -> bool {
+    dtype.locked || dtype.immutable || dtype.committed
+}
+
 fn enum_has_members(message: &DatatypeMessage) -> Result<bool> {
     Ok(message.enum_members_iter()?.next().transpose()?.is_some())
 }
@@ -107,7 +113,6 @@ impl RuntimeDatatype {
             committed: false,
             immutable: false,
             loc: None,
-            tag: None,
             force_conv: false,
             owned_vol_obj: None,
         }
@@ -222,18 +227,21 @@ pub fn H5Tfind(registry: &DatatypeRegistry, name: &str) -> Option<RuntimeDatatyp
 /// Datatype operation: compiler conv.
 #[allow(non_snake_case)]
 pub fn H5Tcompiler_conv(src: &RuntimeDatatype, dst: &RuntimeDatatype) -> bool {
+    // The soft conversion paths libhdf5 registers between atomic classes
+    // (H5T__init_package): int/float in any combination (H5T__conv_i_i,
+    // _i_f, _f_i, _f_f), bitfield to bitfield (H5T__conv_b_b), enum to enum
+    // (H5T__conv_enum) and enum to a number (H5T__conv_enum_numeric). There
+    // is no int<->bitfield, number->enum or bitfield<->float path.
     matches!(
         (src.message.class, dst.message.class),
         (
-            DatatypeClass::FixedPoint | DatatypeClass::BitField | DatatypeClass::Enum,
-            DatatypeClass::FixedPoint
-                | DatatypeClass::BitField
-                | DatatypeClass::Enum
-                | DatatypeClass::FloatingPoint
-        ) | (
-            DatatypeClass::FloatingPoint,
+            DatatypeClass::FixedPoint | DatatypeClass::FloatingPoint,
             DatatypeClass::FixedPoint | DatatypeClass::FloatingPoint
-        )
+        ) | (DatatypeClass::BitField, DatatypeClass::BitField)
+            | (
+                DatatypeClass::Enum,
+                DatatypeClass::Enum | DatatypeClass::FixedPoint | DatatypeClass::FloatingPoint
+            )
     )
 }
 
@@ -302,7 +310,6 @@ pub fn H5Tdecode(bytes: &[u8]) -> Result<RuntimeDatatype> {
         committed: false,
         immutable: false,
         loc: None,
-        tag: None,
         force_conv: false,
         owned_vol_obj: None,
     })
@@ -360,7 +367,7 @@ pub fn H5Tset_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
 /// Set the size of a datatype.
 #[allow(non_snake_case)]
 pub fn H5T__set_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "datatype size cannot be changed on a locked datatype".into(),
         ));
@@ -371,14 +378,17 @@ pub fn H5T__set_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
         ));
     }
 
-    if dtype.message.class == DatatypeClass::String && size == u32::MAX {
-        dtype.message.class = DatatypeClass::VarLen;
-        dtype.message.class_bits[0] = (dtype.message.class_bits[0] & !0x0f) | 1;
-        dtype.message.size = size;
+    if dtype.message.is_variable_string() {
+        // H5T__set_size: a VL string keeps its in-memory size (the size of
+        // a pointer); only its parent type is resized.
+        return Ok(());
+    }
+    if dtype.message.class == DatatypeClass::String && size == H5T_VARIABLE {
+        dtype.message = variable_string_message(&dtype.message);
         dtype.force_conv = true;
         return Ok(());
     }
-    if size == u32::MAX {
+    if size == H5T_VARIABLE {
         return Err(Error::InvalidFormat(
             "only string datatypes may be variable length".into(),
         ));
@@ -433,10 +443,6 @@ pub fn H5T__set_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
             return Err(Error::Unsupported(
                 "setting size on encoded enum base datatypes is unsupported".into(),
             ));
-        }
-        DatatypeClass::VarLen if dtype.message.is_variable_string() => {
-            dtype.message.size = size;
-            return Ok(());
         }
         DatatypeClass::VarLen | DatatypeClass::Array | DatatypeClass::Reference => {
             return Err(Error::Unsupported(
@@ -518,6 +524,86 @@ pub fn H5T__set_size(dtype: &mut RuntimeDatatype, size: u32) -> Result<()> {
     Ok(())
 }
 
+/// `H5T_VARIABLE` as a datatype size.
+const H5T_VARIABLE: u32 = u32::MAX;
+
+/// Size of a variable-length string in memory (`sizeof(char *)`).
+const VL_STRING_MEMORY_SIZE: u32 = std::mem::size_of::<usize>() as u32;
+
+/// Native `unsigned char` message: the parent type of a VL string.
+fn native_uchar_message() -> DatatypeMessage {
+    native_integer_message(1, false)
+}
+
+/// Turn a fixed-length string message into a variable-length string, as
+/// `H5T__set_size(dt, H5T_VARIABLE)` does: VLEN class with string type, the
+/// string's character set and padding, an `unsigned char` parent and the
+/// in-memory size of a string pointer.
+fn variable_string_message(fixed: &DatatypeMessage) -> DatatypeMessage {
+    let strpad = fixed.class_bits[0] & 0x0f;
+    let cset = (fixed.class_bits[0] >> 4) & 0x0f;
+    DatatypeMessage {
+        version: fixed.version.max(1),
+        class: DatatypeClass::VarLen,
+        class_bits: [1 | (strpad << 4), cset, 0],
+        size: VL_STRING_MEMORY_SIZE,
+        properties: datatype_message_image(&native_uchar_message()),
+    }
+}
+
+/// Native-order integer message of `size` bytes (offset 0, full precision).
+fn native_integer_message(size: u32, signed: bool) -> DatatypeMessage {
+    let order = u8::from(cfg!(target_endian = "big"));
+    let mut properties = Vec::with_capacity(4);
+    properties.extend_from_slice(&0u16.to_le_bytes());
+    properties.extend_from_slice(&((size * 8) as u16).to_le_bytes());
+    DatatypeMessage {
+        version: 1,
+        class: DatatypeClass::FixedPoint,
+        class_bits: [order | if signed { 0x08 } else { 0 }, 0, 0],
+        size,
+        properties,
+    }
+}
+
+/// Native-order IEEE floating-point message for `size` bytes (2, 4 or 8):
+/// the layouts of `H5T_NATIVE_FLOAT16`, `H5T_NATIVE_FLOAT` and
+/// `H5T_NATIVE_DOUBLE`, with an implied mantissa MSB.
+fn native_float_message(size: u32) -> Option<DatatypeMessage> {
+    let (sign, epos, esize, msize, ebias): (u8, u8, u8, u8, u32) = match size {
+        2 => (15, 10, 5, 10, 15),
+        4 => (31, 23, 8, 23, 127),
+        8 => (63, 52, 11, 52, 1023),
+        _ => return None,
+    };
+    let order = u8::from(cfg!(target_endian = "big"));
+    let mut properties = Vec::with_capacity(12);
+    properties.extend_from_slice(&0u16.to_le_bytes());
+    properties.extend_from_slice(&((size * 8) as u16).to_le_bytes());
+    properties.extend_from_slice(&[epos, esize, 0, msize]);
+    properties.extend_from_slice(&ebias.to_le_bytes());
+    Some(DatatypeMessage {
+        version: 1,
+        class: DatatypeClass::FloatingPoint,
+        // Bits 4-5: mantissa normalization 2 = implied MSB.
+        class_bits: [order | 0x20, sign, 0],
+        size,
+        properties,
+    })
+}
+
+/// Native complex message whose parts are native floats of `part_size`.
+fn native_complex_message(part_size: u32) -> Option<DatatypeMessage> {
+    let part = native_float_message(part_size)?;
+    Some(DatatypeMessage {
+        version: 5,
+        class: DatatypeClass::Complex,
+        class_bits: [0x01, 0, 0],
+        size: part_size * 2,
+        properties: datatype_message_image(&part),
+    })
+}
+
 /// Re-encode a compound message with a new total size and version,
 /// keeping each member's name, offset and (upgraded) type.
 fn rebuild_compound_message(
@@ -541,27 +627,94 @@ fn rebuild_compound_message(
 /// Datatype operation: cmp.
 #[allow(non_snake_case)]
 pub fn H5T_cmp(left: &RuntimeDatatype, right: &RuntimeDatatype) -> bool {
+    datatype_messages_equal(&left.message, &right.message)
+}
+
+/// Compare two datatype messages the way `H5T_cmp` (H5T.c) does: compound
+/// and enum members are compared in name order, not insertion order, and
+/// member, base and parent types are compared recursively.
+fn datatype_messages_equal(left: &DatatypeMessage, right: &DatatypeMessage) -> bool {
+    if left.class != right.class || left.size != right.size {
+        return false;
+    }
+    match left.class {
+        DatatypeClass::Compound => compound_messages_equal(left, right).unwrap_or(false),
+        DatatypeClass::Enum => enum_messages_equal(left, right).unwrap_or(false),
+        DatatypeClass::Array => array_messages_equal(left, right).unwrap_or(false),
+        DatatypeClass::VarLen => {
+            left.class_bits == right.class_bits
+                && match (left.vlen_base(), right.vlen_base()) {
+                    (Ok(Some(l)), Ok(Some(r))) => datatype_messages_equal(&l, &r),
+                    _ => encoded_messages_equal(left, right),
+                }
+        }
+        _ => encoded_messages_equal(left, right),
+    }
+}
+
+/// Compound members sorted by name, then compared by name, offset and type.
+fn compound_messages_equal(left: &DatatypeMessage, right: &DatatypeMessage) -> Result<bool> {
+    let mut l = collect_compound_fields(left)?;
+    let mut r = collect_compound_fields(right)?;
+    if l.len() != r.len() {
+        return Ok(false);
+    }
+    l.sort_by(|a, b| a.name.cmp(&b.name));
+    r.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(l.iter().zip(&r).all(|(a, b)| {
+        a.name == b.name
+            && a.byte_offset == b.byte_offset
+            && datatype_messages_equal(&a.datatype, &b.datatype)
+    }))
+}
+
+/// Enum base types compared, then members sorted by name and compared by
+/// name and raw value.
+fn enum_messages_equal(left: &DatatypeMessage, right: &DatatypeMessage) -> Result<bool> {
+    if !datatype_messages_equal(&left.enum_base()?, &right.enum_base()?) {
+        return Ok(false);
+    }
+    let mut l = left.enum_member_bytes()?.collect::<Result<Vec<_>>>()?;
+    let mut r = right.enum_member_bytes()?.collect::<Result<Vec<_>>>()?;
+    if l.len() != r.len() {
+        return Ok(false);
+    }
+    l.sort_by(|a, b| a.0.cmp(&b.0));
+    r.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(l == r)
+}
+
+/// Array dimensions and base types compared.
+fn array_messages_equal(left: &DatatypeMessage, right: &DatatypeMessage) -> Result<bool> {
+    let l_dims = left.array_dims_iter()?.collect::<Result<Vec<_>>>()?;
+    let r_dims = right.array_dims_iter()?.collect::<Result<Vec<_>>>()?;
+    Ok(l_dims == r_dims && datatype_messages_equal(&left.array_base()?, &right.array_base()?))
+}
+
+/// Compare the encoded class bits and properties of two messages,
+/// upgrading both to the newer message version first.
+fn encoded_messages_equal(left: &DatatypeMessage, right: &DatatypeMessage) -> bool {
     let same_encoding = |l: &DatatypeMessage, r: &DatatypeMessage| {
         l.class == r.class
             && l.size == r.size
             && l.class_bits == r.class_bits
             && l.properties == r.properties
     };
-    if left.message.class != right.message.class || left.message.size != right.message.size {
+    if left.class != right.class || left.size != right.size {
         return false;
     }
-    if left.message.version == right.message.version {
-        return same_encoding(&left.message, &right.message);
+    if left.version == right.version {
+        return same_encoding(left, right);
     }
     // Compound, enum and array encodings depend on the message version;
     // compare both at the newer version so equal types compare equal.
-    let version = left.message.version.max(right.message.version);
+    let version = left.version.max(right.version);
     match (
-        upgrade_datatype_message(&left.message, version),
-        upgrade_datatype_message(&right.message, version),
+        upgrade_datatype_message(left, version),
+        upgrade_datatype_message(right, version),
     ) {
         (Ok(l), Ok(r)) => same_encoding(&l, &r),
-        _ => same_encoding(&left.message, &right.message),
+        _ => same_encoding(left, right),
     }
 }
 
@@ -702,6 +855,8 @@ pub fn H5T_convert_into(
         out.clear();
         out.extend_from_slice(data);
         Ok(())
+    } else if src.message.class == DatatypeClass::Enum && dst.message.class == DatatypeClass::Enum {
+        convert_enum_by_name_into(&src.message, &dst.message, data, out)
     } else if H5Tcompiler_conv(src, dst) {
         // A real conversion (e.g. int -> float, size or sign change): run
         // the converter rather than copying the source bytes unchanged.
@@ -713,6 +868,50 @@ pub fn H5T_convert_into(
             src.message.class, dst.message.class
         )))
     }
+}
+
+/// `H5T__conv_enum`: map each source value to the destination member of
+/// the same name. A value with no matching member is written as all 0xff
+/// bytes, as libhdf5 does when no conversion exception handler is set.
+fn convert_enum_by_name_into(
+    src: &DatatypeMessage,
+    dst: &DatatypeMessage,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let src_size = usize::try_from(src.size)
+        .map_err(|_| Error::InvalidFormat("source enum size exceeds usize".into()))?;
+    let dst_size = usize::try_from(dst.size)
+        .map_err(|_| Error::InvalidFormat("destination enum size exceeds usize".into()))?;
+    if src_size == 0 || !data.len().is_multiple_of(src_size) {
+        return Err(Error::InvalidFormat(
+            "enum conversion buffer is not element aligned".into(),
+        ));
+    }
+    let src_members = src.enum_member_bytes()?.collect::<Result<Vec<_>>>()?;
+    let dst_members = dst.enum_member_bytes()?.collect::<Result<Vec<_>>>()?;
+    let count = data.len() / src_size;
+    let total = count
+        .checked_mul(dst_size)
+        .ok_or_else(|| Error::InvalidFormat("enum conversion output overflows".into()))?;
+    let mut next = Vec::new();
+    next.try_reserve_exact(total).map_err(|err| {
+        Error::InvalidFormat(format!("enum conversion output allocation failed: {err}"))
+    })?;
+    for element in data.chunks_exact(src_size) {
+        let mapped = src_members
+            .iter()
+            .find(|(_, value)| *value == element)
+            .and_then(|(name, _)| dst_members.iter().find(|(dst_name, _)| dst_name == name))
+            .map(|(_, value)| *value);
+        match mapped {
+            Some(value) if value.len() == dst_size => next.extend_from_slice(value),
+            _ => next.extend(std::iter::repeat_n(0xff, dst_size)),
+        }
+    }
+    out.clear();
+    out.append(&mut next);
+    Ok(())
 }
 
 /// Convert a datatype.
@@ -1011,6 +1210,9 @@ pub fn H5T__enum_nameof_ref(dtype: &RuntimeDatatype, value: u64) -> Result<Optio
     if !enum_has_members(&dtype.message)? {
         return Err(Error::InvalidFormat("datatype has no members".into()));
     }
+    let Some(value) = enum_value_in_base(&dtype.message, value)? else {
+        return Ok(None);
+    };
     for member in dtype.message.enum_members_iter()? {
         let member = member?;
         if member.value == value {
@@ -1053,7 +1255,6 @@ pub fn H5T__enum_create(base: &RuntimeDatatype) -> Result<RuntimeDatatype> {
         committed: false,
         immutable: false,
         loc: None,
-        tag: None,
         force_conv: false,
         owned_vol_obj: None,
     })
@@ -1067,8 +1268,46 @@ pub fn H5Tenum_create(base: &RuntimeDatatype) -> Result<RuntimeDatatype> {
 
 /// Insert an entry into a datatype.
 #[allow(non_snake_case)]
+///
+/// `value` must be representable in the enum's base type: an unsigned
+/// value that fits its width, or (for a signed base) a negative value
+/// passed as `i64 as u64`. libhdf5 takes the value as raw base-type bytes,
+/// so it can never be out of range; refusing instead of truncating keeps
+/// `300` from being stored as `44` in an 8-bit enum.
 pub fn H5T__enum_insert(dtype: &mut RuntimeDatatype, name: &str, value: u64) -> Result<()> {
-    dtype.message.enum_insert(name, value)
+    let stored = enum_value_in_base(&dtype.message, value)?.ok_or_else(|| {
+        Error::InvalidFormat(format!(
+            "enum value {value} does not fit the enum's base type"
+        ))
+    })?;
+    dtype.message.enum_insert(name, stored)
+}
+
+/// Map a caller value onto the base type's width: `Some(value)` truncated
+/// to the base width when it is representable (unsigned in range, or a
+/// sign-extended negative value for a signed base), `None` otherwise.
+fn enum_value_in_base(message: &DatatypeMessage, value: u64) -> Result<Option<u64>> {
+    if message.class != DatatypeClass::Enum {
+        return Err(Error::InvalidFormat("not an enum datatype".into()));
+    }
+    let base = message.enum_base()?;
+    let bits = u32::try_from(base.size)
+        .ok()
+        .and_then(|size| size.checked_mul(8))
+        .unwrap_or(u32::MAX);
+    if bits >= 64 {
+        return Ok(Some(value));
+    }
+    let mask = (1u64 << bits) - 1;
+    if value <= mask {
+        return Ok(Some(value));
+    }
+    let signed = base.is_signed().unwrap_or(false);
+    let min_negative = (-1i64 << (bits - 1)) as u64;
+    if signed && value >= min_negative {
+        return Ok(Some(value & mask));
+    }
+    Ok(None)
 }
 
 /// Insert an entry into a datatype.
@@ -1306,7 +1545,6 @@ pub fn H5T_construct_datatype(message: DatatypeMessage) -> RuntimeDatatype {
         committed: false,
         immutable: false,
         loc: None,
-        tag: None,
         force_conv: false,
         owned_vol_obj: None,
     }
@@ -1363,8 +1601,15 @@ pub fn H5Tget_size(dtype: &RuntimeDatatype) -> usize {
 
 /// Return the class of a datatype.
 #[allow(non_snake_case)]
+///
+/// Variable-length strings report `String`, as `H5Tget_class` does
+/// (H5T.c: `H5T_IS_VL_STRING` types are reported as `H5T_STRING`).
 pub fn H5Tget_class(dtype: &RuntimeDatatype) -> DatatypeClass {
-    dtype.message.class
+    if dtype.message.is_variable_string() {
+        DatatypeClass::String
+    } else {
+        dtype.message.class
+    }
 }
 
 /// Return the byte order of a datatype.
@@ -1464,8 +1709,136 @@ pub fn H5Tget_create_plist(dtype: &RuntimeDatatype) -> DatatypeCreate {
 
 /// Return the native equivalent of a datatype.
 #[allow(non_snake_case)]
-pub fn H5Tget_native_type(dtype: &RuntimeDatatype) -> RuntimeDatatype {
-    dtype.clone()
+///
+/// Follows `H5T__get_native_type` (H5Tnative.c): integers and bitfields map
+/// to the smallest native type holding their precision, floats to the
+/// native float of their size group, enum/array/vlen bases and compound
+/// members are made native recursively (compound members are re-laid out
+/// with native alignment), and strings, opaque and reference types are
+/// copied. Time types and types with no native match (wider than 64 bits,
+/// or `long double`) are refused.
+pub fn H5Tget_native_type(dtype: &RuntimeDatatype) -> Result<RuntimeDatatype> {
+    let (message, _align) = native_message(&dtype.message)?;
+    let mut native = RuntimeDatatype::new(message.class, message.size);
+    native.message = message;
+    native.force_conv = dtype.force_conv;
+    Ok(native)
+}
+
+/// Native form of `message` and its native alignment.
+fn native_message(message: &DatatypeMessage) -> Result<(DatatypeMessage, usize)> {
+    let no_native = |what: &str| Err(Error::Unsupported(format!("no native type for {what}")));
+    match message.class {
+        DatatypeClass::FixedPoint | DatatypeClass::BitField => {
+            let precision = message.precision().unwrap_or(0);
+            let size = match precision {
+                0..=8 => 1,
+                9..=16 => 2,
+                17..=32 => 4,
+                33..=64 => 8,
+                _ => return no_native("integers wider than 64 bits"),
+            };
+            let mut native = native_integer_message(size, message.is_signed().unwrap_or(false));
+            if message.class == DatatypeClass::BitField {
+                native.class = DatatypeClass::BitField;
+                native.class_bits[0] &= !0x08;
+            }
+            Ok((native, size as usize))
+        }
+        DatatypeClass::FloatingPoint => {
+            let size = match message.size {
+                1 | 3 | 4 => 4,
+                2 => 2,
+                5..=8 => 8,
+                _ => return no_native("long double"),
+            };
+            let native = native_float_message(size).expect("native float size is 2, 4 or 8");
+            Ok((native, size as usize))
+        }
+        DatatypeClass::Time => no_native("time types"),
+        DatatypeClass::String | DatatypeClass::Opaque => Ok((message.clone(), 1)),
+        DatatypeClass::Reference => Ok((message.clone(), std::mem::align_of::<usize>())),
+        DatatypeClass::VarLen if message.is_variable_string() => {
+            Ok((message.clone(), std::mem::align_of::<usize>()))
+        }
+        DatatypeClass::VarLen => {
+            let base = message
+                .vlen_base()?
+                .ok_or_else(|| Error::InvalidFormat("vlen datatype has no base type".into()))?;
+            let (base, _) = native_message(&base)?;
+            let vlen = H5Tvlen_create(&H5T_construct_datatype(base))?;
+            Ok((vlen.message, std::mem::align_of::<usize>()))
+        }
+        DatatypeClass::Array => {
+            let dims = message.array_dims_iter()?.collect::<Result<Vec<_>>>()?;
+            let (base, align) = native_message(&message.array_base()?)?;
+            let array = H5Tarray_create2(&H5T_construct_datatype(base), &dims)?;
+            Ok((array.message, align))
+        }
+        DatatypeClass::Enum => native_enum_message(message),
+        DatatypeClass::Compound => native_compound_message(message),
+        DatatypeClass::Complex => {
+            let (part, align) = native_message(&message.complex_base()?)?;
+            let native = native_complex_message(part.size)
+                .ok_or_else(|| Error::Unsupported("no native complex type".into()))?;
+            Ok((native, align))
+        }
+    }
+}
+
+/// Native enum: native base type with every member's value carried over.
+fn native_enum_message(message: &DatatypeMessage) -> Result<(DatatypeMessage, usize)> {
+    let base = message.enum_base()?;
+    let (native_base, align) = native_message(&base)?;
+    let mut native = H5T__enum_create(&H5T_construct_datatype(native_base))?;
+    let base_bits = base.size.saturating_mul(8);
+    let signed = base.is_signed().unwrap_or(false);
+    for member in message.enum_members_iter()? {
+        let member = member?;
+        let mut value = member.value;
+        // Sign-extend negative values of a signed base so they keep their
+        // numeric value in a wider native base.
+        if signed && base_bits < 64 && (value >> (base_bits - 1)) & 1 == 1 {
+            value |= u64::MAX << base_bits;
+        }
+        H5T__enum_insert(&mut native, member.name, value)?;
+    }
+    Ok((native.message, align))
+}
+
+/// Native compound: native member types placed in insertion order at the
+/// next offset aligned for each member, the total padded to the largest
+/// member alignment (`H5T__get_native_compound` / `H5T__cmp_offset`).
+fn native_compound_message(message: &DatatypeMessage) -> Result<(DatatypeMessage, usize)> {
+    let fields = collect_compound_fields(message)?;
+    let mut members = Vec::with_capacity(fields.len());
+    let mut offset = 0usize;
+    let mut struct_align = 1usize;
+    for field in &fields {
+        let (native, align) = native_message(&field.datatype)?;
+        let align = align.max(1);
+        offset = offset.div_ceil(align) * align;
+        let size = usize::try_from(native.size)
+            .map_err(|_| Error::InvalidFormat("member size exceeds usize".into()))?;
+        members.push((field.name.as_str(), offset, native));
+        offset = offset
+            .checked_add(size)
+            .ok_or_else(|| Error::InvalidFormat("native compound size overflows".into()))?;
+        struct_align = struct_align.max(align);
+    }
+    let total = u32::try_from(offset.div_ceil(struct_align) * struct_align)
+        .map_err(|_| Error::InvalidFormat("native compound size exceeds u32".into()))?;
+    let mut compound = RuntimeDatatype::new(DatatypeClass::Compound, total.max(1));
+    compound.message.version = message.version;
+    for (name, member_offset, native) in members {
+        H5Tinsert(
+            &mut compound,
+            name,
+            member_offset,
+            H5T_construct_datatype(native),
+        )?;
+    }
+    Ok((compound.message, struct_align))
 }
 
 /// Return the padding of a datatype.
@@ -1564,9 +1937,6 @@ pub fn H5Tget_strpad(dtype: &RuntimeDatatype) -> Option<u8> {
 /// Return the tag string of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tget_tag_ref(dtype: &RuntimeDatatype) -> Option<&str> {
-    if let Some(tag) = &dtype.tag {
-        return Some(tag);
-    }
     if dtype.message.class == DatatypeClass::Opaque {
         dtype.message.opaque_tag_str()
     } else {
@@ -1653,7 +2023,7 @@ pub fn H5T__set_precision(dtype: &mut RuntimeDatatype, precision: u16) -> Result
             "datatype precision must be positive".into(),
         ));
     }
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "datatype precision cannot be changed on a locked datatype".into(),
         ));
@@ -1741,7 +2111,7 @@ pub fn H5T__set_precision(dtype: &mut RuntimeDatatype, precision: u16) -> Result
 /// Set the string-padding of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_strpad(dtype: &mut RuntimeDatatype, pad: u8) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "datatype string padding cannot be changed on a locked datatype".into(),
         ));
@@ -1767,7 +2137,7 @@ pub fn H5Tset_strpad(dtype: &mut RuntimeDatatype, pad: u8) -> Result<()> {
 /// Set the character set of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_cset(dtype: &mut RuntimeDatatype, cset: u8) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "datatype character set cannot be changed on a locked datatype".into(),
         ));
@@ -1790,10 +2160,13 @@ pub fn H5Tset_cset(dtype: &mut RuntimeDatatype, cset: u8) -> Result<()> {
     }
 }
 
+/// `H5T_OPAQUE_TAG_MAX`: tags must be shorter than this.
+const OPAQUE_TAG_MAX: usize = 256;
+
 /// Set the tag string of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_tag(dtype: &mut RuntimeDatatype, tag: impl Into<String>) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "opaque datatype tag cannot be changed on a locked datatype".into(),
         ));
@@ -1802,10 +2175,25 @@ pub fn H5Tset_tag(dtype: &mut RuntimeDatatype, tag: impl Into<String>) -> Result
         return Err(Error::InvalidFormat("not an opaque data type".into()));
     }
     let tag = tag.into();
-    if tag.len() >= 256 {
+    if tag.len() >= OPAQUE_TAG_MAX {
         return Err(Error::InvalidFormat("opaque datatype tag too long".into()));
     }
-    dtype.tag = Some(tag);
+    if tag.as_bytes().contains(&0) {
+        return Err(Error::InvalidFormat(
+            "opaque datatype tag contains NUL".into(),
+        ));
+    }
+    // H5O_dtype encode: the tag is NUL-padded to a multiple of 8 bytes and
+    // its padded length is stored in the low class-bits byte. libhdf5
+    // computes `(len + 7) & 0xf8`, which wraps to 0 and drops tags of
+    // 249-255 bytes; refuse those instead of losing the tag.
+    let aligned = tag.len().div_ceil(8) * 8;
+    let aligned_bits = u8::try_from(aligned)
+        .map_err(|_| Error::InvalidFormat("opaque datatype tag is too long to encode".into()))?;
+    let mut properties = tag.into_bytes();
+    properties.resize(aligned, 0);
+    dtype.message.class_bits = [aligned_bits, 0, 0];
+    dtype.message.properties = properties;
     Ok(())
 }
 
@@ -1856,7 +2244,6 @@ pub fn H5T__reopen_member_type(dtype: &RuntimeDatatype, index: usize) -> Option<
         committed: false,
         immutable: false,
         loc: None,
-        tag: None,
         force_conv: false,
         owned_vol_obj: None,
     })
@@ -1879,18 +2266,12 @@ pub fn H5Tinsert(
     if dtype.message.class != DatatypeClass::Compound {
         return Err(Error::InvalidFormat("not a compound datatype".into()));
     }
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat("parent type read-only".into()));
     }
     if name.is_empty() || name.as_bytes().contains(&0) {
         return Err(Error::InvalidFormat("no member name".into()));
     }
-    if member.message.version > dtype.message.version {
-        return Err(Error::Unsupported(
-            "upgrading existing compound member encodings is unsupported".into(),
-        ));
-    }
-
     let old_nmembers =
         u16::from(dtype.message.class_bits[0]) | (u16::from(dtype.message.class_bits[1]) << 8);
     if old_nmembers == u16::MAX {
@@ -1937,43 +2318,52 @@ pub fn H5Tinsert(
         ));
     }
 
-    let name_start = dtype.message.properties.len();
-    dtype.message.properties.extend_from_slice(name.as_bytes());
-    dtype.message.properties.push(0);
-    if dtype.message.version < 3 {
-        while !(dtype.message.properties.len() - name_start).is_multiple_of(8) {
-            dtype.message.properties.push(0);
+    // Build the new message aside and commit it only once everything has
+    // been validated, so a failed insert leaves the compound unchanged.
+    // A member with a newer encoding upgrades the parent first
+    // (H5T__insert -> H5T__upgrade_version, H5Tcompound.c).
+    let mut encoded_member = Vec::new();
+    H5Tencode_into(&member, &mut encoded_member)?;
+    let mut next = if member.message.version > dtype.message.version {
+        upgrade_datatype_message(&dtype.message, member.message.version)?
+    } else {
+        dtype.message.clone()
+    };
+    let name_start = next.properties.len();
+    next.properties.extend_from_slice(name.as_bytes());
+    next.properties.push(0);
+    if next.version < 3 {
+        while !(next.properties.len() - name_start).is_multiple_of(8) {
+            next.properties.push(0);
         }
-        dtype.message.properties.extend_from_slice(
+        next.properties.extend_from_slice(
             &u32::try_from(offset)
                 .map_err(|_| Error::InvalidFormat("compound member offset exceeds u32".into()))?
                 .to_le_bytes(),
         );
-        dtype.message.properties.extend_from_slice(&[0; 28]);
+        if next.version == 1 {
+            // Version 1 members carry a 28-byte legacy dimension block
+            // (H5Odtype.c); version 2 dropped it.
+            next.properties.extend_from_slice(&[0; 28]);
+        }
     } else {
         // H5VM_limit_enc_size(size): log2(size) / 8 + 1.
-        let size = usize::try_from(dtype.message.size)
+        let size = usize::try_from(next.size)
             .map_err(|_| Error::InvalidFormat("compound datatype size exceeds usize".into()))?
             .max(1);
         let offset_size = size.ilog2() as usize / 8 + 1;
         for shift in 0..offset_size {
-            dtype
-                .message
-                .properties
-                .push(((offset >> (8 * shift)) & 0xff) as u8);
+            next.properties.push(((offset >> (8 * shift)) & 0xff) as u8);
         }
     }
-    let mut encoded_member = Vec::new();
-    H5Tencode_into(&member, &mut encoded_member)?;
-    dtype.message.properties.extend_from_slice(&encoded_member);
+    next.properties.extend_from_slice(&encoded_member);
 
     let new_nmembers = old_nmembers + 1;
-    dtype.message.class_bits[0] = (new_nmembers & 0xff) as u8;
-    dtype.message.class_bits[1] = (new_nmembers >> 8) as u8;
+    next.class_bits[0] = (new_nmembers & 0xff) as u8;
+    next.class_bits[1] = (new_nmembers >> 8) as u8;
+    DatatypeMessage::decode(&datatype_message_image(&next))?;
+    dtype.message = next;
     dtype.force_conv |= member.force_conv;
-    let mut encoded_dtype = Vec::new();
-    H5Tencode_into(dtype, &mut encoded_dtype)?;
-    DatatypeMessage::decode(&encoded_dtype)?;
     Ok(())
 }
 
@@ -2006,7 +2396,7 @@ pub fn H5Tset_offset(dtype: &mut RuntimeDatatype, offset: u16) -> Result<()> {
 /// Set the offset of a datatype.
 #[allow(non_snake_case)]
 pub fn H5T__set_offset(dtype: &mut RuntimeDatatype, offset: u16) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "datatype offset cannot be changed on a locked datatype".into(),
         ));
@@ -2066,7 +2456,6 @@ fn new_derived_datatype(message: DatatypeMessage, force_conv: bool) -> RuntimeDa
         committed: false,
         immutable: false,
         loc: None,
-        tag: None,
         force_conv,
         owned_vol_obj: None,
     }
@@ -2245,6 +2634,63 @@ fn conv_copy(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Native C type of a hard conversion function (`H5T__conv_<src>_<dst>`),
+/// for the LP64 platforms this crate targets.
+#[derive(Debug, Clone, Copy)]
+enum NativeConvType {
+    Integer {
+        size: u32,
+        signed: bool,
+    },
+    Float {
+        size: u32,
+    },
+    Complex {
+        part_size: u32,
+    },
+    /// `long double` / `long double _Complex`: not modelled.
+    LongDouble,
+}
+
+impl NativeConvType {
+    /// Datatype message for this native type.
+    fn message(self) -> Result<DatatypeMessage> {
+        match self {
+            Self::Integer { size, signed } => Ok(native_integer_message(size, signed)),
+            Self::Float { size } => native_float_message(size)
+                .ok_or_else(|| Error::Unsupported("no native float of this size".into())),
+            Self::Complex { part_size } => native_complex_message(part_size)
+                .ok_or_else(|| Error::Unsupported("no native complex of this size".into())),
+            Self::LongDouble => Err(Error::Unsupported(
+                "long double conversions are not supported".into(),
+            )),
+        }
+    }
+}
+
+/// Run a hard conversion between two native types through the crate's
+/// datatype converter (`crate::hl::conversion`).
+fn native_conv_into(
+    src: NativeConvType,
+    dst: NativeConvType,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let src = src.message()?;
+    let dst = dst.message()?;
+    out.clear();
+    crate::hl::conversion::convert_between_datatypes_into(data, &src, &dst, out)
+}
+
+/// Error for the soft conversion entry points that need the source and
+/// destination datatypes (conversion path data) to do anything: copying the
+/// bytes unchanged would silently produce wrong values.
+fn conversion_needs_types(function: &str) -> Error {
+    Error::Unsupported(format!(
+        "{function} needs the source and destination datatypes; use H5T_convert_into"
+    ))
+}
+
 /// Internal helper `conv_copy_into`.
 fn conv_copy_into(data: &[u8], out: &mut Vec<u8>) {
     out.clear();
@@ -2253,8 +2699,9 @@ fn conv_copy_into(data: &[u8], out: &mut Vec<u8>) {
 
 /// Initialize the datatype subsystem.
 #[allow(non_snake_case)]
-pub fn H5T__conv_enum_init_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_enum_init_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_enum_init"))
 }
 
 /// Initialize the datatype subsystem.
@@ -2262,15 +2709,16 @@ pub fn H5T__conv_enum_init_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_enum_init(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_enum_init(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_enum_init_into(data, &mut out);
-    out
+    H5T__conv_enum_init_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv enum.
 #[allow(non_snake_case)]
-pub fn H5T__conv_enum_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_enum_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_enum"))
 }
 
 /// Datatype operation: conv enum.
@@ -2278,15 +2726,16 @@ pub fn H5T__conv_enum_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_enum(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_enum(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_enum_into(data, &mut out);
-    out
+    H5T__conv_enum_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv enum numeric.
 #[allow(non_snake_case)]
-pub fn H5T__conv_enum_numeric_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_enum_numeric_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_enum_numeric"))
 }
 
 /// Datatype operation: conv enum numeric.
@@ -2294,15 +2743,16 @@ pub fn H5T__conv_enum_numeric_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_enum_numeric(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_enum_numeric(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_enum_numeric_into(data, &mut out);
-    out
+    H5T__conv_enum_numeric_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv struct subset.
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_subset_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_struct_subset_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_struct_subset"))
 }
 
 /// Datatype operation: conv struct subset.
@@ -2310,15 +2760,16 @@ pub fn H5T__conv_struct_subset_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_subset(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_struct_subset(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_struct_subset_into(data, &mut out);
-    out
+    H5T__conv_struct_subset_into(data, &mut out)?;
+    Ok(out)
 }
 /// Initialize the datatype subsystem.
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_init_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_struct_init_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_struct_init"))
 }
 
 /// Initialize the datatype subsystem.
@@ -2326,15 +2777,16 @@ pub fn H5T__conv_struct_init_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_init(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_struct_init(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_struct_init_into(data, &mut out);
-    out
+    H5T__conv_struct_init_into(data, &mut out)?;
+    Ok(out)
 }
 /// Free a datatype's in-memory resources.
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_free_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_struct_free_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_struct_free"))
 }
 
 /// Free a datatype's in-memory resources.
@@ -2342,15 +2794,16 @@ pub fn H5T__conv_struct_free_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_free(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_struct_free(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_struct_free_into(data, &mut out);
-    out
+    H5T__conv_struct_free_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv struct.
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_struct_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_struct"))
 }
 
 /// Datatype operation: conv struct.
@@ -2358,15 +2811,16 @@ pub fn H5T__conv_struct_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_struct(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_struct_into(data, &mut out);
-    out
+    H5T__conv_struct_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv struct opt.
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_opt_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_struct_opt_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_struct_opt"))
 }
 
 /// Datatype operation: conv struct opt.
@@ -2374,15 +2828,16 @@ pub fn H5T__conv_struct_opt_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_struct_opt(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_struct_opt(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_struct_opt_into(data, &mut out);
-    out
+    H5T__conv_struct_opt_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex"))
 }
 
 /// Datatype operation: conv complex.
@@ -2390,15 +2845,16 @@ pub fn H5T__conv_complex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_into(data, &mut out);
-    out
+    H5T__conv_complex_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex loop.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_loop_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_loop_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex_loop"))
 }
 
 /// Datatype operation: conv complex loop.
@@ -2406,15 +2862,16 @@ pub fn H5T__conv_complex_loop_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_loop(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex_loop(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_loop_into(data, &mut out);
-    out
+    H5T__conv_complex_loop_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex part.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_part_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_part_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex_part"))
 }
 
 /// Datatype operation: conv complex part.
@@ -2422,15 +2879,16 @@ pub fn H5T__conv_complex_part_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_part(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex_part(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_part_into(data, &mut out);
-    out
+    H5T__conv_complex_part_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex i.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_i_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_i_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex_i"))
 }
 
 /// Datatype operation: conv complex i.
@@ -2438,15 +2896,16 @@ pub fn H5T__conv_complex_i_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_i(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex_i(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_i_into(data, &mut out);
-    out
+    H5T__conv_complex_i_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex f.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_f_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_f_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex_f"))
 }
 
 /// Datatype operation: conv complex f.
@@ -2454,15 +2913,16 @@ pub fn H5T__conv_complex_f_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_f(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex_f(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_f_into(data, &mut out);
-    out
+    H5T__conv_complex_f_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex f matched.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_f_matched_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_f_matched_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex_f_matched"))
 }
 
 /// Datatype operation: conv complex f matched.
@@ -2470,15 +2930,16 @@ pub fn H5T__conv_complex_f_matched_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_f_matched(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex_f_matched(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_f_matched_into(data, &mut out);
-    out
+    H5T__conv_complex_f_matched_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv complex compat.
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_compat_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_complex_compat_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_complex_compat"))
 }
 
 /// Datatype operation: conv complex compat.
@@ -2486,15 +2947,16 @@ pub fn H5T__conv_complex_compat_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_complex_compat(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_complex_compat(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_complex_compat_into(data, &mut out);
-    out
+    H5T__conv_complex_compat_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv ref.
 #[allow(non_snake_case)]
-pub fn H5T__conv_ref_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_ref_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_ref"))
 }
 
 /// Datatype operation: conv ref.
@@ -2502,10 +2964,10 @@ pub fn H5T__conv_ref_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ref(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ref(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ref_into(data, &mut out);
-    out
+    H5T__conv_ref_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: sort value.
 #[allow(non_snake_case)]
@@ -2741,8 +3203,9 @@ pub fn H5T__conv_order_opt(
 }
 /// Datatype operation: conv i f loop.
 #[allow(non_snake_case)]
-pub fn H5T__conv_i_f_loop_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_i_f_loop_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_i_f_loop"))
 }
 
 /// Datatype operation: conv i f loop.
@@ -2750,15 +3213,16 @@ pub fn H5T__conv_i_f_loop_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_i_f_loop(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_i_f_loop(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_i_f_loop_into(data, &mut out);
-    out
+    H5T__conv_i_f_loop_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv i complex.
 #[allow(non_snake_case)]
-pub fn H5T__conv_i_complex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_i_complex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_i_complex"))
 }
 
 /// Datatype operation: conv i complex.
@@ -2766,15 +3230,16 @@ pub fn H5T__conv_i_complex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_i_complex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_i_complex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_i_complex_into(data, &mut out);
-    out
+    H5T__conv_i_complex_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv f f loop.
 #[allow(non_snake_case)]
-pub fn H5T__conv_f_f_loop_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_f_f_loop_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_f_f_loop"))
 }
 
 /// Datatype operation: conv f f loop.
@@ -2782,10 +3247,10 @@ pub fn H5T__conv_f_f_loop_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_f_f_loop(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_f_f_loop(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_f_f_loop_into(data, &mut out);
-    out
+    H5T__conv_f_f_loop_into(data, &mut out)?;
+    Ok(out)
 }
 /// Find an entry in a datatype.
 #[allow(non_snake_case)]
@@ -2870,8 +3335,9 @@ pub fn H5T__conv_float_find_special(
 }
 /// Datatype operation: conv f i loop.
 #[allow(non_snake_case)]
-pub fn H5T__conv_f_i_loop_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_f_i_loop_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_f_i_loop"))
 }
 
 /// Datatype operation: conv f i loop.
@@ -2879,15 +3345,16 @@ pub fn H5T__conv_f_i_loop_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_f_i_loop(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_f_i_loop(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_f_i_loop_into(data, &mut out);
-    out
+    H5T__conv_f_i_loop_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv f complex.
 #[allow(non_snake_case)]
-pub fn H5T__conv_f_complex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_f_complex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_f_complex"))
 }
 
 /// Datatype operation: conv f complex.
@@ -2895,15 +3362,16 @@ pub fn H5T__conv_f_complex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_f_complex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_f_complex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_f_complex_into(data, &mut out);
-    out
+    H5T__conv_f_complex_into(data, &mut out)?;
+    Ok(out)
 }
 /// Free a datatype's in-memory resources.
 #[allow(non_snake_case)]
-pub fn H5T__conv_vlen_nested_free_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_vlen_nested_free_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_vlen_nested_free"))
 }
 
 /// Free a datatype's in-memory resources.
@@ -2911,15 +3379,16 @@ pub fn H5T__conv_vlen_nested_free_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_vlen_nested_free(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_vlen_nested_free(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_vlen_nested_free_into(data, &mut out);
-    out
+    H5T__conv_vlen_nested_free_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv vlen.
 #[allow(non_snake_case)]
-pub fn H5T__conv_vlen_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_vlen_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_vlen"))
 }
 
 /// Datatype operation: conv vlen.
@@ -2927,10 +3396,10 @@ pub fn H5T__conv_vlen_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_vlen(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_vlen(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_vlen_into(data, &mut out);
-    out
+    H5T__conv_vlen_into(data, &mut out)?;
+    Ok(out)
 }
 /// Read from a datatype.
 #[allow(non_snake_case)]
@@ -2946,8 +3415,9 @@ pub fn H5T__vlen_mem_seq_read(data: &[u8]) -> Vec<u8> {
 }
 /// Datatype operation: conv b b.
 #[allow(non_snake_case)]
-pub fn H5T__conv_b_b_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_b_b_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_b_b"))
 }
 
 /// Datatype operation: conv b b.
@@ -2955,15 +3425,16 @@ pub fn H5T__conv_b_b_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_b_b(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_b_b(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_b_b_into(data, &mut out);
-    out
+    H5T__conv_b_b_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv s s.
 #[allow(non_snake_case)]
-pub fn H5T__conv_s_s_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_s_s_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_s_s"))
 }
 
 /// Datatype operation: conv s s.
@@ -2971,15 +3442,16 @@ pub fn H5T__conv_s_s_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_s_s(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_s_s(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_s_s_into(data, &mut out);
-    out
+    H5T__conv_s_s_into(data, &mut out)?;
+    Ok(out)
 }
 /// Datatype operation: conv array.
 #[allow(non_snake_case)]
-pub fn H5T__conv_array_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_array_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let _ = (data, out);
+    Err(conversion_needs_types("H5T__conv_array"))
 }
 
 /// Datatype operation: conv array.
@@ -2987,10 +3459,10 @@ pub fn H5T__conv_array_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_array(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_array(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_array_into(data, &mut out);
-    out
+    H5T__conv_array_into(data, &mut out)?;
+    Ok(out)
 }
 
 /// Set the floating-point field layout of a datatype.
@@ -3003,7 +3475,7 @@ pub fn H5Tset_fields(
     mantissa_position: usize,
     mantissa_size: usize,
 ) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "floating-point fields cannot be changed on a locked datatype".into(),
         ));
@@ -3072,11 +3544,23 @@ pub fn H5Tset_fields(
 }
 /// Set the floating-point exponent bias of a datatype.
 #[allow(non_snake_case)]
-pub fn H5Tset_ebias(dtype: &mut RuntimeDatatype, ebias: u32) {
+///
+/// Like `H5Tset_ebias` (H5Tfloat.c) this only applies to transient
+/// floating-point types.
+pub fn H5Tset_ebias(dtype: &mut RuntimeDatatype, ebias: u32) -> Result<()> {
+    if is_read_only(dtype) {
+        return Err(Error::InvalidFormat("datatype is read-only".into()));
+    }
+    if dtype.message.class != DatatypeClass::FloatingPoint {
+        return Err(Error::InvalidFormat(
+            "operation not defined for datatype class".into(),
+        ));
+    }
     if dtype.message.properties.len() < 12 {
         dtype.message.properties.resize(12, 0);
     }
     write_le_u32_at(&mut dtype.message.properties, 8, ebias);
+    Ok(())
 }
 
 /// Internal helper `write_le_u16_at`.
@@ -3095,7 +3579,7 @@ fn write_le_u32_at(bytes: &mut [u8], pos: usize, value: u32) {
 /// Set the floating-point normalization of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_norm(dtype: &mut RuntimeDatatype, norm: u8) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "floating-point normalization cannot be changed on a locked datatype".into(),
         ));
@@ -3117,7 +3601,7 @@ pub fn H5Tset_norm(dtype: &mut RuntimeDatatype, norm: u8) -> Result<()> {
 /// Set the internal padding of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_inpad(dtype: &mut RuntimeDatatype, inpad: u8) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "floating-point internal padding cannot be changed on a locked datatype".into(),
         ));
@@ -3141,7 +3625,7 @@ pub fn H5Tset_inpad(dtype: &mut RuntimeDatatype, inpad: u8) -> Result<()> {
 /// Set the sign convention of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_sign(dtype: &mut RuntimeDatatype, sign: u8) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "integer sign cannot be changed on a locked datatype".into(),
         ));
@@ -3173,7 +3657,7 @@ pub fn H5Tset_sign(dtype: &mut RuntimeDatatype, sign: u8) -> Result<()> {
 /// Set the padding of a datatype.
 #[allow(non_snake_case)]
 pub fn H5Tset_pad(dtype: &mut RuntimeDatatype, low: u8, high: u8) -> Result<()> {
-    if dtype.locked || dtype.immutable {
+    if is_read_only(dtype) {
         return Err(Error::InvalidFormat(
             "datatype padding cannot be changed on a locked datatype".into(),
         ));
@@ -3243,16 +3727,36 @@ pub fn H5T__bit_copy(
 }
 /// Datatype operation: bit shift.
 #[allow(non_snake_case)]
+///
+/// Like `H5T__bit_shift` (H5Tbit.c) the buffer is one little-endian bit
+/// vector: a positive shift moves bits towards the most significant end,
+/// a negative one towards the least significant end, and vacated bits are
+/// zero.
 pub fn H5T__bit_shift(data: &[u8], shift: i8) -> Vec<u8> {
-    data.iter()
-        .map(|byte| {
-            if shift > 0 {
-                byte.wrapping_shl(u32::from(shift.unsigned_abs()))
-            } else {
-                byte.wrapping_shr(u32::from(shift.unsigned_abs()))
+    let nbits = data.len() * 8;
+    let amount = usize::from(shift.unsigned_abs());
+    let mut out = vec![0u8; data.len()];
+    if amount >= nbits {
+        return out;
+    }
+    for dst_bit in 0..nbits {
+        let src_bit = if shift >= 0 {
+            match dst_bit.checked_sub(amount) {
+                Some(bit) => bit,
+                None => continue,
             }
-        })
-        .collect()
+        } else {
+            let bit = dst_bit + amount;
+            if bit >= nbits {
+                continue;
+            }
+            bit
+        };
+        if (data[src_bit / 8] >> (src_bit % 8)) & 1 != 0 {
+            out[dst_bit / 8] |= 1 << (dst_bit % 8);
+        }
+    }
+    out
 }
 /// Datatype operation: bit set.
 #[allow(non_snake_case)]
@@ -3303,6 +3807,10 @@ pub fn H5T__bit_find(
     direction: H5TBitSearchDirection,
     value: bool,
 ) -> Option<usize> {
+    // The searched range must lie inside the buffer.
+    if offset.checked_add(size)? > data.len().checked_mul(8)? {
+        return None;
+    }
     match direction {
         H5TBitSearchDirection::Lsb => {
             let mut idx = offset / 8;
@@ -3529,10 +4037,19 @@ pub fn H5T__imp_bit(data: &[u8]) -> bool {
     data.iter().any(|byte| *byte != 0)
 }
 
-/// Datatype operation: conv fcomplex schar.
+/// Hard conversion `H5T__conv_fcomplex_schar`: native `fcomplex` to native `schar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex schar.
@@ -3540,15 +4057,24 @@ pub fn H5T__conv_fcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_schar_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_schar_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex uchar.
+/// Hard conversion `H5T__conv_fcomplex_uchar`: native `fcomplex` to native `uchar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex uchar.
@@ -3556,15 +4082,24 @@ pub fn H5T__conv_fcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_uchar_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_uchar_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex short.
+/// Hard conversion `H5T__conv_fcomplex_short`: native `fcomplex` to native `short`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex short.
@@ -3572,15 +4107,24 @@ pub fn H5T__conv_fcomplex_short_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_short_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_short_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex ushort.
+/// Hard conversion `H5T__conv_fcomplex_ushort`: native `fcomplex` to native `ushort`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex ushort.
@@ -3588,15 +4132,24 @@ pub fn H5T__conv_fcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_ushort_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_ushort_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex int.
+/// Hard conversion `H5T__conv_fcomplex_int`: native `fcomplex` to native `int`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex int.
@@ -3604,15 +4157,24 @@ pub fn H5T__conv_fcomplex_int_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_int_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_int_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex uint.
+/// Hard conversion `H5T__conv_fcomplex_uint`: native `fcomplex` to native `uint`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex uint.
@@ -3620,15 +4182,24 @@ pub fn H5T__conv_fcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_uint_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_uint_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex long.
+/// Hard conversion `H5T__conv_fcomplex_long`: native `fcomplex` to native `long`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex long.
@@ -3636,15 +4207,24 @@ pub fn H5T__conv_fcomplex_long_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_long_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_long_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex ulong.
+/// Hard conversion `H5T__conv_fcomplex_ulong`: native `fcomplex` to native `ulong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex ulong.
@@ -3652,15 +4232,24 @@ pub fn H5T__conv_fcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_ulong_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_ulong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex llong.
+/// Hard conversion `H5T__conv_fcomplex_llong`: native `fcomplex` to native `llong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex llong.
@@ -3668,15 +4257,24 @@ pub fn H5T__conv_fcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_llong_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_llong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex ullong.
+/// Hard conversion `H5T__conv_fcomplex_ullong`: native `fcomplex` to native `ullong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex ullong.
@@ -3684,15 +4282,21 @@ pub fn H5T__conv_fcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_ullong_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_ullong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex  Float16.
+/// Hard conversion `H5T__conv_fcomplex__Float16`: native `fcomplex` to native `_Float16`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex  Float16.
@@ -3700,15 +4304,21 @@ pub fn H5T__conv_fcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex__Float16_into(data, &mut out);
-    out
+    H5T__conv_fcomplex__Float16_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex float.
+/// Hard conversion `H5T__conv_fcomplex_float`: native `fcomplex` to native `float`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex float.
@@ -3716,15 +4326,21 @@ pub fn H5T__conv_fcomplex_float_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_float_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_float_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex double.
+/// Hard conversion `H5T__conv_fcomplex_double`: native `fcomplex` to native `double`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex double.
@@ -3732,15 +4348,21 @@ pub fn H5T__conv_fcomplex_double_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_double_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_double_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex ldouble.
+/// Hard conversion `H5T__conv_fcomplex_ldouble`: native `fcomplex` to native `ldouble`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex ldouble.
@@ -3748,15 +4370,21 @@ pub fn H5T__conv_fcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_ldouble_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_ldouble_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex dcomplex.
+/// Hard conversion `H5T__conv_fcomplex_dcomplex`: native `fcomplex` to native `dcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex dcomplex.
@@ -3764,15 +4392,21 @@ pub fn H5T__conv_fcomplex_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_dcomplex_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv fcomplex lcomplex.
+/// Hard conversion `H5T__conv_fcomplex_lcomplex`: native `fcomplex` to native `lcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_fcomplex_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 4 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv fcomplex lcomplex.
@@ -3780,15 +4414,24 @@ pub fn H5T__conv_fcomplex_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_fcomplex_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_fcomplex_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_fcomplex_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_fcomplex_lcomplex_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex schar.
+/// Hard conversion `H5T__conv_dcomplex_schar`: native `dcomplex` to native `schar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex schar.
@@ -3796,15 +4439,24 @@ pub fn H5T__conv_dcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_schar_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_schar_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex uchar.
+/// Hard conversion `H5T__conv_dcomplex_uchar`: native `dcomplex` to native `uchar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex uchar.
@@ -3812,15 +4464,24 @@ pub fn H5T__conv_dcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_uchar_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_uchar_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex short.
+/// Hard conversion `H5T__conv_dcomplex_short`: native `dcomplex` to native `short`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex short.
@@ -3828,15 +4489,24 @@ pub fn H5T__conv_dcomplex_short_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_short_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_short_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex ushort.
+/// Hard conversion `H5T__conv_dcomplex_ushort`: native `dcomplex` to native `ushort`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex ushort.
@@ -3844,15 +4514,24 @@ pub fn H5T__conv_dcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_ushort_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_ushort_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex int.
+/// Hard conversion `H5T__conv_dcomplex_int`: native `dcomplex` to native `int`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex int.
@@ -3860,15 +4539,24 @@ pub fn H5T__conv_dcomplex_int_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_int_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_int_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex uint.
+/// Hard conversion `H5T__conv_dcomplex_uint`: native `dcomplex` to native `uint`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex uint.
@@ -3876,15 +4564,24 @@ pub fn H5T__conv_dcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_uint_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_uint_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex long.
+/// Hard conversion `H5T__conv_dcomplex_long`: native `dcomplex` to native `long`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex long.
@@ -3892,15 +4589,24 @@ pub fn H5T__conv_dcomplex_long_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_long_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_long_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex ulong.
+/// Hard conversion `H5T__conv_dcomplex_ulong`: native `dcomplex` to native `ulong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex ulong.
@@ -3908,15 +4614,24 @@ pub fn H5T__conv_dcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_ulong_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_ulong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex llong.
+/// Hard conversion `H5T__conv_dcomplex_llong`: native `dcomplex` to native `llong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex llong.
@@ -3924,15 +4639,24 @@ pub fn H5T__conv_dcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_llong_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_llong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex ullong.
+/// Hard conversion `H5T__conv_dcomplex_ullong`: native `dcomplex` to native `ullong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex ullong.
@@ -3940,15 +4664,21 @@ pub fn H5T__conv_dcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_ullong_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_ullong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex  Float16.
+/// Hard conversion `H5T__conv_dcomplex__Float16`: native `dcomplex` to native `_Float16`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex  Float16.
@@ -3956,15 +4686,21 @@ pub fn H5T__conv_dcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex__Float16_into(data, &mut out);
-    out
+    H5T__conv_dcomplex__Float16_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex float.
+/// Hard conversion `H5T__conv_dcomplex_float`: native `dcomplex` to native `float`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex float.
@@ -3972,15 +4708,21 @@ pub fn H5T__conv_dcomplex_float_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_float_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_float_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex double.
+/// Hard conversion `H5T__conv_dcomplex_double`: native `dcomplex` to native `double`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex double.
@@ -3988,15 +4730,21 @@ pub fn H5T__conv_dcomplex_double_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_double_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_double_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex ldouble.
+/// Hard conversion `H5T__conv_dcomplex_ldouble`: native `dcomplex` to native `ldouble`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex ldouble.
@@ -4004,15 +4752,21 @@ pub fn H5T__conv_dcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_ldouble_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_ldouble_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex fcomplex.
+/// Hard conversion `H5T__conv_dcomplex_fcomplex`: native `dcomplex` to native `fcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex fcomplex.
@@ -4020,15 +4774,21 @@ pub fn H5T__conv_dcomplex_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_fcomplex_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv dcomplex lcomplex.
+/// Hard conversion `H5T__conv_dcomplex_lcomplex`: native `dcomplex` to native `lcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_dcomplex_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Complex { part_size: 8 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv dcomplex lcomplex.
@@ -4036,15 +4796,24 @@ pub fn H5T__conv_dcomplex_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_dcomplex_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_dcomplex_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_dcomplex_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_dcomplex_lcomplex_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex schar.
+/// Hard conversion `H5T__conv_lcomplex_schar`: native `lcomplex` to native `schar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex schar.
@@ -4052,15 +4821,24 @@ pub fn H5T__conv_lcomplex_schar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_schar_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_schar_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex uchar.
+/// Hard conversion `H5T__conv_lcomplex_uchar`: native `lcomplex` to native `uchar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex uchar.
@@ -4068,15 +4846,24 @@ pub fn H5T__conv_lcomplex_uchar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_uchar_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_uchar_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex short.
+/// Hard conversion `H5T__conv_lcomplex_short`: native `lcomplex` to native `short`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex short.
@@ -4084,15 +4871,24 @@ pub fn H5T__conv_lcomplex_short_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_short_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_short_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex ushort.
+/// Hard conversion `H5T__conv_lcomplex_ushort`: native `lcomplex` to native `ushort`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex ushort.
@@ -4100,15 +4896,24 @@ pub fn H5T__conv_lcomplex_ushort_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_ushort_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_ushort_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex int.
+/// Hard conversion `H5T__conv_lcomplex_int`: native `lcomplex` to native `int`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex int.
@@ -4116,15 +4921,24 @@ pub fn H5T__conv_lcomplex_int_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_int_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_int_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex uint.
+/// Hard conversion `H5T__conv_lcomplex_uint`: native `lcomplex` to native `uint`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex uint.
@@ -4132,15 +4946,24 @@ pub fn H5T__conv_lcomplex_uint_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_uint_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_uint_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex long.
+/// Hard conversion `H5T__conv_lcomplex_long`: native `lcomplex` to native `long`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex long.
@@ -4148,15 +4971,24 @@ pub fn H5T__conv_lcomplex_long_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_long_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_long_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex ulong.
+/// Hard conversion `H5T__conv_lcomplex_ulong`: native `lcomplex` to native `ulong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex ulong.
@@ -4164,15 +4996,24 @@ pub fn H5T__conv_lcomplex_ulong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_ulong_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_ulong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex llong.
+/// Hard conversion `H5T__conv_lcomplex_llong`: native `lcomplex` to native `llong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex llong.
@@ -4180,15 +5021,24 @@ pub fn H5T__conv_lcomplex_llong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_llong_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_llong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex ullong.
+/// Hard conversion `H5T__conv_lcomplex_ullong`: native `lcomplex` to native `ullong`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex ullong.
@@ -4196,15 +5046,21 @@ pub fn H5T__conv_lcomplex_ullong_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_ullong_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_ullong_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex  Float16.
+/// Hard conversion `H5T__conv_lcomplex__Float16`: native `lcomplex` to native `_Float16`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex  Float16.
@@ -4212,15 +5068,21 @@ pub fn H5T__conv_lcomplex__Float16_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex__Float16_into(data, &mut out);
-    out
+    H5T__conv_lcomplex__Float16_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex float.
+/// Hard conversion `H5T__conv_lcomplex_float`: native `lcomplex` to native `float`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex float.
@@ -4228,15 +5090,21 @@ pub fn H5T__conv_lcomplex_float_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_float_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_float_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex double.
+/// Hard conversion `H5T__conv_lcomplex_double`: native `lcomplex` to native `double`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex double.
@@ -4244,15 +5112,21 @@ pub fn H5T__conv_lcomplex_double_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_double_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_double_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex ldouble.
+/// Hard conversion `H5T__conv_lcomplex_ldouble`: native `lcomplex` to native `ldouble`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex ldouble.
@@ -4260,15 +5134,21 @@ pub fn H5T__conv_lcomplex_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_ldouble_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_ldouble_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex fcomplex.
+/// Hard conversion `H5T__conv_lcomplex_fcomplex`: native `lcomplex` to native `fcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex fcomplex.
@@ -4276,15 +5156,21 @@ pub fn H5T__conv_lcomplex_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_fcomplex_into(data, &mut out)?;
+    Ok(out)
 }
-/// Datatype operation: conv lcomplex dcomplex.
+/// Hard conversion `H5T__conv_lcomplex_dcomplex`: native `lcomplex` to native `dcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_lcomplex_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv lcomplex dcomplex.
@@ -4292,10 +5178,10 @@ pub fn H5T__conv_lcomplex_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_lcomplex_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_lcomplex_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_lcomplex_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_lcomplex_dcomplex_into(data, &mut out)?;
+    Ok(out)
 }
 
 /// Initialize the datatype subsystem.
@@ -4815,10 +5701,22 @@ pub fn H5T_vlen_reclaim_elmt(buf: &mut Vec<u8>) {
     H5T__vlen_reclaim(buf);
 }
 
-/// Datatype operation: conv schar uchar.
+/// Hard conversion `H5T__conv_schar_uchar`: native `schar` to native `uchar`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_schar_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar uchar.
@@ -4826,3790 +5724,5992 @@ pub fn H5T__conv_schar_uchar_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_uchar_into(data, &mut out);
-    out
+    H5T__conv_schar_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_short`: native `schar` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_short_into(data, &mut out);
-    out
+    H5T__conv_schar_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_ushort`: native `schar` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_ushort_into(data, &mut out);
-    out
+    H5T__conv_schar_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_int`: native `schar` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_int_into(data, &mut out);
-    out
+    H5T__conv_schar_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_uint`: native `schar` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_uint_into(data, &mut out);
-    out
+    H5T__conv_schar_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_long`: native `schar` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_long_into(data, &mut out);
-    out
+    H5T__conv_schar_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_ulong`: native `schar` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_ulong_into(data, &mut out);
-    out
+    H5T__conv_schar_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_llong`: native `schar` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_llong_into(data, &mut out);
-    out
+    H5T__conv_schar_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_ullong`: native `schar` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_ullong_into(data, &mut out);
-    out
+    H5T__conv_schar_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar__Float16`: native `schar` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar__Float16_into(data, &mut out);
-    out
+    H5T__conv_schar__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_float`: native `schar` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_float_into(data, &mut out);
-    out
+    H5T__conv_schar_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_double`: native `schar` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_double_into(data, &mut out);
-    out
+    H5T__conv_schar_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_ldouble`: native `schar` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_ldouble_into(data, &mut out);
-    out
+    H5T__conv_schar_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_fcomplex`: native `schar` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_schar_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_dcomplex`: native `schar` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_schar_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_schar_lcomplex`: native `schar` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_schar_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv schar lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_schar_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv schar lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_schar_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_schar_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_schar_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_schar_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_schar`: native `uchar` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_schar_into(data, &mut out);
-    out
+    H5T__conv_uchar_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_short`: native `uchar` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_short_into(data, &mut out);
-    out
+    H5T__conv_uchar_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_ushort`: native `uchar` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_ushort_into(data, &mut out);
-    out
+    H5T__conv_uchar_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_int`: native `uchar` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_int_into(data, &mut out);
-    out
+    H5T__conv_uchar_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_uint`: native `uchar` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_uint_into(data, &mut out);
-    out
+    H5T__conv_uchar_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_long`: native `uchar` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_long_into(data, &mut out);
-    out
+    H5T__conv_uchar_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_ulong`: native `uchar` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_ulong_into(data, &mut out);
-    out
+    H5T__conv_uchar_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_llong`: native `uchar` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_llong_into(data, &mut out);
-    out
+    H5T__conv_uchar_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_ullong`: native `uchar` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_ullong_into(data, &mut out);
-    out
+    H5T__conv_uchar_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar__Float16`: native `uchar` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar__Float16_into(data, &mut out);
-    out
+    H5T__conv_uchar__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_float`: native `uchar` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_float_into(data, &mut out);
-    out
+    H5T__conv_uchar_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_double`: native `uchar` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_double_into(data, &mut out);
-    out
+    H5T__conv_uchar_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_ldouble`: native `uchar` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_ldouble_into(data, &mut out);
-    out
+    H5T__conv_uchar_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_fcomplex`: native `uchar` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_uchar_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_dcomplex`: native `uchar` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_uchar_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uchar_lcomplex`: native `uchar` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uchar_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uchar lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uchar_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uchar lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uchar_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uchar_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uchar_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_uchar_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_schar`: native `short` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_schar_into(data, &mut out);
-    out
+    H5T__conv_short_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_uchar`: native `short` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_uchar_into(data, &mut out);
-    out
+    H5T__conv_short_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_ushort`: native `short` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_ushort_into(data, &mut out);
-    out
+    H5T__conv_short_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_int`: native `short` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_int_into(data, &mut out);
-    out
+    H5T__conv_short_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_uint`: native `short` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_uint_into(data, &mut out);
-    out
+    H5T__conv_short_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_long`: native `short` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_long_into(data, &mut out);
-    out
+    H5T__conv_short_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_ulong`: native `short` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_ulong_into(data, &mut out);
-    out
+    H5T__conv_short_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_llong`: native `short` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_llong_into(data, &mut out);
-    out
+    H5T__conv_short_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_ullong`: native `short` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_ullong_into(data, &mut out);
-    out
+    H5T__conv_short_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short__Float16`: native `short` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short__Float16_into(data, &mut out);
-    out
+    H5T__conv_short__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_float`: native `short` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_float_into(data, &mut out);
-    out
+    H5T__conv_short_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_double`: native `short` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_double_into(data, &mut out);
-    out
+    H5T__conv_short_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_ldouble`: native `short` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_ldouble_into(data, &mut out);
-    out
+    H5T__conv_short_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_fcomplex`: native `short` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_short_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_dcomplex`: native `short` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_short_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_short_lcomplex`: native `short` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_short_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv short lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_short_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv short lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_short_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_short_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_short_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_short_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_schar`: native `ushort` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_schar_into(data, &mut out);
-    out
+    H5T__conv_ushort_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_uchar`: native `ushort` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_uchar_into(data, &mut out);
-    out
+    H5T__conv_ushort_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_short`: native `ushort` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_short_into(data, &mut out);
-    out
+    H5T__conv_ushort_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_int`: native `ushort` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_int_into(data, &mut out);
-    out
+    H5T__conv_ushort_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_uint`: native `ushort` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_uint_into(data, &mut out);
-    out
+    H5T__conv_ushort_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_long`: native `ushort` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_long_into(data, &mut out);
-    out
+    H5T__conv_ushort_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_ulong`: native `ushort` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_ulong_into(data, &mut out);
-    out
+    H5T__conv_ushort_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_llong`: native `ushort` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_llong_into(data, &mut out);
-    out
+    H5T__conv_ushort_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_ullong`: native `ushort` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_ullong_into(data, &mut out);
-    out
+    H5T__conv_ushort_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort__Float16`: native `ushort` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort__Float16_into(data, &mut out);
-    out
+    H5T__conv_ushort__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_float`: native `ushort` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_float_into(data, &mut out);
-    out
+    H5T__conv_ushort_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_double`: native `ushort` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_double_into(data, &mut out);
-    out
+    H5T__conv_ushort_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_ldouble`: native `ushort` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_ldouble_into(data, &mut out);
-    out
+    H5T__conv_ushort_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_fcomplex`: native `ushort` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_ushort_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_dcomplex`: native `ushort` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_ushort_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ushort_lcomplex`: native `ushort` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ushort_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ushort lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ushort_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ushort lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ushort_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ushort_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ushort_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_ushort_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_schar`: native `int` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_schar_into(data, &mut out);
-    out
+    H5T__conv_int_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_uchar`: native `int` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_uchar_into(data, &mut out);
-    out
+    H5T__conv_int_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_short`: native `int` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_short_into(data, &mut out);
-    out
+    H5T__conv_int_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_ushort`: native `int` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_ushort_into(data, &mut out);
-    out
+    H5T__conv_int_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_uint`: native `int` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_uint_into(data, &mut out);
-    out
+    H5T__conv_int_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_long`: native `int` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_long_into(data, &mut out);
-    out
+    H5T__conv_int_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_ulong`: native `int` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_ulong_into(data, &mut out);
-    out
+    H5T__conv_int_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_llong`: native `int` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_llong_into(data, &mut out);
-    out
+    H5T__conv_int_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_ullong`: native `int` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_ullong_into(data, &mut out);
-    out
+    H5T__conv_int_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int__Float16`: native `int` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int__Float16_into(data, &mut out);
-    out
+    H5T__conv_int__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_float`: native `int` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_float_into(data, &mut out);
-    out
+    H5T__conv_int_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_double`: native `int` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_double_into(data, &mut out);
-    out
+    H5T__conv_int_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_ldouble`: native `int` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_ldouble_into(data, &mut out);
-    out
+    H5T__conv_int_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_fcomplex`: native `int` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_int_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_dcomplex`: native `int` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_int_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_int_lcomplex`: native `int` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_int_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv int lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_int_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv int lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_int_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_int_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_int_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_int_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_schar`: native `uint` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_schar_into(data, &mut out);
-    out
+    H5T__conv_uint_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_uchar`: native `uint` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_uchar_into(data, &mut out);
-    out
+    H5T__conv_uint_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_short`: native `uint` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_short_into(data, &mut out);
-    out
+    H5T__conv_uint_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_ushort`: native `uint` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_ushort_into(data, &mut out);
-    out
+    H5T__conv_uint_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_int`: native `uint` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_int_into(data, &mut out);
-    out
+    H5T__conv_uint_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_long`: native `uint` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_long_into(data, &mut out);
-    out
+    H5T__conv_uint_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_ulong`: native `uint` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_ulong_into(data, &mut out);
-    out
+    H5T__conv_uint_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_llong`: native `uint` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_llong_into(data, &mut out);
-    out
+    H5T__conv_uint_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_ullong`: native `uint` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_ullong_into(data, &mut out);
-    out
+    H5T__conv_uint_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint__Float16`: native `uint` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint__Float16_into(data, &mut out);
-    out
+    H5T__conv_uint__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_float`: native `uint` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_float_into(data, &mut out);
-    out
+    H5T__conv_uint_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_double`: native `uint` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_double_into(data, &mut out);
-    out
+    H5T__conv_uint_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_ldouble`: native `uint` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_ldouble_into(data, &mut out);
-    out
+    H5T__conv_uint_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_fcomplex`: native `uint` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_uint_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_dcomplex`: native `uint` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_uint_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_uint_lcomplex`: native `uint` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_uint_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv uint lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_uint_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv uint lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_uint_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_uint_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_uint_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_uint_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_schar`: native `long` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_schar_into(data, &mut out);
-    out
+    H5T__conv_long_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_uchar`: native `long` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_uchar_into(data, &mut out);
-    out
+    H5T__conv_long_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_short`: native `long` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_short_into(data, &mut out);
-    out
+    H5T__conv_long_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_ushort`: native `long` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_ushort_into(data, &mut out);
-    out
+    H5T__conv_long_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_int`: native `long` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_int_into(data, &mut out);
-    out
+    H5T__conv_long_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_uint`: native `long` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_uint_into(data, &mut out);
-    out
+    H5T__conv_long_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_ulong`: native `long` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_ulong_into(data, &mut out);
-    out
+    H5T__conv_long_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_llong`: native `long` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_llong_into(data, &mut out);
-    out
+    H5T__conv_long_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_ullong`: native `long` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_ullong_into(data, &mut out);
-    out
+    H5T__conv_long_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long__Float16`: native `long` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long__Float16_into(data, &mut out);
-    out
+    H5T__conv_long__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_float`: native `long` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_float_into(data, &mut out);
-    out
+    H5T__conv_long_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_double`: native `long` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_double_into(data, &mut out);
-    out
+    H5T__conv_long_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_ldouble`: native `long` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_ldouble_into(data, &mut out);
-    out
+    H5T__conv_long_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_fcomplex`: native `long` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_long_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_dcomplex`: native `long` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_long_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_long_lcomplex`: native `long` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_long_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv long lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_long_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv long lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_long_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_long_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_long_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_long_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_schar`: native `ulong` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_schar_into(data, &mut out);
-    out
+    H5T__conv_ulong_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_uchar`: native `ulong` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_uchar_into(data, &mut out);
-    out
+    H5T__conv_ulong_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_short`: native `ulong` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_short_into(data, &mut out);
-    out
+    H5T__conv_ulong_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_ushort`: native `ulong` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_ushort_into(data, &mut out);
-    out
+    H5T__conv_ulong_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_int`: native `ulong` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_int_into(data, &mut out);
-    out
+    H5T__conv_ulong_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_uint`: native `ulong` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_uint_into(data, &mut out);
-    out
+    H5T__conv_ulong_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_long`: native `ulong` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_long_into(data, &mut out);
-    out
+    H5T__conv_ulong_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_llong`: native `ulong` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_llong_into(data, &mut out);
-    out
+    H5T__conv_ulong_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_ullong`: native `ulong` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_ullong_into(data, &mut out);
-    out
+    H5T__conv_ulong_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong__Float16`: native `ulong` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong__Float16_into(data, &mut out);
-    out
+    H5T__conv_ulong__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_float`: native `ulong` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_float_into(data, &mut out);
-    out
+    H5T__conv_ulong_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_double`: native `ulong` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_double_into(data, &mut out);
-    out
+    H5T__conv_ulong_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_ldouble`: native `ulong` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_ldouble_into(data, &mut out);
-    out
+    H5T__conv_ulong_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_fcomplex`: native `ulong` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_ulong_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_dcomplex`: native `ulong` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_ulong_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ulong_lcomplex`: native `ulong` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ulong_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ulong lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ulong_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ulong lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ulong_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ulong_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ulong_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_ulong_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_schar`: native `llong` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_schar_into(data, &mut out);
-    out
+    H5T__conv_llong_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_uchar`: native `llong` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_uchar_into(data, &mut out);
-    out
+    H5T__conv_llong_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_short`: native `llong` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_short_into(data, &mut out);
-    out
+    H5T__conv_llong_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_ushort`: native `llong` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_ushort_into(data, &mut out);
-    out
+    H5T__conv_llong_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_int`: native `llong` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_int_into(data, &mut out);
-    out
+    H5T__conv_llong_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_uint`: native `llong` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_uint_into(data, &mut out);
-    out
+    H5T__conv_llong_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_long`: native `llong` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_long_into(data, &mut out);
-    out
+    H5T__conv_llong_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_ulong`: native `llong` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_ulong_into(data, &mut out);
-    out
+    H5T__conv_llong_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_ullong`: native `llong` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_ullong_into(data, &mut out);
-    out
+    H5T__conv_llong_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong__Float16`: native `llong` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong__Float16_into(data, &mut out);
-    out
+    H5T__conv_llong__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_float`: native `llong` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_float_into(data, &mut out);
-    out
+    H5T__conv_llong_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_double`: native `llong` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_double_into(data, &mut out);
-    out
+    H5T__conv_llong_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_ldouble`: native `llong` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_ldouble_into(data, &mut out);
-    out
+    H5T__conv_llong_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_fcomplex`: native `llong` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_llong_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_dcomplex`: native `llong` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_llong_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_llong_lcomplex`: native `llong` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_llong_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv llong lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_llong_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv llong lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_llong_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_llong_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_llong_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_llong_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_schar`: native `ullong` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_schar_into(data, &mut out);
-    out
+    H5T__conv_ullong_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_uchar`: native `ullong` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_uchar_into(data, &mut out);
-    out
+    H5T__conv_ullong_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_short`: native `ullong` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_short_into(data, &mut out);
-    out
+    H5T__conv_ullong_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_ushort`: native `ullong` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_ushort_into(data, &mut out);
-    out
+    H5T__conv_ullong_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_int`: native `ullong` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_int_into(data, &mut out);
-    out
+    H5T__conv_ullong_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_uint`: native `ullong` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_uint_into(data, &mut out);
-    out
+    H5T__conv_ullong_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_long`: native `ullong` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_long_into(data, &mut out);
-    out
+    H5T__conv_ullong_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_ulong`: native `ullong` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_ulong_into(data, &mut out);
-    out
+    H5T__conv_ullong_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_llong`: native `ullong` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_llong_into(data, &mut out);
-    out
+    H5T__conv_ullong_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong__Float16`: native `ullong` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong__Float16_into(data, &mut out);
-    out
+    H5T__conv_ullong__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_float`: native `ullong` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_float_into(data, &mut out);
-    out
+    H5T__conv_ullong_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_double`: native `ullong` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_double_into(data, &mut out);
-    out
+    H5T__conv_ullong_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_ldouble`: native `ullong` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_ldouble_into(data, &mut out);
-    out
+    H5T__conv_ullong_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_fcomplex`: native `ullong` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_ullong_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_dcomplex`: native `ullong` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_ullong_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ullong_lcomplex`: native `ullong` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ullong_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ullong lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ullong_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ullong lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ullong_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ullong_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ullong_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_ullong_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_schar`: native `_Float16` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_schar_into(data, &mut out);
-    out
+    H5T__conv__Float16_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_uchar`: native `_Float16` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_uchar_into(data, &mut out);
-    out
+    H5T__conv__Float16_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_short`: native `_Float16` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 short.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_short_into(data, &mut out);
-    out
+    H5T__conv__Float16_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_ushort`: native `_Float16` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_ushort_into(data, &mut out);
-    out
+    H5T__conv__Float16_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_int`: native `_Float16` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 int.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_int_into(data, &mut out);
-    out
+    H5T__conv__Float16_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_uint`: native `_Float16` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_uint_into(data, &mut out);
-    out
+    H5T__conv__Float16_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_long`: native `_Float16` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 long.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_long_into(data, &mut out);
-    out
+    H5T__conv__Float16_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_ulong`: native `_Float16` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_ulong_into(data, &mut out);
-    out
+    H5T__conv__Float16_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_llong`: native `_Float16` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_llong_into(data, &mut out);
-    out
+    H5T__conv__Float16_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_ullong`: native `_Float16` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_ullong_into(data, &mut out);
-    out
+    H5T__conv__Float16_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_float`: native `_Float16` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 float.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_float_into(data, &mut out);
-    out
+    H5T__conv__Float16_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_double`: native `_Float16` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 double.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_double_into(data, &mut out);
-    out
+    H5T__conv__Float16_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_ldouble`: native `_Float16` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_ldouble_into(data, &mut out);
-    out
+    H5T__conv__Float16_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_fcomplex`: native `_Float16` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_fcomplex_into(data, &mut out);
-    out
+    H5T__conv__Float16_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_dcomplex`: native `_Float16` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_dcomplex_into(data, &mut out);
-    out
+    H5T__conv__Float16_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv__Float16_lcomplex`: native `_Float16` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv__Float16_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 2 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv  Float16 lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv__Float16_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv  Float16 lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv__Float16_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv__Float16_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv__Float16_lcomplex_into(data, &mut out);
-    out
+    H5T__conv__Float16_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_schar`: native `float` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_schar_into(data, &mut out);
-    out
+    H5T__conv_float_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_uchar`: native `float` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_uchar_into(data, &mut out);
-    out
+    H5T__conv_float_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_short`: native `float` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_short_into(data, &mut out);
-    out
+    H5T__conv_float_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_ushort`: native `float` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_ushort_into(data, &mut out);
-    out
+    H5T__conv_float_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_int`: native `float` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_int_into(data, &mut out);
-    out
+    H5T__conv_float_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_uint`: native `float` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_uint_into(data, &mut out);
-    out
+    H5T__conv_float_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_long`: native `float` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_long_into(data, &mut out);
-    out
+    H5T__conv_float_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_ulong`: native `float` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_ulong_into(data, &mut out);
-    out
+    H5T__conv_float_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_llong`: native `float` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_llong_into(data, &mut out);
-    out
+    H5T__conv_float_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_ullong`: native `float` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_ullong_into(data, &mut out);
-    out
+    H5T__conv_float_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float__Float16`: native `float` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float__Float16_into(data, &mut out);
-    out
+    H5T__conv_float__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_double`: native `float` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_double_into(data, &mut out);
-    out
+    H5T__conv_float_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_ldouble`: native `float` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_ldouble_into(data, &mut out);
-    out
+    H5T__conv_float_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_fcomplex`: native `float` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_float_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_dcomplex`: native `float` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_float_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_float_lcomplex`: native `float` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_float_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 4 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv float lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_float_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv float lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_float_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_float_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_float_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_float_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_schar`: native `double` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_schar_into(data, &mut out);
-    out
+    H5T__conv_double_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_uchar`: native `double` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_uchar_into(data, &mut out);
-    out
+    H5T__conv_double_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_short`: native `double` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_short_into(data, &mut out);
-    out
+    H5T__conv_double_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_ushort`: native `double` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_ushort_into(data, &mut out);
-    out
+    H5T__conv_double_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_int`: native `double` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_int_into(data, &mut out);
-    out
+    H5T__conv_double_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_uint`: native `double` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_uint_into(data, &mut out);
-    out
+    H5T__conv_double_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_long`: native `double` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_long_into(data, &mut out);
-    out
+    H5T__conv_double_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_ulong`: native `double` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_ulong_into(data, &mut out);
-    out
+    H5T__conv_double_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_llong`: native `double` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_llong_into(data, &mut out);
-    out
+    H5T__conv_double_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_ullong`: native `double` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_ullong_into(data, &mut out);
-    out
+    H5T__conv_double_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double__Float16`: native `double` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double__Float16_into(data, &mut out);
-    out
+    H5T__conv_double__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_float`: native `double` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_float_into(data, &mut out);
-    out
+    H5T__conv_double_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_ldouble`: native `double` to native `ldouble`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_ldouble_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double ldouble.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_ldouble_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double ldouble.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_ldouble(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_ldouble(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_ldouble_into(data, &mut out);
-    out
+    H5T__conv_double_ldouble_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_fcomplex`: native `double` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_double_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_dcomplex`: native `double` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_double_dcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_double_lcomplex`: native `double` to native `lcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_double_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::Float { size: 8 },
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv double lcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_double_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv double lcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_double_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_double_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_double_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_double_lcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_schar`: native `ldouble` to native `schar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_schar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 1,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble schar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_schar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble schar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_schar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_schar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_schar_into(data, &mut out);
-    out
+    H5T__conv_ldouble_schar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_uchar`: native `ldouble` to native `uchar`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_uchar_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 1,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble uchar.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_uchar_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble uchar.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_uchar(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_uchar(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_uchar_into(data, &mut out);
-    out
+    H5T__conv_ldouble_uchar_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_short`: native `ldouble` to native `short`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_short_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 2,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble short.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_short_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble short.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_short(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_short(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_short_into(data, &mut out);
-    out
+    H5T__conv_ldouble_short_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_ushort`: native `ldouble` to native `ushort`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_ushort_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 2,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble ushort.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_ushort_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble ushort.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_ushort(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_ushort(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_ushort_into(data, &mut out);
-    out
+    H5T__conv_ldouble_ushort_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_int`: native `ldouble` to native `int`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_int_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 4,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble int.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_int_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble int.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_int(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_int(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_int_into(data, &mut out);
-    out
+    H5T__conv_ldouble_int_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_uint`: native `ldouble` to native `uint`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_uint_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 4,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble uint.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_uint_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble uint.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_uint(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_uint(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_uint_into(data, &mut out);
-    out
+    H5T__conv_ldouble_uint_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_long`: native `ldouble` to native `long`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_long_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble long.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_long_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble long.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_long(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_long(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_long_into(data, &mut out);
-    out
+    H5T__conv_ldouble_long_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_ulong`: native `ldouble` to native `ulong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_ulong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble ulong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_ulong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble ulong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_ulong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_ulong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_ulong_into(data, &mut out);
-    out
+    H5T__conv_ldouble_ulong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_llong`: native `ldouble` to native `llong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_llong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: true,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble llong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_llong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble llong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_llong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_llong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_llong_into(data, &mut out);
-    out
+    H5T__conv_ldouble_llong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_ullong`: native `ldouble` to native `ullong`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_ullong_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Integer {
+            size: 8,
+            signed: false,
+        },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble ullong.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_ullong_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble ullong.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_ullong(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_ullong(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_ullong_into(data, &mut out);
-    out
+    H5T__conv_ldouble_ullong_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble__Float16`: native `ldouble` to native `_Float16`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble__Float16_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Float { size: 2 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble  Float16.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble__Float16_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble  Float16.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble__Float16(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble__Float16(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble__Float16_into(data, &mut out);
-    out
+    H5T__conv_ldouble__Float16_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_float`: native `ldouble` to native `float`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_float_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Float { size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble float.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_float_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble float.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_float(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_float(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_float_into(data, &mut out);
-    out
+    H5T__conv_ldouble_float_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_double`: native `ldouble` to native `double`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_double_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Float { size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble double.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_double_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble double.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_double(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_double(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_double_into(data, &mut out);
-    out
+    H5T__conv_ldouble_double_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_fcomplex`: native `ldouble` to native `fcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_fcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Complex { part_size: 4 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble fcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_fcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble fcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_fcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_fcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_fcomplex_into(data, &mut out);
-    out
+    H5T__conv_ldouble_fcomplex_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Hard conversion `H5T__conv_ldouble_dcomplex`: native `ldouble` to native `dcomplex`,
+/// run through the crate's datatype converter.
+#[allow(non_snake_case)]
+pub fn H5T__conv_ldouble_dcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::Complex { part_size: 8 },
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble dcomplex.
-#[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_dcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
-}
-
-/// Datatype operation: conv ldouble dcomplex.
 #[deprecated(
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_dcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_dcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_dcomplex_into(data, &mut out);
-    out
+    H5T__conv_ldouble_dcomplex_into(data, &mut out)?;
+    Ok(out)
 }
 
-/// Datatype operation: conv ldouble lcomplex.
+/// Hard conversion `H5T__conv_ldouble_lcomplex`: native `ldouble` to native `lcomplex`,
+/// run through the crate's datatype converter.
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
-    conv_copy_into(data, out);
+pub fn H5T__conv_ldouble_lcomplex_into(data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    native_conv_into(
+        NativeConvType::LongDouble,
+        NativeConvType::LongDouble,
+        data,
+        out,
+    )
 }
 
 /// Datatype operation: conv ldouble lcomplex.
@@ -8617,10 +11717,10 @@ pub fn H5T__conv_ldouble_lcomplex_into(data: &[u8], out: &mut Vec<u8>) {
     note = "use the corresponding _into() function to reuse caller-provided output storage"
 )]
 #[allow(non_snake_case)]
-pub fn H5T__conv_ldouble_lcomplex(data: &[u8]) -> Vec<u8> {
+pub fn H5T__conv_ldouble_lcomplex(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
-    H5T__conv_ldouble_lcomplex_into(data, &mut out);
-    out
+    H5T__conv_ldouble_lcomplex_into(data, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -8866,10 +11966,13 @@ mod tests {
         assert_eq!(string.message.class, DatatypeClass::VarLen);
         assert!(H5Tis_variable_str(&string));
         assert!(string.force_conv);
+        let pointer_size = std::mem::size_of::<usize>() as u32;
+        assert_eq!(string.message.size, pointer_size);
+        // H5T__set_size leaves a VL string's size alone.
         H5Tset_size(&mut string, large_fixed_string_size).unwrap();
         assert_eq!(string.message.class, DatatypeClass::VarLen);
         assert!(H5Tis_variable_str(&string));
-        assert_eq!(string.message.size, large_fixed_string_size);
+        assert_eq!(string.message.size, pointer_size);
     }
 
     #[test]
