@@ -871,7 +871,7 @@ impl Dataset {
         }
     }
 
-    pub(super) fn chunk_data_dims<'a>(
+    pub(crate) fn chunk_data_dims<'a>(
         data_dims: &[u64],
         chunk_dims: &'a [u64],
     ) -> Result<&'a [u64]> {

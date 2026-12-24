@@ -251,7 +251,17 @@ impl DatasetCreate {
         }
 
         out.layout = info.layout.layout_class;
-        out.chunk_dims = info.layout.chunk_dims;
+        // One per dataspace dimension (H5Pget_chunk), without a v4 layout's
+        // trailing element-size dimension.
+        out.chunk_dims = info
+            .layout
+            .chunk_dims
+            .as_deref()
+            .map(|dims| {
+                crate::hl::dataset::Dataset::chunk_data_dims(&info.dataspace.dims, dims)
+                    .map(<[u64]>::to_vec)
+            })
+            .transpose()?;
         out.chunk_opts = info.layout.chunk_flags.map(|flags| {
             // H5Pget_chunk_opts translates the stored layout bit to the
             // public H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS option (0x02).

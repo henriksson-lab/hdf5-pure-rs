@@ -459,10 +459,16 @@ impl Dataset {
             .ok_or_else(|| Error::InvalidFormat("contiguous data file offset overflow".into()))
     }
 
-    /// Get the chunk dimensions (None if not chunked).
+    /// Get the chunk dimensions (None if not chunked), one per dataspace
+    /// dimension as H5Pget_chunk reports them: a v4 layout's trailing
+    /// element-size dimension is not included.
     pub fn chunk(&self) -> Result<Option<Vec<u64>>> {
         let info = self.info()?;
-        Ok(info.layout.chunk_dims)
+        info.layout
+            .chunk_dims
+            .as_deref()
+            .map(|dims| Self::chunk_data_dims(&info.dataspace.dims, dims).map(<[u64]>::to_vec))
+            .transpose()
     }
 
     /// Get the chunk dimensions into caller-provided storage.
@@ -470,7 +476,8 @@ impl Dataset {
     /// Returns `true` if the dataset is chunked and `out` was filled.
     pub fn chunk_into(&self, out: &mut Vec<u64>) -> Result<bool> {
         let info = self.info()?;
-        if let Some(chunk_dims) = info.layout.chunk_dims.as_ref() {
+        if let Some(chunk_dims) = info.layout.chunk_dims.as_deref() {
+            let chunk_dims = Self::chunk_data_dims(&info.dataspace.dims, chunk_dims)?;
             out.try_reserve_exact(chunk_dims.len()).map_err(|err| {
                 Error::InvalidFormat(format!("chunk dimension output allocation failed: {err}"))
             })?;
