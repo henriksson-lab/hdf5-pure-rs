@@ -679,7 +679,12 @@ impl Group {
             }
         }
 
-        let mut visited = false;
+        // Compact and dense links are stored in header or hash order;
+        // libhdf5 iterates them by name (H5_INDEX_NAME, increasing), building
+        // a sorted table first (H5G__compact_build_table,
+        // H5G__dense_build_table). v1 B-tree members above are already in
+        // name order.
+        let mut links = Vec::new();
         for msg in &oh.messages {
             if msg.msg_type == object_header::MSG_LINK {
                 let link = match LinkMessage::decode(&msg.data, sizeof_addr) {
@@ -687,24 +692,42 @@ impl Group {
                     Err(_) if skip_invalid_inline => continue,
                     Err(err) => return Err(err),
                 };
-                visited = true;
-                visitor(link)?;
+                links.try_reserve(1).map_err(|err| {
+                    Error::InvalidFormat(format!("link table allocation failed: {err}"))
+                })?;
+                links.push(link);
             }
         }
-        if visited {
-            return Ok(());
-        }
 
-        for msg in &oh.messages {
-            if msg.msg_type == object_header::MSG_LINK_INFO {
-                let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
-                if link_info.has_dense_storage() {
-                    return self.visit_dense_link_messages(&link_info, sizeof_addr, visitor);
+        if links.is_empty() {
+            for msg in &oh.messages {
+                if msg.msg_type == object_header::MSG_LINK_INFO {
+                    let link_info = LinkInfoMessage::decode(&msg.data, sizeof_addr)?;
+                    if link_info.has_dense_storage() {
+                        self.visit_dense_link_messages(&link_info, sizeof_addr, |link| {
+                            links.try_reserve(1).map_err(|err| {
+                                Error::InvalidFormat(format!("link table allocation failed: {err}"))
+                            })?;
+                            links.push(link);
+                            Ok(())
+                        })?;
+                        break;
+                    }
                 }
             }
         }
 
+        Self::sort_links_by_name(&mut links);
+        for link in links {
+            visitor(link)?;
+        }
         Ok(())
+    }
+
+    /// Order links as libhdf5's name index does: by the name's bytes
+    /// (H5G__link_cmp_name, strcmp).
+    fn sort_links_by_name(links: &mut [LinkMessage]) {
+        links.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
     }
 
     pub(crate) fn visit_link_refs_for_link_access<F>(&self, visitor: F) -> Result<()>
