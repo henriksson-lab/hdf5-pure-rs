@@ -76,6 +76,8 @@ shutil.copyfile(sys.argv[1], os.path.join(directory, 'native.h5'))
         .move_group_link("/g//same_child/.", ".hidden", "/g/./child/", "final")
         .unwrap();
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'P'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop((mutable, group, file));
 
     let result = Command::new("python3")
         .args([

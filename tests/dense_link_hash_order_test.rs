@@ -79,6 +79,8 @@ with open(sys.argv[1], 'r+b') as raw:
         file.rename_group_link(group, old, renamed).unwrap();
     }
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'L'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop(file);
     h5py(
         &path,
         r#"

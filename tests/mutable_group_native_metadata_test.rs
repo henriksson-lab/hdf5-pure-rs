@@ -80,6 +80,8 @@ fn mutating_empty_and_dense_groups_preserves_native_metadata() {
     file.create_compact_hard_link("/other", "hard", target)
         .unwrap();
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'M'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop(file);
 
     h5py(
         &path,
@@ -117,6 +119,8 @@ fn moving_links_between_dense_groups_preserves_native_group_identity() {
     file.move_group_link("/other", "moved", "/other_alias", "longer_after_alias")
         .unwrap();
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'M'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop(file);
 
     h5py(
         &path,

@@ -77,6 +77,8 @@ shutil.copyfile(sys.argv[1], os.path.join(os.path.dirname(sys.argv[1]), 'native.
         assert_eq!(file.group(&format!("/{kind}")).unwrap().addr(), before);
     }
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'C'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop((group, file));
 
     let result = Command::new("python3")
         .args([

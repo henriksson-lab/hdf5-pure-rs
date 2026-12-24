@@ -51,6 +51,9 @@ fn single_chunk_resize_rejects_growth_past_physical_capacity() {
     // (H5S_set_extent_simple), so growth is refused by the maximum check
     // (H5S_set_extent, H5S.c:1775-1780) before the single-chunk capacity.
     assert_eq!(info.dataspace.max_dims, Some(vec![4]));
+    // Open datasets keep the file open (read-only); libhdf5 refuses a
+    // read-write open of a file that is open read-only.
+    drop(dataset);
 
     let original = fs::read(&path).unwrap();
     let mut file = MutableFile::open_rw(&path).unwrap();

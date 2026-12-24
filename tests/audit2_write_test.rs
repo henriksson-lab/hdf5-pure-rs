@@ -229,6 +229,9 @@ fn sparse_paginated_fixed_array_writes_only_used_pages() {
     let f = File::open(&path).unwrap();
     let values = f.dataset("d").unwrap().read::<i32>().unwrap();
     assert_eq!((values[0], values[5000], values[99_999]), (11, 22, -7));
+    // libhdf5 cannot open the file read-write while it is open (and
+    // read-locked) here.
+    drop(f);
     if has_h5py() {
         run_python(
             r#"

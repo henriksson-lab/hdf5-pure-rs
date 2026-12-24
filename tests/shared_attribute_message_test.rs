@@ -167,7 +167,9 @@ for kind, width, mask in [('attr', 8, 1 << 12), ('embedded', 8, (1 << 1) | (1 <<
             assert_ne!(attr.flags & 0x02, 0);
             assert_eq!(&attr.data[..2], &[3, 1]);
         }
-        drop(file);
+        // Open datasets keep the file open (read-only); libhdf5 refuses a
+        // read-write open of a file that is open read-only.
+        drop((dataset, dense, attrs, file));
         let before = fs::read(&path).unwrap();
         let mut mutable = MutableFile::open_rw(&path).unwrap();
         let rename = mutable.rename_dataset_attr("repeat", "labels", "renamd");

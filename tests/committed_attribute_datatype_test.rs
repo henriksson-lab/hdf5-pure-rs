@@ -160,6 +160,8 @@ with h5py.File(sys.argv[1]) as f:
         file.delete_dataset_attr("data", if latest { "changed" } else { "numbers" })
             .unwrap();
         assert_eq!(&fs::read(&path).unwrap()[..userblock.len()], &userblock);
+        // libhdf5 refuses to open a file this process holds write-locked.
+        drop(file);
         h5py_ok(
             &path,
             latest,
@@ -178,8 +180,10 @@ with h5py.File(sys.argv[1]) as f:
 "#,
         );
         if latest {
+            let mut file = MutableFile::open_rw(&path).unwrap();
             file.delete_group_attr("/group", "changed").unwrap();
             assert_eq!(&fs::read(&path).unwrap()[..userblock.len()], &userblock);
+            drop(file);
             h5py_ok(
                 &path,
                 latest,
@@ -233,6 +237,8 @@ with h5py.File(sys.argv[1], 'w', libver=(low, 'v110')) as f:
         }
         let mut file = MutableFile::open_rw(&path).unwrap();
         file.delete_dataset_attr("data", "spares").unwrap();
+        // libhdf5 refuses to open a file this process holds write-locked.
+        drop(file);
         h5py_ok(
             &path,
             latest,
@@ -248,6 +254,7 @@ with h5py.File(sys.argv[1]) as f:
     assert h5py.h5o.get_info(data.attrs.get_id('numbers').get_type()).rc == 1
 "#,
         );
+        let mut file = MutableFile::open_rw(&path).unwrap();
         let before = fs::read(&path).unwrap();
         assert!(matches!(
             file.delete_dataset_attr("data", "numbers"),

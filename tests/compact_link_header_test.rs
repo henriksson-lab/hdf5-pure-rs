@@ -100,6 +100,8 @@ with open(sys.argv[1], 'r+b') as raw:
     file.unlink_group_link("continued", &wanted).unwrap();
     file.unlink_group_link("group", "aaa").unwrap();
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'S'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop((continued, file));
 
     h5py(
         &path,

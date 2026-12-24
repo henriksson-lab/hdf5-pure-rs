@@ -103,6 +103,8 @@ with open(sys.argv[1], 'r+b') as raw:
         .link_hard("/local_external", "local_alias")
         .unwrap();
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'R'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop((dest_group, file));
     h5py(
         &path,
         r#"

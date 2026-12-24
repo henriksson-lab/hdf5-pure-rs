@@ -102,6 +102,9 @@ with h5py.File(sys.argv[1], 'w', libver=('v110', 'v110')) as f:
     assert_eq!(layout.chunk_index_type, Some(ChunkIndexType::SingleChunk));
     assert_eq!(layout.chunk_flags, Some(3));
     assert!(layout.single_chunk_filtered_size.unwrap() < 512);
+    // Open datasets keep the file open (read-only); libhdf5 refuses a
+    // read-write open of a file that is open read-only.
+    drop(dataset);
 
     for (shape, retained, filtered) in [
         ([4, 21], [4, 21], false),
