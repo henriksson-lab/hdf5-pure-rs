@@ -82,6 +82,8 @@ shutil.copyfile(sys.argv[1], os.path.join(directory, 'native.h5'))
     }
     assert_eq!(file.group("/g").unwrap().addr(), group_addr);
     assert_eq!(&fs::read(&path).unwrap()[..512], &[b'C'; 512]);
+    // libhdf5 refuses to open a file this process holds write-locked.
+    drop(file);
 
     h5py(
         &path,

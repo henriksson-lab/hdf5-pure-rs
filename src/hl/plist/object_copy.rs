@@ -15,9 +15,20 @@ impl ObjectCopy {
         self.copy_object
     }
 
+    /// `H5O_COPY_ALL` (H5Opublic.h): every known object-copy flag.
+    pub const COPY_ALL: u32 = 0x007F;
+
     /// Set object-copy option flags.
-    pub fn set_copy_object(&mut self, flags: u32) {
+    ///
+    /// Mirrors `H5Pset_copy_object` (H5Pocpypl.c): unknown flag bits are
+    /// rejected and leave the flags unchanged. Returns whether they were
+    /// stored.
+    pub fn set_copy_object(&mut self, flags: u32) -> bool {
+        if flags & !Self::COPY_ALL != 0 {
+            return false;
+        }
         self.copy_object = flags;
+        true
     }
 
     /// Committed-datatype search callback.

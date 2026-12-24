@@ -73,7 +73,10 @@ pub enum FileCloseDegree {
     Strong,
 }
 
-/// HDF5 library format-version bound.
+/// HDF5 library format-version bound (`H5F_libver_t`).
+///
+/// As in libhdf5, `Latest` currently means the same format versions as
+/// `V200` (`H5F_LIBVER_LATEST == H5F_LIBVER_V200`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibverBound {
     Earliest,
@@ -81,7 +84,32 @@ pub enum LibverBound {
     V110,
     V112,
     V114,
+    V200,
     Latest,
+}
+
+impl LibverBound {
+    /// Numeric `H5F_libver_t` value (`Latest` and `V200` are both 5).
+    pub fn as_raw(self) -> u8 {
+        match self {
+            LibverBound::Earliest => 0,
+            LibverBound::V18 => 1,
+            LibverBound::V110 => 2,
+            LibverBound::V112 => 3,
+            LibverBound::V114 => 4,
+            LibverBound::V200 | LibverBound::Latest => 5,
+        }
+    }
+
+    /// Highest superblock version this bound allows
+    /// (`HDF5_superblock_ver_bounds`, H5Fsuper.c).
+    pub fn superblock_version_bound(self) -> u8 {
+        match self {
+            LibverBound::Earliest => 0,
+            LibverBound::V18 => 2,
+            _ => 3,
+        }
+    }
 }
 
 /// Metadata cache configuration used by this reader.
@@ -481,19 +509,27 @@ impl FileAccess {
     }
 
     /// Set metadata/raw chunk cache settings.
+    ///
+    /// Mirrors `H5Pset_cache` (H5Pfapl.c): a preemption policy outside
+    /// `[0, 1]` (or NaN) is rejected and leaves the settings unchanged.
+    /// Returns whether the settings were stored.
     pub fn set_cache(
         &mut self,
         metadata_elements: usize,
         raw_chunk_elements: usize,
         raw_chunk_bytes: usize,
         raw_chunk_preemption: f64,
-    ) {
+    ) -> bool {
+        if !(0.0..=1.0).contains(&raw_chunk_preemption) {
+            return false;
+        }
         self.cache = (
             metadata_elements,
             raw_chunk_elements,
             raw_chunk_bytes,
             raw_chunk_preemption.to_bits(),
         );
+        true
     }
 
     /// Whether garbage collection of references is enabled.
@@ -552,8 +588,21 @@ impl FileAccess {
     }
 
     /// Set library format-version bounds.
-    pub fn set_libver_bounds(&mut self, low: LibverBound, high: LibverBound) {
+    ///
+    /// Mirrors `H5Pset_libver_bounds` (H5Pfapl.c): a high bound of
+    /// `Earliest`, or a high bound below the low bound, is rejected and
+    /// leaves the current bounds unchanged. Returns whether they were set.
+    pub fn set_libver_bounds(&mut self, low: LibverBound, high: LibverBound) -> bool {
+        if !Self::valid_libver_bounds(low, high) {
+            return false;
+        }
         self.libver_bounds = (low, high);
+        true
+    }
+
+    /// Whether `(low, high)` is a combination libhdf5 accepts.
+    pub fn valid_libver_bounds(low: LibverBound, high: LibverBound) -> bool {
+        high != LibverBound::Earliest && high.as_raw() >= low.as_raw()
     }
 
     /// Whether object metadata should be evicted when objects are closed.

@@ -111,16 +111,18 @@ impl MutableFile {
         self.superblock = superblock.clone();
         let mut inner = self.inner.lock();
         let origins = inner.origins.clone();
+        let open_guard = inner.open_guard.take();
         *inner = FileInner {
             reader,
             superblock,
             path: Some(self.path.clone()),
             origins,
             intent: FileIntent::ReadWrite,
-            access_plist: crate::hl::plist::file_access::FileAccess::default(),
+            access_plist: inner.access_plist.clone(),
             dset_no_attrs_hint: false,
             open_objects: HashMap::new(),
             next_object_id: 1,
+            open_guard,
         };
         Ok(())
     }

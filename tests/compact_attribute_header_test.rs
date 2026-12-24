@@ -102,6 +102,8 @@ with open(sys.argv[1], 'r+b') as f:
             file.delete_dataset_attr("data", "second").unwrap();
         }
         assert_eq!(&fs::read(&path).unwrap()[..512], &[0x56; 512]);
+        // libhdf5 refuses to open a file this process holds write-locked.
+        drop(file);
         h5py(
             &path,
             latest,

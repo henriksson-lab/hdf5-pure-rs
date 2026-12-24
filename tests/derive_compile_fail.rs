@@ -39,6 +39,34 @@ struct Bad {
             "`H5Type` requires #[repr(C)], #[repr(packed)], or #[repr(transparent)] for structs",
         ),
         (
+            "empty_field_rename",
+            r#"
+use hdf5_pure_rust::DeriveH5Type;
+
+#[derive(Copy, Clone, DeriveH5Type)]
+#[repr(C)]
+struct Bad {
+    #[hdf5(rename = "")]
+    value: u8,
+}
+"#,
+            "HDF5 member names must not be empty",
+        ),
+        (
+            "empty_variant_rename",
+            r#"
+use hdf5_pure_rust::DeriveH5Type;
+
+#[derive(Copy, Clone, DeriveH5Type)]
+#[repr(u8)]
+enum Bad {
+    #[hdf5(rename = "")]
+    A = 0,
+}
+"#,
+            "HDF5 member names must not be empty",
+        ),
+        (
             "enum_missing_repr",
             r#"
 use hdf5_pure_rust::DeriveH5Type;

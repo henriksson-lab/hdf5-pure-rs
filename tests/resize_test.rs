@@ -1079,7 +1079,9 @@ with open(sys.argv[1], "rb+") as f:
     }
     assert_eq!(data.read::<i32>().unwrap(), expected);
     assert_eq!(empty.read::<i32>().unwrap(), [-7; 4]);
-    drop(file);
+    // Open datasets keep the file open (read-only); libhdf5 refuses a
+    // read-write open of a file that is open read-only.
+    drop((data, empty, file));
 
     let mut file = MutableFile::open_rw(&path).unwrap();
     file.write_chunk("data", &[0, 0], &901_i32.to_le_bytes())
