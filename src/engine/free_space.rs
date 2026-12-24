@@ -725,6 +725,13 @@ impl FreeSpaceManager {
     where
         F: FnMut(&FreeSpaceSection) -> bool,
     {
+        // H5FS_sect_find requires a positive request; refuse 0 before any
+        // section is taken off the list.
+        if size == 0 {
+            return Err(Error::InvalidFormat(
+                "free-space request size must be positive".into(),
+            ));
+        }
         let Some((&addr, _)) = self
             .sections
             .iter()
@@ -739,7 +746,14 @@ impl FreeSpaceManager {
             self.dirty = true;
             Ok(Some(section))
         } else {
-            let allocated = section.split(size)?;
+            let allocated = match section.split(size) {
+                Ok(allocated) => allocated,
+                Err(err) => {
+                    // Put the section back so a failed split loses nothing.
+                    self.sections.insert(addr, section);
+                    return Err(err);
+                }
+            };
             self.sections.insert(section.addr, section);
             self.dirty = true;
             Ok(Some(allocated))
@@ -919,6 +933,16 @@ fn verify_trailing_checksum(data: &[u8], context: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sect_find_zero_keeps_the_section() {
+        let mut fs = FreeSpaceManager::new();
+        fs.sect_add(FreeSpaceSection::new(100, 50, FreeSpaceClass::Simple).unwrap())
+            .unwrap();
+        assert!(fs.sect_find(0).is_err());
+        assert_eq!(fs.get_sect_count(), 1);
+        assert_eq!(fs.sect_find(50).unwrap().unwrap().addr, 100);
+    }
 
     #[test]
     fn sections_merge_and_allocate_first_fit() {

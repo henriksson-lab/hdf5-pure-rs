@@ -165,6 +165,134 @@ pub struct LayoutObjectMessage {
     pub raw: Vec<u8>,
     pub sizeof_addr: u8,
     pub sizeof_size: u8,
+    /// Creation parameters of a v4 fixed-array, extensible-array or
+    /// v2-B-tree chunk index; `None` uses libhdf5's defaults when encoding.
+    pub chunk_index_params: Option<ChunkIndexCreateParams>,
+}
+
+/// Chunk-index creation parameters stored in a v4 layout message
+/// (H5Olayout.c `H5O__layout_encode`, `H5O__layout_decode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkIndexCreateParams {
+    FixedArray {
+        max_dblk_page_nelmts_bits: u8,
+    },
+    ExtensibleArray {
+        max_nelmts_bits: u8,
+        idx_blk_elmts: u8,
+        sup_blk_min_data_ptrs: u8,
+        data_blk_min_elmts: u8,
+        max_dblk_page_nelmts_bits: u8,
+    },
+    BTreeV2 {
+        node_size: u32,
+        split_percent: u8,
+        merge_percent: u8,
+    },
+}
+
+impl ChunkIndexCreateParams {
+    /// libhdf5's defaults (`H5D_FARRAY_*`, `H5D_EARRAY_*`, `H5D_BT2_*` in
+    /// H5Dpkg.h) for an index type, or `None` if it has no parameters.
+    pub fn libhdf5_default(index_type: ChunkIndexType) -> Option<Self> {
+        match index_type {
+            ChunkIndexType::FixedArray => Some(Self::FixedArray {
+                max_dblk_page_nelmts_bits: 10,
+            }),
+            ChunkIndexType::ExtensibleArray => Some(Self::ExtensibleArray {
+                max_nelmts_bits: 32,
+                idx_blk_elmts: 4,
+                sup_blk_min_data_ptrs: 4,
+                data_blk_min_elmts: 16,
+                max_dblk_page_nelmts_bits: 10,
+            }),
+            ChunkIndexType::BTreeV2 => Some(Self::BTreeV2 {
+                node_size: 2048,
+                split_percent: 100,
+                merge_percent: 40,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The index type these parameters belong to.
+    fn index_type(self) -> ChunkIndexType {
+        match self {
+            Self::FixedArray { .. } => ChunkIndexType::FixedArray,
+            Self::ExtensibleArray { .. } => ChunkIndexType::ExtensibleArray,
+            Self::BTreeV2 { .. } => ChunkIndexType::BTreeV2,
+        }
+    }
+
+    /// Append the encoded parameters.
+    fn encode_into(self, out: &mut Vec<u8>) {
+        match self {
+            Self::FixedArray {
+                max_dblk_page_nelmts_bits,
+            } => out.push(max_dblk_page_nelmts_bits),
+            Self::ExtensibleArray {
+                max_nelmts_bits,
+                idx_blk_elmts,
+                sup_blk_min_data_ptrs,
+                data_blk_min_elmts,
+                max_dblk_page_nelmts_bits,
+            } => out.extend_from_slice(&[
+                max_nelmts_bits,
+                idx_blk_elmts,
+                sup_blk_min_data_ptrs,
+                data_blk_min_elmts,
+                max_dblk_page_nelmts_bits,
+            ]),
+            Self::BTreeV2 {
+                node_size,
+                split_percent,
+                merge_percent,
+            } => {
+                out.extend_from_slice(&node_size.to_le_bytes());
+                out.push(split_percent);
+                out.push(merge_percent);
+            }
+        }
+    }
+
+    /// Parse the parameters of a v4 chunked layout message body, if it has
+    /// any. `bytes` is the whole message (version byte first).
+    fn parse_from_layout(bytes: &[u8]) -> Option<Self> {
+        // version, class, flags, ndims, enc_bytes_per_dim, dims, index type
+        if bytes.len() < 5 || bytes[0] != 4 || bytes[1] != 2 {
+            return None;
+        }
+        let ndims = usize::from(bytes[3]);
+        let enc = usize::from(bytes[4]);
+        let mut pos = 5usize.checked_add(ndims.checked_mul(enc)?)?;
+        let index_type = *bytes.get(pos)?;
+        pos += 1;
+        let rest = bytes.get(pos..)?;
+        match index_type {
+            3 => Some(Self::FixedArray {
+                max_dblk_page_nelmts_bits: *rest.first()?,
+            }),
+            4 => {
+                let p = rest.get(..5)?;
+                Some(Self::ExtensibleArray {
+                    max_nelmts_bits: p[0],
+                    idx_blk_elmts: p[1],
+                    sup_blk_min_data_ptrs: p[2],
+                    data_blk_min_elmts: p[3],
+                    max_dblk_page_nelmts_bits: p[4],
+                })
+            }
+            5 => {
+                let p = rest.get(..6)?;
+                Some(Self::BTreeV2 {
+                    node_size: u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+                    split_percent: p[4],
+                    merge_percent: p[5],
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1535,6 +1663,7 @@ pub fn H5O__layout_decode(bytes: &[u8]) -> Result<LayoutObjectMessage> {
         raw: bytes.to_vec(),
         sizeof_addr,
         sizeof_size,
+        chunk_index_params: ChunkIndexCreateParams::parse_from_layout(bytes),
     })
 }
 
@@ -1550,6 +1679,7 @@ pub fn H5O__layout_decode_with_sizes(
         raw: bytes.to_vec(),
         sizeof_addr,
         sizeof_size,
+        chunk_index_params: ChunkIndexCreateParams::parse_from_layout(bytes),
     })
 }
 
@@ -1703,6 +1833,19 @@ pub fn H5O__layout_encode(layout: &LayoutObjectMessage) -> Result<Vec<u8>> {
                 out.extend_from_slice(&filtered_size.to_le_bytes()[..size_width]);
                 out.extend_from_slice(&filter_mask.to_le_bytes());
             }
+            // Index creation parameters (H5Olayout.c H5O__layout_encode).
+            let params = match layout.chunk_index_params {
+                Some(params) if params.index_type() == idx_type => Some(params),
+                Some(_) => {
+                    return Err(Error::InvalidFormat(
+                        "chunk index parameters don't match the index type".into(),
+                    ))
+                }
+                None => ChunkIndexCreateParams::libhdf5_default(idx_type),
+            };
+            if let Some(params) = params {
+                params.encode_into(&mut out);
+            }
             let addr = layout
                 .message
                 .chunk_index_addr
@@ -1776,6 +1919,7 @@ pub fn H5O__layout_copy(layout: &LayoutObjectMessage) -> LayoutObjectMessage {
         raw,
         sizeof_addr: layout.sizeof_addr,
         sizeof_size: layout.sizeof_size,
+        chunk_index_params: layout.chunk_index_params,
     }
 }
 
@@ -1900,6 +2044,7 @@ pub fn H5O__layout_copy_file(layout: &LayoutObjectMessage) -> LayoutObjectMessag
         raw: Vec::new(),
         sizeof_addr: layout.sizeof_addr,
         sizeof_size: layout.sizeof_size,
+        chunk_index_params: layout.chunk_index_params,
     };
     let raw = H5O__layout_encode(&temp).unwrap_or_else(|_| layout.raw.clone());
     LayoutObjectMessage {
@@ -1907,6 +2052,7 @@ pub fn H5O__layout_copy_file(layout: &LayoutObjectMessage) -> LayoutObjectMessag
         raw,
         sizeof_addr: layout.sizeof_addr,
         sizeof_size: layout.sizeof_size,
+        chunk_index_params: layout.chunk_index_params,
     }
 }
 
@@ -1964,13 +2110,21 @@ pub fn H5O__layout_debug(layout: &LayoutObjectMessage) -> String {
 
 /// Decode an object from its on-disk representation.
 #[allow(non_snake_case)]
+///
+/// The body is a version byte (`H5O_REFCOUNT_VERSION`, 0) followed by a
+/// little-endian u32 (H5Orefcount.c `H5O__refcount_decode`).
 pub fn H5O__refcount_decode(bytes: &[u8]) -> Result<u32> {
-    if bytes.len() < 4 {
+    if bytes.len() < 5 {
         return Err(Error::InvalidFormat(
             "object refcount message is truncated".into(),
         ));
     }
-    let refcount = read_le_u32_at(bytes, 0, "object refcount message")?;
+    if bytes[0] != H5O_REFCOUNT_VERSION {
+        return Err(Error::InvalidFormat(
+            "bad version number for object refcount message".into(),
+        ));
+    }
+    let refcount = read_le_u32_at(bytes, 1, "object refcount message")?;
     if refcount == 0 {
         return Err(Error::InvalidFormat(
             "object refcount message stores zero links".into(),
@@ -1982,14 +2136,18 @@ pub fn H5O__refcount_decode(bytes: &[u8]) -> Result<u32> {
 /// Encode an object to its on-disk representation.
 #[allow(non_snake_case)]
 pub fn H5O__refcount_encode_into(refcount: u32, out: &mut Vec<u8>) {
+    out.push(H5O_REFCOUNT_VERSION);
     out.extend_from_slice(&refcount.to_le_bytes());
 }
+
+/// `H5O_REFCOUNT_VERSION`.
+const H5O_REFCOUNT_VERSION: u8 = 0;
 
 /// Encode an object to its on-disk representation.
 #[allow(non_snake_case)]
 #[deprecated(note = "use H5O__refcount_encode_into to append into a caller-owned buffer")]
 pub fn H5O__refcount_encode(refcount: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     H5O__refcount_encode_into(refcount, &mut out);
     out
 }
@@ -2007,7 +2165,8 @@ pub fn H5O__refcount_copy(refcount: u32) -> u32 {
 /// Object operation: refcount size.
 #[allow(non_snake_case)]
 pub fn H5O__refcount_size(_refcount: u32) -> usize {
-    4
+    // Version byte + 32-bit count (H5O__refcount_size).
+    5
 }
 
 /// Free an object's in-memory resources.
@@ -3247,8 +3406,29 @@ pub fn H5O__attr_decode(bytes: &[u8]) -> Result<AttributeObjectMessage> {
 
 /// Decode an attribute message from a file whose lengths are `sizeof_size`
 /// bytes wide.
+///
+/// A shared (committed) datatype or shared dataspace (flags bits 0/1,
+/// H5Oattr.c:219/242) can't be resolved without a file; this returns
+/// `Unsupported` for those after checking the shared-message encoding. Use
+/// [`H5O__attr_decode_with_resolver`] to supply the shared messages.
 #[allow(non_snake_case)]
 pub fn H5O__attr_decode_with_size(bytes: &[u8], sizeof_size: u8) -> Result<AttributeObjectMessage> {
+    H5O__attr_decode_with_resolver(bytes, sizeof_size, |_, _| {
+        Err(Error::Unsupported(
+            "attribute uses a shared datatype or dataspace; resolving it needs a file".into(),
+        ))
+    })
+}
+
+/// Decode an attribute message, resolving shared (committed) datatype and
+/// shared dataspace references through `resolve_shared(message_type,
+/// shared_message_bytes)`, which must return the referenced message body.
+#[allow(non_snake_case)]
+pub fn H5O__attr_decode_with_resolver(
+    bytes: &[u8],
+    sizeof_size: u8,
+    resolve_shared: impl FnMut(u16, &[u8]) -> Result<Vec<u8>>,
+) -> Result<AttributeObjectMessage> {
     if bytes.len() < 6 {
         return Err(Error::InvalidFormat("attribute message too short".into()));
     }
@@ -3340,7 +3520,12 @@ pub fn H5O__attr_decode_with_size(bytes: &[u8], sizeof_size: u8) -> Result<Attri
     let dtype_bytes = bytes
         .get(pos..dtype_end)
         .ok_or_else(|| Error::InvalidFormat("attribute datatype is truncated".into()))?;
-    DatatypeMessage::decode(dtype_bytes)?;
+    let flags = if version == 1 { 0 } else { bytes[1] };
+    if flags & 0x01 != 0 {
+        H5O_SHARED_DECODE(dtype_bytes)?;
+    } else {
+        DatatypeMessage::decode(dtype_bytes)?;
+    }
     pos = if version == 1 {
         checked_add(
             pos,
@@ -3355,7 +3540,11 @@ pub fn H5O__attr_decode_with_size(bytes: &[u8], sizeof_size: u8) -> Result<Attri
     let dspace_bytes = bytes
         .get(pos..dspace_end)
         .ok_or_else(|| Error::InvalidFormat("attribute dataspace is truncated".into()))?;
-    DataspaceMessage::decode_with_size(dspace_bytes, sizeof_size)?;
+    if flags & 0x02 != 0 {
+        H5O_SHARED_DECODE(dspace_bytes)?;
+    } else {
+        DataspaceMessage::decode_with_size(dspace_bytes, sizeof_size)?;
+    }
     if version == 1 {
         let padded = align8_len_checked(dspace_size, "attribute v1 dataspace")?;
         let padded_end = checked_add(pos, padded, "attribute v1 padded dataspace")?;
@@ -3367,7 +3556,7 @@ pub fn H5O__attr_decode_with_size(bytes: &[u8], sizeof_size: u8) -> Result<Attri
     }
 
     Ok(AttributeObjectMessage {
-        message: AttributeMessage::decode_with_size(bytes, sizeof_size)?,
+        message: AttributeMessage::decode_with_shared(bytes, sizeof_size, resolve_shared)?,
         raw_size: bytes.len(),
     })
 }
@@ -4732,11 +4921,8 @@ pub fn H5O__pline_decode(bytes: &[u8]) -> Result<FilterPipelineMessage> {
                     2,
                     "filter pipeline v1 client data count",
                 )? as usize;
-                if cd_nelmts > 1024 {
-                    return Err(Error::InvalidFormat(format!(
-                        "filter pipeline v1 client data count {cd_nelmts} exceeds supported maximum 1024"
-                    )));
-                }
+                // The count is a u16, so libhdf5 accepts up to 65535 values
+                // (H5Opline.c); each is read with a bounds check below.
 
                 let name = if name_len == 0 {
                     None
@@ -4816,11 +5002,8 @@ pub fn H5O__pline_decode(bytes: &[u8]) -> Result<FilterPipelineMessage> {
                     2,
                     "filter pipeline v2 client data count",
                 )? as usize;
-                if cd_nelmts > 1024 {
-                    return Err(Error::InvalidFormat(format!(
-                        "filter pipeline v2 client data count {cd_nelmts} exceeds supported maximum 1024"
-                    )));
-                }
+                // The count is a u16, so libhdf5 accepts up to 65535 values
+                // (H5Opline.c); each is read with a bounds check below.
                 let name = if name_len == 0 {
                     None
                 } else {
@@ -8959,9 +9142,18 @@ pub fn H5O__dtype_decode_helper(bytes: &[u8]) -> Result<DatatypeMessage> {
             }
         }
         crate::format::messages::datatype::DatatypeClass::Reference => {
-            if class_bits[0] > 1 {
+            // H5Odtype.c: rtype must be in (H5R_BADTYPE, H5R_MAXTYPE); the
+            // new-style types (object2, region2, attribute) also carry the
+            // reference encoding version, which must be H5R_ENCODE_VERSION.
+            let rtype = class_bits[0] & 0x0f;
+            if rtype >= H5R_MAXTYPE {
                 return Err(Error::InvalidFormat(
                     "reference datatype has invalid reference type".into(),
+                ));
+            }
+            if rtype >= H5R_OBJECT2 && (class_bits[0] >> 4) & 0x0f != H5R_ENCODE_VERSION {
+                return Err(Error::InvalidFormat(
+                    "reference version does not match".into(),
                 ));
             }
         }
@@ -8979,7 +9171,115 @@ pub fn H5O__dtype_decode_helper(bytes: &[u8]) -> Result<DatatypeMessage> {
         }
         _ => {}
     }
-    DatatypeMessage::decode(bytes)
+    // Decode only the bytes the message occupies, so trailing padding
+    // doesn't end up in the properties (libhdf5 stops after the body).
+    let len = crate::format::messages::datatype::datatype_encoded_len(bytes)?;
+    let message = DatatypeMessage::decode(&bytes[..len])?;
+    validate_dtype_body(&message, 0)?;
+    Ok(message)
+}
+
+/// `H5R_OBJECT2`: first reference type with an encoding version.
+const H5R_OBJECT2: u8 = 2;
+/// `H5R_MAXTYPE`: one past the last valid reference type.
+const H5R_MAXTYPE: u8 = 5;
+/// `H5R_ENCODE_VERSION`.
+const H5R_ENCODE_VERSION: u8 = 1;
+/// Deepest datatype nesting accepted, matching the format reader.
+const MAX_DTYPE_NESTING: usize = 64;
+
+/// Structural checks `H5O__dtype_decode_helper` (H5Odtype.c) makes while
+/// decoding, applied recursively to a decoded message: float fields must
+/// not overlap, compound members must exist, have unique names and lie
+/// inside the compound, and enum/vlen/array types must have a base type.
+fn validate_dtype_body(message: &DatatypeMessage, depth: usize) -> Result<()> {
+    use crate::format::messages::datatype::DatatypeClass;
+    if depth > MAX_DTYPE_NESTING {
+        return Err(Error::InvalidFormat(
+            "datatype message nesting is too deep".into(),
+        ));
+    }
+    match message.class {
+        DatatypeClass::FloatingPoint => validate_float_fields(message),
+        DatatypeClass::Compound => {
+            let nmembers = usize::from(message.compound_nmembers().unwrap_or(0));
+            let mut names = std::collections::BTreeSet::new();
+            let mut count = 0usize;
+            for field in message.compound_fields_iter()? {
+                let field = field?;
+                count += 1;
+                if !names.insert(field.name.to_string()) {
+                    return Err(Error::InvalidFormat(format!(
+                        "duplicated compound field name '{}'",
+                        field.name
+                    )));
+                }
+                let end = field
+                    .byte_offset
+                    .checked_add(field.datatype.size as usize)
+                    .ok_or_else(|| Error::InvalidFormat("compound member end overflows".into()))?;
+                if end > message.size as usize {
+                    return Err(Error::InvalidFormat(
+                        "member type extends outside its parent compound type".into(),
+                    ));
+                }
+                validate_dtype_body(&field.datatype, depth + 1)?;
+            }
+            if count != nmembers {
+                return Err(Error::InvalidFormat(format!(
+                    "compound datatype declares {nmembers} members but has {count}"
+                )));
+            }
+            Ok(())
+        }
+        DatatypeClass::Enum => {
+            let base = message.enum_base()?;
+            for member in message.enum_members_iter()? {
+                member?;
+            }
+            validate_dtype_body(&base, depth + 1)
+        }
+        DatatypeClass::VarLen => {
+            let base = message.vlen_base()?.ok_or_else(|| {
+                Error::InvalidFormat("variable-length datatype has no base type".into())
+            })?;
+            validate_dtype_body(&base, depth + 1)
+        }
+        DatatypeClass::Array => validate_dtype_body(&message.array_base()?, depth + 1),
+        DatatypeClass::Complex => validate_dtype_body(&message.complex_base()?, depth + 1),
+        _ => Ok(()),
+    }
+}
+
+/// `H5_RANGE_OVERLAP` checks between the sign bit, exponent and mantissa.
+fn validate_float_fields(message: &DatatypeMessage) -> Result<()> {
+    let Some(fields) = message.float_fields() else {
+        return Ok(());
+    };
+    let span = |pos: u8, size: u8| (u32::from(pos), u32::from(pos) + u32::from(size).max(1) - 1);
+    let overlap = |a: (u32, u32), b: (u32, u32)| a.0 <= b.1 && b.0 <= a.1;
+    let sign = (
+        u32::from(fields.sign_position),
+        u32::from(fields.sign_position),
+    );
+    let exponent = span(fields.exponent_position, fields.exponent_size);
+    let mantissa = span(fields.mantissa_position, fields.mantissa_size);
+    if overlap(sign, exponent) {
+        return Err(Error::InvalidFormat(
+            "exponent and sign positions overlap".into(),
+        ));
+    }
+    if overlap(sign, mantissa) {
+        return Err(Error::InvalidFormat(
+            "mantissa and sign positions overlap".into(),
+        ));
+    }
+    if overlap(exponent, mantissa) {
+        return Err(Error::InvalidFormat(
+            "mantissa and exponent positions overlap".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decode an object from its on-disk representation.
@@ -9978,10 +10278,13 @@ mod tests {
             vec![1, 0, 0, 0, 9, 0, 0, 0]
         );
         assert!(H5O__mtime_new_encode(u64::from(u32::MAX) + 1).is_err());
-        assert_eq!(H5O__refcount_decode(&[7, 0, 0, 0, 0xaa]).unwrap(), 7);
+        assert_eq!(H5O__refcount_decode(&[0, 7, 0, 0, 0, 0xaa]).unwrap(), 7);
+        assert_eq!(H5O__refcount_decode(&[0, 3, 0, 0, 0]).unwrap(), 3);
+        assert!(H5O__refcount_decode(&[7, 1, 0, 0, 0]).is_err());
         let mut refcount_image = Vec::new();
         H5O__refcount_encode_into(7, &mut refcount_image);
-        assert_eq!(refcount_image, vec![7, 0, 0, 0]);
+        assert_eq!(refcount_image, vec![0, 7, 0, 0, 0]);
+        assert_eq!(H5O__refcount_size(7), 5);
         let mut header = ObjectHeaderState {
             refcount: 1,
             ..ObjectHeaderState::default()

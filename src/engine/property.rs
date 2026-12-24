@@ -177,8 +177,17 @@ pub fn H5P__create_prop(name: impl Into<String>, value: impl Into<Vec<u8>>) -> P
 
 /// Add a property record to a property class.
 #[allow(non_snake_case)]
+///
+/// A name that is already registered is refused, as in `H5P__register_real`
+/// (H5Pint.c: "property already exists").
 pub fn H5P__add_prop(class: &mut PropertyClass, prop: Property) -> Result<()> {
     class.ensure_open()?;
+    if class.properties.contains_key(&prop.name) {
+        return Err(Error::InvalidFormat(format!(
+            "property '{}' already exists",
+            prop.name
+        )));
+    }
     class.properties.insert(prop.name.clone(), prop);
     Ok(())
 }
@@ -223,6 +232,13 @@ pub fn H5P_insert(
 ) -> Result<()> {
     list.ensure_open()?;
     let prop = H5P__create_prop(name, value);
+    // H5P_insert (H5Pint.c) refuses a name the list already has.
+    if list.properties.contains_key(&prop.name) {
+        return Err(Error::InvalidFormat(format!(
+            "property '{}' already exists",
+            prop.name
+        )));
+    }
     list.properties.insert(prop.name.clone(), prop);
     Ok(())
 }
@@ -444,10 +460,41 @@ pub fn H5P__cmp_plist(left: &PropertyList, right: &PropertyList) -> bool {
     left.class_name == right.class_name && H5P__cmp_plist_cb(left, right)
 }
 
-/// Return true if a class matches or descends from the given ancestor name.
+/// Return true if a class matches the given ancestor name or names it as
+/// its direct parent. A class only records its parent's name; use
+/// [`H5P_class_isa_in`] to walk the whole chain.
 #[allow(non_snake_case)]
 pub fn H5P_class_isa(class: &PropertyClass, ancestor_name: &str) -> bool {
     class.name == ancestor_name || class.parent.as_deref() == Some(ancestor_name)
+}
+
+/// Return true if a class is `ancestor_name` or descends from it at any
+/// depth, as `H5P_class_isa` (H5Pint.c) walks `pclass->parent`. Parents are
+/// looked up by name in `classes`; a missing parent ends the chain and a
+/// cycle stops after `classes.len()` steps.
+#[allow(non_snake_case)]
+pub fn H5P_class_isa_in(
+    class: &PropertyClass,
+    ancestor_name: &str,
+    classes: &[&PropertyClass],
+) -> bool {
+    let mut current = class;
+    for _ in 0..=classes.len() {
+        if current.name == ancestor_name {
+            return true;
+        }
+        let Some(parent) = current.parent.as_deref() else {
+            return false;
+        };
+        if parent == ancestor_name {
+            return true;
+        }
+        match classes.iter().find(|candidate| candidate.name == parent) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Iteration callback that returns the names of properties on a class.
@@ -2703,6 +2750,29 @@ owned_property_get_wrapper!(H5P__lacc_elink_pref_get, H5P__lacc_elink_pref_get_r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_names_and_class_ancestry_follow_h5p() {
+        let mut class = H5Pcreate_class("c", None);
+        H5P__register(&mut class, "p", vec![1u8]).unwrap();
+        assert!(H5P__register(&mut class, "p", vec![2u8]).is_err());
+        assert_eq!(H5P__class_get_ref(&class, "p").unwrap(), &[1]);
+
+        let mut list = H5P__create(&class).unwrap();
+        assert!(H5P_insert(&mut list, "p", vec![9u8]).is_err());
+        assert_eq!(H5P_peek_ref(&list, "p").unwrap(), &[1]);
+        H5P_insert(&mut list, "q", vec![3u8]).unwrap();
+
+        let a = H5Pcreate_class("a", None);
+        let b = H5Pcreate_class("b", Some("a".into()));
+        let child = H5Pcreate_class("child", Some("b".into()));
+        assert!(H5P_class_isa_in(&child, "a", &[&a, &b]));
+        assert!(H5P_class_isa_in(&child, "b", &[&a, &b]));
+        assert!(!H5P_class_isa_in(&child, "z", &[&a, &b]));
+        let x = H5Pcreate_class("x", Some("y".into()));
+        let y = H5Pcreate_class("y", Some("x".into()));
+        assert!(!H5P_class_isa_in(&x, "z", &[&x, &y]));
+    }
 
     #[test]
     fn property_class_and_list_track_registered_values() {

@@ -479,13 +479,31 @@ pub fn H5PLget_loading_state_into(
 }
 
 #[allow(non_snake_case)]
-pub fn H5PLappend(registry: &mut PluginRegistry, path: impl Into<PathBuf>) {
-    H5PL__append_path(&mut registry.paths, path);
+/// Refuse an empty search path, as the public H5PL calls do (H5PL.c:
+/// "search_path cannot be the empty string").
+fn check_search_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::InvalidFormat(
+            "plugin search path cannot be the empty string".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[allow(non_snake_case)]
-pub fn H5PLprepend(registry: &mut PluginRegistry, path: impl Into<PathBuf>) {
+pub fn H5PLappend(registry: &mut PluginRegistry, path: impl Into<PathBuf>) -> Result<()> {
+    let path = path.into();
+    check_search_path(&path)?;
+    H5PL__append_path(&mut registry.paths, path);
+    Ok(())
+}
+
+#[allow(non_snake_case)]
+pub fn H5PLprepend(registry: &mut PluginRegistry, path: impl Into<PathBuf>) -> Result<()> {
+    let path = path.into();
+    check_search_path(&path)?;
     H5PL__prepend_path(&mut registry.paths, path);
+    Ok(())
 }
 
 #[allow(non_snake_case)]
@@ -494,16 +512,30 @@ pub fn H5PLreplace(
     index: usize,
     path: impl Into<PathBuf>,
 ) -> Result<()> {
+    let path = path.into();
+    check_search_path(&path)?;
     H5PL__replace_path(&mut registry.paths, index, path)
 }
 
+/// Insert a search path before `index`. As in `H5PLinsert` (H5PL.c), the
+/// index must name an existing path unless the table is empty; use
+/// [`H5PLappend`] to add at the end.
 #[allow(non_snake_case)]
 pub fn H5PLinsert(
     registry: &mut PluginRegistry,
     index: usize,
     path: impl Into<PathBuf>,
 ) -> Result<()> {
-    H5PL__insert_path(&mut registry.paths, index, path)
+    let path = path.into();
+    check_search_path(&path)?;
+    let num_paths = registry.paths.paths.len();
+    if num_paths != 0 && index >= num_paths {
+        return Err(Error::InvalidFormat(format!(
+            "plugin path index {index} out of range; can't be more than {}",
+            num_paths - 1
+        )));
+    }
+    H5PL__insert_path(&mut registry.paths, index.min(num_paths), path)
 }
 
 #[allow(non_snake_case)]
@@ -593,8 +625,8 @@ mod tests {
     #[test]
     fn plugin_path_table_mutates_order() {
         let mut registry = H5PL__init_package();
-        H5PLappend(&mut registry, "/b");
-        H5PLprepend(&mut registry, "/a");
+        H5PLappend(&mut registry, "/b").unwrap();
+        H5PLprepend(&mut registry, "/a").unwrap();
         H5PLinsert(&mut registry, 1, "/mid").unwrap();
         assert_eq!(H5PLget_loading_state(&registry), H5PL_ALL_PLUGIN);
         H5PLset_loading_state(&mut registry, H5PL_FILTER_PLUGIN);
@@ -688,8 +720,8 @@ mod tests {
     fn plugin_term_package_clears_cache_paths_and_open_counts() {
         let mut registry = H5PL__init_package();
         H5PL__add_plugin_ref(&mut registry.cache, "known");
-        H5PLappend(&mut registry, "/plugins/a");
-        H5PLappend(&mut registry, "/plugins/b");
+        H5PLappend(&mut registry, "/plugins/a").unwrap();
+        H5PLappend(&mut registry, "/plugins/b").unwrap();
 
         H5PL__open(&mut registry, "known").unwrap();
         H5PL_load_owned(&mut registry, "known".to_owned()).unwrap();
@@ -734,16 +766,21 @@ mod tests {
         );
 
         let mut registry = H5PL__init_package();
-        H5PLappend(&mut registry, "/plugins/a");
+        H5PLappend(&mut registry, "/plugins/a").unwrap();
         let original_paths: Vec<_> = H5PL__path_table_paths(&registry.paths)
             .map(Path::to_path_buf)
             .collect();
 
-        let err = H5PLinsert(&mut registry, 2, "/plugins/b").unwrap_err();
+        // H5PLinsert at idx == size is out of bounds in libhdf5 too.
+        let err = H5PLinsert(&mut registry, 1, "/plugins/b").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Invalid HDF5 format: plugin path index 2 out of range"
+            "Invalid HDF5 format: plugin path index 1 out of range; can't be more than 0"
         );
+        assert!(H5PLappend(&mut registry, "").is_err());
+        assert!(H5PLprepend(&mut registry, "").is_err());
+        assert!(H5PLinsert(&mut registry, 0, "").is_err());
+        assert!(H5PLreplace(&mut registry, 0, "").is_err());
         assert_eq!(
             H5PL__path_table_paths(&registry.paths)
                 .map(Path::to_path_buf)
@@ -809,7 +846,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let mut registry = H5PL__init_package();
-        H5PLappend(&mut registry, PathBuf::from(OsString::from_vec(vec![0xff])));
+        H5PLappend(&mut registry, PathBuf::from(OsString::from_vec(vec![0xff]))).unwrap();
 
         let mut stale_string = String::from("stale-string");
         let err = H5PLget_str_into(&registry, 0, &mut stale_string).unwrap_err();
@@ -890,7 +927,7 @@ mod tests {
         H5PL_iterate_with(&registry, |plugin| visited.push(plugin.to_owned()));
         assert_eq!(visited, vec!["known", "owned"]);
 
-        H5PLappend(&mut registry, "/tmp");
+        H5PLappend(&mut registry, "/tmp").unwrap();
         let mut iterated_paths = Vec::new();
         H5PL_iterate(&registry, |path| iterated_paths.push(path.to_path_buf()));
         assert_eq!(iterated_paths, vec![PathBuf::from("/tmp")]);
@@ -1017,7 +1054,7 @@ mod tests {
         H5PL_iterate_into(&registry, &mut names);
         assert_eq!(names, vec!["known"]);
 
-        H5PLappend(&mut registry, "/tmp");
+        H5PLappend(&mut registry, "/tmp").unwrap();
         assert_eq!(H5PLremove(&mut registry, 0).unwrap(), PathBuf::from("/tmp"));
     }
 }

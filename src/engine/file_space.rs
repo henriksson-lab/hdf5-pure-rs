@@ -307,7 +307,12 @@ impl FileSpaceManager {
         self.alloc_from_vfd(size, 1)
     }
 
+    /// Return a block to free space. An undefined address or a size of 0 is
+    /// a successful no-op, as in `H5MF_xfree` (H5MF.c).
     pub fn xfree(&mut self, ty: FileSpaceType, addr: u64, size: u64) -> Result<()> {
+        if addr == u64::MAX || size == 0 {
+            return Ok(());
+        }
         let class = Self::class_for_type(ty);
         self.add_sect(FreeSpaceSection::new(addr, size, class)?)
     }
@@ -459,6 +464,13 @@ impl FileSpaceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xfree_of_size_zero_or_undefined_address_succeeds() {
+        let mut manager = FileSpaceManager::new(300);
+        manager.xfree(FileSpaceType::RawData, 100, 0).unwrap();
+        manager.xfree(FileSpaceType::RawData, u64::MAX, 10).unwrap();
+    }
 
     #[test]
     fn try_extend_consumes_the_free_section() {

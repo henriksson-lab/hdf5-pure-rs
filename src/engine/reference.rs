@@ -165,6 +165,11 @@ impl Reference {
                     "reference region payload has invalid length".into(),
                 ));
             }
+            // A zero length is how an object reference (no region) is
+            // encoded, so it decodes back to no region.
+            if len == 0 {
+                return Ok(None);
+            }
             Ok(Some(&bytes[8..end]))
         }
     }
@@ -385,6 +390,15 @@ fn read_u64_le_at(data: &[u8], pos: usize, context: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::Reference;
+
+    #[test]
+    fn object_reference_round_trips_without_a_region() {
+        let obj = Reference::create_object(0x1234, None);
+        let mut buf = Vec::new();
+        obj.encode_into(&mut buf).unwrap();
+        let back = Reference::decode_ref(&buf).unwrap();
+        assert_eq!(back.region_slice(), None);
+    }
 
     #[test]
     fn reference_aliases_roundtrip() {
