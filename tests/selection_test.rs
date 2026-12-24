@@ -19,6 +19,7 @@ fn assert_hyperslab_blocks_eq_into(
         Selection::All => shape.len(),
         Selection::Hyperslab(dims) => dims.len(),
         Selection::Slice(slices) => slices.len(),
+        Selection::Spans(spans) => spans.rank(),
         Selection::Points(_) => unreachable!("point selection block count is None"),
     };
     starts.resize(block_count as usize * rank, 0);
