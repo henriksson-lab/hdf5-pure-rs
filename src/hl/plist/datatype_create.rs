@@ -9,13 +9,14 @@ impl DatatypeCreate {
     pub(crate) fn from_datatype(dtype: &crate::hl::datatype::Datatype) -> Self {
         let raw = dtype.raw_message_ref();
         let (low_pad, high_pad) = match raw.class {
+            // Bits 1 and 2 of the first class-bits byte for all three
+            // classes (H5O__dtype_decode_helper).
             crate::format::messages::datatype::DatatypeClass::FixedPoint
-            | crate::format::messages::datatype::DatatypeClass::BitField => {
-                (raw.class_bits[1] & 0x01, (raw.class_bits[1] >> 1) & 0x01)
-            }
-            crate::format::messages::datatype::DatatypeClass::FloatingPoint => {
-                (raw.class_bits[2] & 0x01, (raw.class_bits[2] >> 1) & 0x01)
-            }
+            | crate::format::messages::datatype::DatatypeClass::BitField
+            | crate::format::messages::datatype::DatatypeClass::FloatingPoint => (
+                (raw.class_bits[0] >> 1) & 0x01,
+                (raw.class_bits[0] >> 2) & 0x01,
+            ),
             _ => (0, 0),
         };
         Self { low_pad, high_pad }

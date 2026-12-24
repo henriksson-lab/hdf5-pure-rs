@@ -1951,15 +1951,11 @@ pub fn H5Tinsert(
         );
         dtype.message.properties.extend_from_slice(&[0; 28]);
     } else {
-        let mut max_offset = usize::try_from(dtype.message.size)
+        // H5VM_limit_enc_size(size): log2(size) / 8 + 1.
+        let size = usize::try_from(dtype.message.size)
             .map_err(|_| Error::InvalidFormat("compound datatype size exceeds usize".into()))?
-            .saturating_sub(1)
             .max(1);
-        let mut offset_size = 1usize;
-        while max_offset > 0xff {
-            max_offset >>= 8;
-            offset_size += 1;
-        }
+        let offset_size = size.ilog2() as usize / 8 + 1;
         for shift in 0..offset_size {
             dtype
                 .message

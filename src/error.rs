@@ -306,6 +306,24 @@ impl ErrorEventSet {
         completed
     }
 
+    /// H5ESwait for synchronous events: complete every pending event, drop
+    /// the ones that succeeded (failed ones stay as error records), and
+    /// return the number still in progress, which is always 0
+    /// (H5ES__wait, H5ESint.c).
+    pub fn wait_in_progress(&mut self) -> usize {
+        self.wait();
+        self.events.retain(|event| event.error.is_some());
+        self.events.iter().filter(|event| !event.completed).count()
+    }
+
+    /// H5EScancel for synchronous events: remove every event still in
+    /// progress (canceled events are not failures) and return the number
+    /// that could not be canceled, which is always 0 (H5ES__cancel).
+    pub fn cancel_in_progress(&mut self) -> usize {
+        self.events.retain(|event| event.completed);
+        0
+    }
+
     /// Cancel incomplete events and return the number canceled.
     pub fn cancel(&mut self) -> usize {
         let mut canceled = 0;

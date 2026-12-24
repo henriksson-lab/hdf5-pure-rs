@@ -414,16 +414,40 @@ pub fn H5_HAVE_PARALLEL() -> bool {
     false
 }
 
-/// Update a running checksum with additional bytes (placeholder CRC variant).
-pub fn H5__checksum_crc_update(seed: u32, bytes: &[u8]) -> u32 {
-    bytes
-        .iter()
-        .fold(seed, |acc, byte| acc.rotate_left(5) ^ u32::from(*byte))
+/// libhdf5's CRC polynomial, bit-reversed (H5checksum.c, H5_CRC_QUOTIENT).
+const H5_CRC_QUOTIENT: u32 = 0x04C1_1DB7;
+
+/// The byte table of H5__checksum_crc_make_table.
+fn h5_crc_table() -> &'static [u32; 256] {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (n, entry) in table.iter_mut().enumerate() {
+            let mut c = n as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    H5_CRC_QUOTIENT ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *entry = c;
+        }
+        table
+    })
 }
 
-/// Compute a CRC-style checksum over the given bytes.
+/// Update a running CRC with additional bytes (H5__checksum_crc_update).
+pub fn H5__checksum_crc_update(seed: u32, bytes: &[u8]) -> u32 {
+    let table = h5_crc_table();
+    bytes.iter().fold(seed, |crc, &byte| {
+        table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8)
+    })
+}
+
+/// libhdf5's generic CRC checksum (H5_checksum_crc).
 pub fn H5_checksum_crc(bytes: &[u8]) -> u32 {
-    H5__checksum_crc_update(0, bytes)
+    H5__checksum_crc_update(0xffff_ffff, bytes) ^ 0xffff_ffff
 }
 
 /// Create a use-count tracker initialized to 1.

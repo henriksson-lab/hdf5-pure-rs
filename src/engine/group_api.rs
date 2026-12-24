@@ -785,18 +785,19 @@ where
 #[allow(non_snake_case)]
 fn H5G__component_parts_into<'a>(path: &'a str, stack: &mut Vec<&'a str>) {
     stack.clear();
+    // Empty components (duplicate slashes) and "." are skipped as path
+    // traversal does (H5G__traverse_real); ".." is an ordinary link name
+    // in HDF5, not the parent group.
     for part in path.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
             other => stack.push(other),
         }
     }
 }
 
-/// Normalize a group path by collapsing `.`, `..`, and duplicate slashes.
+/// Normalize a group path: drop duplicate and trailing slashes
+/// (H5G_normalize) and `.` components. `..` is kept as a name.
 #[allow(non_snake_case)]
 pub fn H5G_normalize_into(path: &str, out: &mut String) {
     let absolute = path.starts_with('/');
@@ -853,15 +854,8 @@ pub fn H5G__build_fullpath_into(parent: &str, child: &str, out: &mut String) {
     let absolute = parent.is_empty() || parent.starts_with('/');
     let mut stack = Vec::new();
     H5G__component_parts_into(parent.trim_end_matches('/'), &mut stack);
-    for part in child.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            other => stack.push(other),
-        }
-    }
+    // ".." is an ordinary name (see H5G__component_parts_into).
+    stack.extend(child.split('/').filter(|part| !matches!(*part, "" | ".")));
 
     out.clear();
     if absolute {
@@ -1793,16 +1787,16 @@ mod tests {
     fn path_and_encoding_helpers_support_borrowed_or_caller_storage() {
         let mut components = Vec::new();
         H5G__component_visit("/alpha/./beta/../gamma", |part| components.push(part));
-        assert_eq!(components, vec!["alpha", "gamma"]);
+        assert_eq!(components, vec!["alpha", "beta", "..", "gamma"]);
         let mut common = String::new();
         H5G__common_path_into("/alpha/gamma/x", "/alpha/gamma/y", &mut common);
         assert_eq!(common, "/alpha/gamma");
 
         let mut full = String::from("stale");
         H5G__build_fullpath_into("/alpha/beta", "../gamma", &mut full);
-        assert_eq!(full, "/alpha/gamma");
+        assert_eq!(full, "/alpha/beta/../gamma");
         H5G__build_fullpath_into("/alpha/beta", "/delta/./epsilon/..", &mut full);
-        assert_eq!(full, "/delta");
+        assert_eq!(full, "/delta/epsilon/..");
 
         let entry = GroupEntry {
             name: "dense".into(),
@@ -1846,7 +1840,7 @@ mod tests {
         assert_eq!(text, "/alpha/beta");
 
         H5G__traverse_slink_into("alpha/../beta", &mut text);
-        assert_eq!(text, "beta");
+        assert_eq!(text, "alpha/../beta");
 
         H5G__traverse_special_into("/alpha//beta", &mut text);
         assert_eq!(text, "/alpha/beta");

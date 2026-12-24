@@ -1861,27 +1861,20 @@ fn datatype_array_encoded_len(data: &[u8], version: u8) -> Result<usize> {
 }
 
 /// Return the byte width used to encode a compound member's offset: 4 for
-/// pre-v3 messages, otherwise the minimum width that can represent
-/// `compound_size - 1`.
+/// pre-v3 messages, otherwise H5VM_limit_enc_size(compound size),
+/// `log2(size) / 8 + 1` (H5Odtype.c, H5VMprivate.h). This is sized for the
+/// compound size itself, not `size - 1`, so a 256-byte compound uses two
+/// bytes.
 fn compound_member_offset_size(version: u8, compound_size: usize) -> Result<usize> {
     if version < 3 {
         return Ok(4);
     }
-
-    let max_offset = compound_size.checked_sub(1).ok_or_else(|| {
-        Error::InvalidFormat("compound datatype member offset size underflow".into())
-    })?;
-    Ok(bytes_needed(max_offset.max(1)))
-}
-
-/// Number of bytes required to encode `value` (minimum 1).
-fn bytes_needed(mut value: usize) -> usize {
-    let mut bytes = 1;
-    while value > 0xff {
-        value >>= 8;
-        bytes += 1;
+    if compound_size == 0 {
+        return Err(Error::InvalidFormat(
+            "compound datatype member offset size underflow".into(),
+        ));
     }
-    bytes
+    Ok(compound_size.ilog2() as usize / 8 + 1)
 }
 
 /// Read a little-endian u32 at `data[pos..pos+4]` with a contextual error.

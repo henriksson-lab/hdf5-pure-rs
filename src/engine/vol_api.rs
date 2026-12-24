@@ -349,15 +349,19 @@ pub fn H5VLget_connector_by_value(registry: &VolRegistry, value: u64) -> Option<
 }
 
 #[allow(non_snake_case)]
-pub fn H5VLget_connector_id_by_name(registry: &VolRegistry, name: &str) -> Result<u64> {
-    H5VL__get_connector_by_name(registry, name)
+/// Return the connector's ID with a new reference the caller releases with
+/// H5VLclose (H5VL__get_connector_id_by_name, is_api = true).
+pub fn H5VLget_connector_id_by_name(registry: &mut VolRegistry, name: &str) -> Result<u64> {
+    let id = H5VL__get_connector_by_name(registry, name)
         .map(|connector| connector.id)
-        .ok_or_else(|| Error::InvalidFormat("VOL connector name is not registered".into()))
+        .ok_or_else(|| Error::InvalidFormat("VOL connector name is not registered".into()))?;
+    H5VL_conn_inc_rc(registry, id)?;
+    Ok(id)
 }
 
 #[allow(non_snake_case)]
 pub fn H5VLget_connector_id_by_name_into(
-    registry: &VolRegistry,
+    registry: &mut VolRegistry,
     name: &str,
     connector_id: &mut u64,
 ) -> Result<()> {
@@ -366,15 +370,19 @@ pub fn H5VLget_connector_id_by_name_into(
 }
 
 #[allow(non_snake_case)]
-pub fn H5VLget_connector_id_by_value(registry: &VolRegistry, value: u64) -> Result<u64> {
-    H5VL__get_connector_by_value(registry, value)
+/// Return the connector's ID with a new reference the caller releases with
+/// H5VLclose (H5VL__get_connector_id, is_api = true).
+pub fn H5VLget_connector_id_by_value(registry: &mut VolRegistry, value: u64) -> Result<u64> {
+    let id = H5VL__get_connector_by_value(registry, value)
         .map(|connector| connector.id)
-        .ok_or_else(|| Error::InvalidFormat("VOL connector value is not registered".into()))
+        .ok_or_else(|| Error::InvalidFormat("VOL connector value is not registered".into()))?;
+    H5VL_conn_inc_rc(registry, id)?;
+    Ok(id)
 }
 
 #[allow(non_snake_case)]
 pub fn H5VLget_connector_id_by_value_into(
-    registry: &VolRegistry,
+    registry: &mut VolRegistry,
     value: u64,
     connector_id: &mut u64,
 ) -> Result<()> {
@@ -969,32 +977,35 @@ mod tests {
             connector
         ));
         assert_eq!(
-            H5VLget_connector_id_by_name(&registry, "audit_vol").unwrap(),
+            H5VLget_connector_id_by_name(&mut registry, "audit_vol").unwrap(),
             id
         );
-        assert_eq!(H5VLget_connector_id_by_value(&registry, 42).unwrap(), id);
+        assert_eq!(
+            H5VLget_connector_id_by_value(&mut registry, 42).unwrap(),
+            id
+        );
         let mut connector_id = u64::MAX;
-        H5VLget_connector_id_by_name_into(&registry, "audit_vol", &mut connector_id).unwrap();
+        H5VLget_connector_id_by_name_into(&mut registry, "audit_vol", &mut connector_id).unwrap();
         assert_eq!(connector_id, id);
         connector_id = 0;
-        H5VLget_connector_id_by_value_into(&registry, 42, &mut connector_id).unwrap();
+        H5VLget_connector_id_by_value_into(&mut registry, 42, &mut connector_id).unwrap();
         assert_eq!(connector_id, id);
         assert!(matches!(
-            H5VLget_connector_id_by_name(&registry, "missing"),
+            H5VLget_connector_id_by_name(&mut registry, "missing"),
             Err(Error::InvalidFormat(_))
         ));
         assert!(matches!(
-            H5VLget_connector_id_by_value(&registry, u64::MAX),
+            H5VLget_connector_id_by_value(&mut registry, u64::MAX),
             Err(Error::InvalidFormat(_))
         ));
         connector_id = 1234;
         assert!(matches!(
-            H5VLget_connector_id_by_name_into(&registry, "missing", &mut connector_id),
+            H5VLget_connector_id_by_name_into(&mut registry, "missing", &mut connector_id),
             Err(Error::InvalidFormat(_))
         ));
         assert_eq!(connector_id, 1234);
         assert!(matches!(
-            H5VLget_connector_id_by_value_into(&registry, u64::MAX, &mut connector_id),
+            H5VLget_connector_id_by_value_into(&mut registry, u64::MAX, &mut connector_id),
             Err(Error::InvalidFormat(_))
         ));
         assert_eq!(connector_id, 1234);
@@ -1279,5 +1290,9 @@ pub fn H5VL__native_register(registry: &mut VolRegistry) -> u64 {
 
 #[allow(non_snake_case)]
 pub fn H5VL__native_unregister(registry: &mut VolRegistry) {
-    H5VL__conn_free(registry, 0);
+    // Registration picks a fresh ID for the native connector; find it by
+    // name.
+    if let Some(&id) = registry.by_name.get("native") {
+        H5VL__conn_free(registry, id);
+    }
 }

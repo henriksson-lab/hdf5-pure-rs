@@ -156,7 +156,7 @@ pub fn H5ESwait(
         return Err(unsupported_event_set("H5ESwait finite timeout"));
     }
 
-    *num_in_progress = event_set.wait();
+    *num_in_progress = event_set.wait_in_progress();
     *err_occurred = event_set.get_err_status();
     Ok(())
 }
@@ -167,7 +167,7 @@ pub fn H5EScancel(
     num_not_canceled: &mut usize,
     err_occurred: &mut bool,
 ) -> Result<()> {
-    *num_not_canceled = event_set.cancel();
+    *num_not_canceled = event_set.cancel_in_progress();
     *err_occurred = event_set.get_err_status();
     Ok(())
 }
@@ -379,7 +379,7 @@ mod tests {
             &mut err_occurred,
         )
         .unwrap();
-        assert_eq!(num_in_progress, 2);
+        assert_eq!(num_in_progress, 0);
         assert!(err_occurred);
 
         let mut num_not_canceled = usize::MAX;
@@ -408,7 +408,7 @@ mod tests {
             &mut err_occurred,
         )
         .unwrap();
-        assert_eq!(num_in_progress, 1);
+        assert_eq!(num_in_progress, 0);
         assert!(err_occurred);
 
         let mut num_not_canceled = 99;
@@ -416,6 +416,30 @@ mod tests {
         H5EScancel(&mut set, &mut num_not_canceled, &mut err_occurred).unwrap();
         assert_eq!(num_not_canceled, 0);
         assert!(err_occurred);
+    }
+
+    #[test]
+    fn h5es_wait_drops_finished_events_and_cancel_is_not_a_failure() {
+        let mut set = H5EScreate();
+        H5ESinsert_request(&mut set, "read");
+        H5ESinsert_request(&mut set, "write");
+        let (mut num_not_canceled, mut err_occurred) = (99, true);
+        H5EScancel(&mut set, &mut num_not_canceled, &mut err_occurred).unwrap();
+        assert_eq!((num_not_canceled, err_occurred), (0, false));
+        assert_eq!(H5ESget_err_count(&set), 0);
+        assert_eq!(H5ESget_count(&set), 0);
+
+        H5ESinsert_request(&mut set, "flush");
+        let mut num_in_progress = 99;
+        H5ESwait(
+            &mut set,
+            H5ES_WAIT_FOREVER,
+            &mut num_in_progress,
+            &mut err_occurred,
+        )
+        .unwrap();
+        assert_eq!((num_in_progress, err_occurred), (0, false));
+        assert_eq!(H5ESget_count(&set), 0);
     }
 
     #[test]
@@ -441,7 +465,7 @@ mod tests {
             &mut err_occurred,
         )
         .unwrap();
-        assert_eq!(num_in_progress, 1);
+        assert_eq!(num_in_progress, 0);
         assert!(!err_occurred);
     }
 

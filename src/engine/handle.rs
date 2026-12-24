@@ -307,17 +307,16 @@ impl HandleRegistry {
 
     /// Visit the data associated with a handle, downcasted to the expected type.
     ///
-    /// This avoids cloning the stored `Arc`. The callback runs while the
-    /// registry read lock is held, so it must not call methods that need to
-    /// mutate the same registry.
+    /// The callback runs after the registry lock is released (on a clone
+    /// of the stored `Arc`), so it may use the registry, including reads
+    /// that would deadlock behind a waiting writer if the lock were held.
     pub fn with<T, R, F>(&self, id: Hid, callback: F) -> Option<R>
     where
         T: Send + Sync + 'static,
         F: FnOnce(&T) -> R,
     {
-        let entries = self.entries.read();
-        let data = entries.get(&id)?.data.downcast_ref::<T>()?;
-        Some(callback(data))
+        let data = Arc::clone(&self.entries.read().get(&id)?.data);
+        Some(callback(data.downcast_ref::<T>()?))
     }
 
     /// Remove an id and return whether it existed.
@@ -431,19 +430,20 @@ impl HandleRegistry {
         self.get_type_ref(handle_type)
     }
 
-    /// Visit ids of a type while holding the registry read lock.
-    ///
-    /// This avoids allocating a snapshot of ids. The callback must not call
-    /// methods that need to mutate the same registry.
+    /// Visit ids of a type. The ids are snapshotted and the registry lock
+    /// released before the callback runs, so the callback may use the
+    /// registry.
     pub fn visit_ids_for_type<F>(&self, handle_type: HandleType, mut callback: F)
     where
         F: FnMut(Hid),
     {
-        let entries = self.entries.read();
-        entries
+        let ids: Vec<Hid> = self
+            .entries
+            .read()
             .iter()
             .filter_map(|(&id, entry)| (entry.handle_type == handle_type).then_some(id))
-            .for_each(&mut callback);
+            .collect();
+        ids.into_iter().for_each(&mut callback);
     }
 
     /// Append ids of a type into a caller-provided buffer.
@@ -456,9 +456,15 @@ impl HandleRegistry {
     where
         F: FnMut(Hid) -> bool,
     {
-        self.entries.read().iter().find_map(|(&id, entry)| {
-            (entry.handle_type == handle_type && predicate(id)).then_some(id)
-        })
+        // The predicate runs without the registry lock held (see
+        // `visit_ids_for_type`).
+        let ids: Vec<Hid> = self
+            .entries
+            .read()
+            .iter()
+            .filter_map(|(&id, entry)| (entry.handle_type == handle_type).then_some(id))
+            .collect();
+        ids.into_iter().find(|&id| predicate(id))
     }
 
     /// Internal search callback adapter.

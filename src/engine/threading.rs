@@ -137,7 +137,14 @@ impl TsMutex {
     pub fn api_unlock(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.owner == Some(thread::current().id()) && state.api_depth > 1 {
+            if state.owner != Some(thread::current().id()) {
+                // Leave the owner's depth alone; mutex_unlock reports the
+                // misuse without changing any state.
+                drop(state);
+                self.mutex_unlock();
+                return;
+            }
+            if state.api_depth > 1 {
                 state.api_depth -= 1;
                 return;
             }
