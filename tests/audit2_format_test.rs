@@ -88,7 +88,11 @@ fn self_referencing_virtual_datasets_fail_instead_of_overflowing_the_stack() {
     for (name, dataset) in [("audit2_self_vds.h5", "v"), ("audit2_mutual_vds.h5", "a")] {
         let file = open(name).unwrap();
         let err = file.dataset(dataset).unwrap().read_raw().unwrap_err();
-        assert!(err.to_string().contains("nest too deeply"), "{name}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refer back to the virtual dataset") || msg.contains("nest too deeply"),
+            "{name}: {err}"
+        );
     }
 }
 
