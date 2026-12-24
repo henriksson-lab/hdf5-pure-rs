@@ -1168,6 +1168,15 @@ fn decode_internal_node_image_into<R: Read + Seek>(
         &[6, record_bytes_len, child_bytes, 4],
         "v2 B-tree internal image length",
     )?;
+    // The node is read whole, so a size taken from corrupt header fields
+    // must fit in the file before it is allocated (libhdf5 reads the node
+    // through the metadata cache, which fails on a short file).
+    reader.ensure_range_in_file(
+        addr,
+        u64::try_from(compact_image_len)
+            .map_err(|_| Error::InvalidFormat("v2 B-tree internal image length overflow".into()))?,
+        "v2 B-tree internal node",
+    )?;
     let mut node_image = vec![0; compact_image_len];
     reader.seek(addr).map_err(|err| {
         Error::InvalidFormat(format!(
@@ -1532,6 +1541,13 @@ fn visit_leaf_records_with_buffer<R: Read + Seek>(
         .ok_or_else(|| Error::InvalidFormat("v2 B-tree leaf record bytes overflow".into()))?;
     let compact_image_len =
         checked_usize_sum(&[6, record_bytes, 4], "v2 B-tree leaf image length")?;
+    // See the internal-node read: check the size against the file first.
+    reader.ensure_range_in_file(
+        addr,
+        u64::try_from(compact_image_len)
+            .map_err(|_| Error::InvalidFormat("v2 B-tree leaf image length overflow".into()))?,
+        "v2 B-tree leaf",
+    )?;
     let mut node_image = vec![0; compact_image_len];
     reader.seek(addr).map_err(|err| {
         Error::InvalidFormat(format!("failed to seek to v2 B-tree leaf {addr}: {err}"))

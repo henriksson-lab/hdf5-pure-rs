@@ -79,6 +79,8 @@ with open(sys.argv[1], 'r+b') as raw:
             .unwrap();
         assert_eq!(file.group("/").unwrap().addr(), root_addr);
         assert_eq!(&fs::read(&path).unwrap()[..512], &[b'G'; 512]);
+        // libhdf5 refuses to open a file this process holds write-locked.
+        drop(file);
 
         h5py(
             &path,

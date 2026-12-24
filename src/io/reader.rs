@@ -18,6 +18,9 @@ pub struct HdfReader<R: Read + Seek> {
     base_addr: u64,
     superblock_extension: Option<u64>,
     pub(crate) shared_message_indexes: Option<Vec<SharedMessageIndex>>,
+    /// Set when the owning file was closed with `H5F_CLOSE_STRONG`; every
+    /// later access fails, as objects of a strongly closed file do.
+    closed: bool,
     /// The file is opened for writing (H5F_ACC_RDWR); libhdf5 applies
     /// extra checks then.
     write_intent: bool,
@@ -37,6 +40,7 @@ impl<R: Read + Seek> HdfReader<R> {
             base_addr: 0,
             superblock_extension: None,
             shared_message_indexes: None,
+            closed: false,
             write_intent: false,
             cache_image: None,
         }
@@ -64,6 +68,18 @@ impl<R: Read + Seek> HdfReader<R> {
         self.inner.read_exact(buf)?;
         if let Some(overlay) = &self.cache_image {
             overlay.apply(addr, buf);
+        }
+        Ok(())
+    }
+
+    /// Mark the underlying file as closed: later reads and seeks fail.
+    pub(crate) fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.closed {
+            return Err(Error::Other("file has been closed".into()));
         }
         Ok(())
     }
@@ -122,6 +138,7 @@ impl<R: Read + Seek> HdfReader<R> {
 
     /// Get the current logical HDF5 position in the stream.
     pub fn position(&mut self) -> Result<u64> {
+        self.ensure_open()?;
         let physical = self.inner.stream_position()?;
         physical.checked_sub(self.base_addr).ok_or_else(|| {
             Error::InvalidFormat("physical stream position is before HDF5 base address".into())
@@ -130,11 +147,13 @@ impl<R: Read + Seek> HdfReader<R> {
 
     /// Get the current physical byte position in the underlying stream.
     pub fn position_physical(&mut self) -> Result<u64> {
+        self.ensure_open()?;
         Ok(self.inner.stream_position()?)
     }
 
     /// Get the logical HDF5 stream length while preserving the current position.
     pub fn len(&mut self) -> Result<u64> {
+        self.ensure_open()?;
         let pos = self.inner.stream_position()?;
         let len = self.inner.seek(SeekFrom::End(0))?;
         self.inner.seek(SeekFrom::Start(pos))?;
@@ -172,6 +191,7 @@ impl<R: Read + Seek> HdfReader<R> {
 
     /// Get the physical stream length while preserving the current position.
     pub fn len_physical(&mut self) -> Result<u64> {
+        self.ensure_open()?;
         let pos = self.inner.stream_position()?;
         let len = self.inner.seek(SeekFrom::End(0))?;
         self.inner.seek(SeekFrom::Start(pos))?;
@@ -180,6 +200,7 @@ impl<R: Read + Seek> HdfReader<R> {
 
     /// Seek to a logical HDF5 address.
     pub fn seek(&mut self, pos: u64) -> Result<u64> {
+        self.ensure_open()?;
         let physical = self
             .base_addr
             .checked_add(pos)
@@ -190,17 +211,20 @@ impl<R: Read + Seek> HdfReader<R> {
 
     /// Seek to a physical byte offset in the underlying stream.
     pub fn seek_physical(&mut self, pos: u64) -> Result<u64> {
+        self.ensure_open()?;
         Ok(self.inner.seek(SeekFrom::Start(pos))?)
     }
 
     /// Seek relative to current position.
     pub fn seek_relative(&mut self, offset: i64) -> Result<u64> {
+        self.ensure_open()?;
         self.inner.seek(SeekFrom::Current(offset))?;
         self.position()
     }
 
     /// Read bytes into a provided buffer.
     pub fn read_bytes_into(&mut self, buf: &mut [u8]) -> Result<()> {
+        self.ensure_open()?;
         let mut scratch = vec![0; buf.len()];
         self.fill(&mut scratch)?;
         buf.copy_from_slice(&scratch);
@@ -294,6 +318,7 @@ impl<R: Read + Seek> HdfReader<R> {
 
     /// Skip `n` bytes.
     pub fn skip(&mut self, n: u64) -> Result<()> {
+        self.ensure_open()?;
         let delta = i64::try_from(n)
             .map_err(|_| Error::InvalidFormat("skip distance exceeds i64::MAX".into()))?;
         self.inner.seek(SeekFrom::Current(delta))?;

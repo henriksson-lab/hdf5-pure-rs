@@ -1632,10 +1632,15 @@ fn visit_encoded_attributes(
         let header = ObjectHeader::read_at(&mut guard.reader, addr)?;
         (header, guard.superblock.sizeof_addr)
     };
+    let mut sequence = 0u64;
     for msg in &header.messages {
         if msg.msg_type == MSG_ATTRIBUTE {
             let raw = compact_attribute_payload(&mut inner.lock().reader, msg)?;
-            visitor(&raw, msg.creation_index.map(u64::from))?;
+            visitor(
+                &raw,
+                compact_attribute_creation_order(&header, msg, sequence),
+            )?;
+            sequence += 1;
         }
     }
 
@@ -1706,12 +1711,35 @@ fn dense_attribute_payload<R: Read + Seek>(
     }
 }
 
+/// H5O_MAX_CRT_ORDER_IDX: the creation index of an attribute whose header
+/// doesn't track creation order (H5A__get_info reports it as not valid).
+const MAX_CRT_ORDER_IDX: u64 = 0xffff;
+
+/// Creation order of a compact attribute, as H5A__get_info reports it. A
+/// v1 header, or one that doesn't track creation order, numbers attributes
+/// by their position among the header's attribute messages
+/// (H5O__attr_open_by_name_cb, H5A__compact_build_table_cb).
+fn compact_attribute_creation_order(
+    header: &ObjectHeader,
+    msg: &object_header::RawMessage,
+    sequence: u64,
+) -> Option<u64> {
+    if header.version == 1 || header.flags & object_header::HDR_ATTR_CRT_ORDER_TRACKED == 0 {
+        return Some(sequence);
+    }
+    msg.creation_index
+        .map(u64::from)
+        .filter(|&order| order != MAX_CRT_ORDER_IDX)
+}
+
 /// Extract the 4-byte creation-order index that follows the heap ID and
-/// flags byte in a dense-attribute name-index v2 B-tree record.
+/// flags byte in a dense-attribute name-index v2 B-tree record. The
+/// "untracked" value H5O_MAX_CRT_ORDER_IDX is reported as not valid.
 fn dense_attribute_record_creation_order(record: &[u8], heap_id_len: usize) -> Option<u64> {
     let start = heap_id_len.checked_add(1)?;
     let bytes = checked_window(record, start, 4, "dense attribute creation order").ok()?;
     Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+        .filter(|&order| order != MAX_CRT_ORDER_IDX)
 }
 
 fn dense_attribute_record_name_hash(record: &[u8], heap_id_len: usize) -> Option<u32> {
@@ -1889,7 +1917,7 @@ pub(crate) fn collect_attributes_by_creation_order(
     Ok(attrs)
 }
 
-/// Append attributes sorted by tracked creation order.
+/// Append attributes sorted by creation order (H5_INDEX_CRT_ORDER).
 pub(crate) fn collect_attributes_by_creation_order_into(
     inner: &Arc<Mutex<FileInner<BufReader<fs::File>>>>,
     addr: u64,
@@ -1897,15 +1925,9 @@ pub(crate) fn collect_attributes_by_creation_order_into(
 ) -> Result<()> {
     let start = out.len();
     collect_attributes_into(inner, addr, out)?;
-    if out[start..]
-        .iter()
-        .any(|attr| attr.creation_order.is_none())
-    {
-        out.truncate(start);
-        return Err(Error::Unsupported(
-            "object does not track attribute creation order".into(),
-        ));
-    }
+    // libhdf5 iterates by creation order even when it isn't tracked:
+    // compact attributes then carry their header position, and dense ones
+    // the H5O_MAX_CRT_ORDER_IDX sentinel, which sorts last.
     out[start..].sort_by_key(|attr| attr.creation_order.unwrap_or(u64::MAX));
     Ok(())
 }
@@ -1983,15 +2005,18 @@ pub(crate) fn get_attr(
     let sizeof_addr = guard.superblock.sizeof_addr;
     let oh = ObjectHeader::read_at(&mut guard.reader, addr)?;
 
+    let mut sequence = 0u64;
     for msg in &oh.messages {
         if msg.msg_type == object_header::MSG_ATTRIBUTE {
+            let this_sequence = sequence;
+            sequence += 1;
             let Ok(raw) = compact_attribute_payload(&mut guard.reader, msg) else {
                 continue;
             };
             match attribute_message_name(&raw) {
                 Ok(attr_name) if attr_name == name => {
                     let attr_msg = decode_attribute_in_file(&mut guard.reader, &raw)?;
-                    let creation_order = msg.creation_index.map(u64::from);
+                    let creation_order = compact_attribute_creation_order(&oh, msg, this_sequence);
                     drop(guard);
                     return Ok(Attribute::from_message(attr_msg, creation_order, inner));
                 }

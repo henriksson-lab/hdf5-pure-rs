@@ -148,9 +148,19 @@ pub(crate) struct ObjectHeaderMessageLocation {
 struct MessageLocationCollector {
     tracked_type: Option<u16>,
     locations: Vec<ObjectHeaderMessageLocation>,
+    /// Sum of all chunk sizes (prefix and checksums included), as
+    /// `H5O_hdr_info_t::space.total` reports it.
+    space_total: u64,
 }
 
 impl MessageLocationCollector {
+    fn record_chunk_ranges(&mut self, chunk_ranges: &chunk::ChunkRanges) {
+        self.space_total = chunk_ranges
+            .iter()
+            .map(|(start, end)| end.saturating_sub(*start))
+            .fold(0u64, u64::saturating_add);
+    }
+
     fn record(
         &mut self,
         msg_type: u16,
@@ -237,6 +247,17 @@ impl ObjectHeader {
         }))
     }
 
+    /// Read an object header and return it with its total on-disk size
+    /// (all chunks), mirroring `H5O_get_hdr_info`'s `space.total`.
+    pub(crate) fn read_with_space_total<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+    ) -> Result<(Self, u64)> {
+        let mut collector = MessageLocationCollector::default();
+        let header = Self::read_at_inner(reader, addr, &mut collector)?;
+        Ok((header, collector.space_total))
+    }
+
     pub(crate) fn read_with_message_locations<R: Read + Seek>(
         reader: &mut HdfReader<R>,
         addr: u64,
@@ -245,6 +266,7 @@ impl ObjectHeader {
         let mut collector = MessageLocationCollector {
             tracked_type: Some(msg_type),
             locations: Vec::new(),
+            space_total: 0,
         };
         let header = Self::read_at_inner(reader, addr, &mut collector)?;
         Ok((header, collector.locations))

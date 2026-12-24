@@ -1,4 +1,7 @@
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
 
 /// Ordered key/value container mirroring the externally visible H5SL API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,9 +31,19 @@ impl<K: Ord + Clone, V> SkipList<K, V> {
         (key, value)
     }
 
-    /// Insert a node into a list, replacing any existing value for the key.
-    pub fn insert_common(&mut self, key: K, value: V) -> Option<V> {
-        self.items.insert(key, value)
+    /// Insert a node into a list. A key that is already present is
+    /// refused and the list is unchanged, as in `H5SL_INSERT` (H5SL.c:
+    /// "can't insert duplicate key").
+    pub fn insert_common(&mut self, key: K, value: V) -> Result<()> {
+        match self.items.entry(key) {
+            Entry::Occupied(_) => Err(Error::InvalidFormat(
+                "can't insert duplicate key into skip list".into(),
+            )),
+            Entry::Vacant(slot) => {
+                slot.insert(value);
+                Ok(())
+            }
+        }
     }
 
     /// Common close hook. The pure Rust list is consumed.
@@ -47,12 +60,12 @@ impl<K: Ord + Clone, V> SkipList<K, V> {
     }
 
     /// Insert a key/value pair.
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: K, value: V) -> Result<()> {
         self.insert_common(key, value)
     }
 
     /// Add a key/value pair.
-    pub fn add(&mut self, key: K, value: V) -> Option<V> {
+    pub fn add(&mut self, key: K, value: V) -> Result<()> {
         self.insert_common(key, value)
     }
 
@@ -138,7 +151,7 @@ pub fn H5SL__insert_common<K: Ord + Clone, V>(
     list: &mut SkipList<K, V>,
     key: K,
     value: V,
-) -> Option<V> {
+) -> Result<()> {
     list.insert_common(key, value)
 }
 
@@ -158,12 +171,12 @@ pub fn H5SL_count<K: Ord + Clone, V>(list: &SkipList<K, V>) -> usize {
 }
 
 #[allow(non_snake_case)]
-pub fn H5SL_insert<K: Ord + Clone, V>(list: &mut SkipList<K, V>, key: K, value: V) -> Option<V> {
+pub fn H5SL_insert<K: Ord + Clone, V>(list: &mut SkipList<K, V>, key: K, value: V) -> Result<()> {
     list.insert(key, value)
 }
 
 #[allow(non_snake_case)]
-pub fn H5SL_add<K: Ord + Clone, V>(list: &mut SkipList<K, V>, key: K, value: V) -> Option<V> {
+pub fn H5SL_add<K: Ord + Clone, V>(list: &mut SkipList<K, V>, key: K, value: V) -> Result<()> {
     list.add(key, value)
 }
 
@@ -237,9 +250,11 @@ mod tests {
         assert_eq!(SkipList::new_node(3, "c"), (3, "c"));
 
         let mut list = SkipList::create();
-        assert_eq!(list.insert(2, "b"), None);
-        assert_eq!(list.add(1, "a"), None);
-        assert_eq!(list.insert_common(3, "c"), None);
+        list.insert(2, "b").unwrap();
+        list.add(1, "a").unwrap();
+        list.insert_common(3, "c").unwrap();
+        assert!(list.insert(2, "x").is_err());
+        assert!(list.add(1, "x").is_err());
         assert_eq!(list.count(), 3);
         assert_eq!(list.item(&2), Some(&"b"));
         assert_eq!(list.next(Some(&1)), Some((&2, &"b")));
@@ -266,9 +281,9 @@ mod tests {
         assert_eq!(H5SL__new_node(3, "c"), (3, "c"));
 
         let mut list = H5SL_create();
-        assert_eq!(H5SL_insert(&mut list, 2, "b"), None);
-        assert_eq!(H5SL_add(&mut list, 1, "a"), None);
-        assert_eq!(H5SL__insert_common(&mut list, 3, "c"), None);
+        H5SL_insert(&mut list, 2, "b").unwrap();
+        H5SL_add(&mut list, 1, "a").unwrap();
+        H5SL__insert_common(&mut list, 3, "c").unwrap();
         assert_eq!(H5SL_count(&list), 3);
         assert_eq!(H5SL_item(&list, &2), Some(&"b"));
         assert_eq!(H5SL_next(&list, Some(&1)), Some((&2, &"b")));

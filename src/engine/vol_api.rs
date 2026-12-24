@@ -163,7 +163,16 @@ pub fn H5VL_register_using_existing_id(
     name: &str,
     value: u64,
 ) -> u64 {
-    H5VL__register_connector_by_value(registry, id, name, value)
+    H5VL_conn_register(
+        registry,
+        VolConnector {
+            id,
+            name: name.to_string(),
+            value,
+            refcount: 1,
+            cap_flags: 0,
+        },
+    )
 }
 
 #[allow(non_snake_case)]
@@ -304,6 +313,17 @@ pub fn H5VL__register_connector_by_value(
     name: &str,
     value: u64,
 ) -> u64 {
+    // A connector already registered with this value is shared: bump its
+    // count and return its ID (H5VLint.c `H5VL__register_connector_by_value`
+    // looks up by value, not name).
+    if let Some(existing) = registry
+        .connectors
+        .values_mut()
+        .find(|connector| connector.value == value)
+    {
+        existing.refcount = existing.refcount.saturating_add(1);
+        return existing.id;
+    }
     let connector = VolConnector {
         id,
         name: name.to_string(),
@@ -927,6 +947,16 @@ pub fn H5VL_pass_through_str_to_info(name: &str) -> VolConnector {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_by_value_shares_an_existing_value() {
+        let mut reg = H5VL__init_package();
+        let a = H5VLregister_connector_by_value(&mut reg, 0, "conn_a", 777);
+        let b = H5VLregister_connector_by_value(&mut reg, 0, "conn_b", 777);
+        assert_eq!(a, b);
+        assert_eq!(reg.connectors[&a].refcount, 2);
+        assert_eq!(reg.connectors[&a].name, "conn_a");
+    }
 
     #[test]
     fn connector_registry_shares_names_and_never_clobbers_ids() {

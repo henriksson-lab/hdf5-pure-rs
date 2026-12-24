@@ -41,7 +41,7 @@ fn assert_i32_dataset_values(dataset: &Dataset, expected: &[i32]) -> Result<()> 
 #[test]
 fn test_link_access_defaults() {
     let access = LinkAccess::new();
-    assert_eq!(access.nlinks(), 40);
+    assert_eq!(access.nlinks(), 16); // H5L_NUM_LINKS
     assert_eq!(access.elink_prefix(), None);
     assert_eq!(access.elink_fapl().driver(), "sec2");
     assert_eq!(access.elink_acc_flags(), 0);

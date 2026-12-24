@@ -161,10 +161,10 @@ fn impl_struct(
             let field_names: Vec<String> = fields
                 .iter()
                 .map(|f| {
-                    find_hdf5_rename(&f.attrs)
-                        .unwrap_or_else(|| f.ident.as_ref().unwrap().to_string())
+                    Ok(find_hdf5_rename(&f.attrs)?
+                        .unwrap_or_else(|| f.ident.as_ref().unwrap().to_string()))
                 })
-                .collect();
+                .collect::<syn::Result<_>>()?;
             let field_idents: Vec<_> = fields.iter().map(|f| f.ident.clone().unwrap()).collect();
             let field_types: Vec<_> = fields.iter().map(|f| &f.ty).collect();
             let field_idents_for_padding = field_idents.clone();
@@ -326,8 +326,8 @@ fn impl_struct(
             let field_names: Vec<String> = fields
                 .iter()
                 .enumerate()
-                .map(|(n, (_, f))| find_hdf5_rename(&f.attrs).unwrap_or_else(|| n.to_string()))
-                .collect();
+                .map(|(n, (_, f))| Ok(find_hdf5_rename(&f.attrs)?.unwrap_or_else(|| n.to_string())))
+                .collect::<syn::Result<_>>()?;
             let field_indices: Vec<Index> = fields.iter().map(|(i, _)| Index::from(*i)).collect();
             let field_types: Vec<_> = fields.iter().map(|(_, f)| &f.ty).collect();
             let field_indices_for_padding = field_indices.clone();
@@ -451,8 +451,8 @@ fn impl_enum(ty: &Ident, data: &syn::DataEnum, attrs: &[Attribute]) -> syn::Resu
 
     let names: Vec<String> = variants
         .iter()
-        .map(|v| find_hdf5_rename(&v.attrs).unwrap_or_else(|| v.ident.to_string()))
-        .collect();
+        .map(|v| Ok(find_hdf5_rename(&v.attrs)?.unwrap_or_else(|| v.ident.to_string())))
+        .collect::<syn::Result<_>>()?;
     let values: Vec<&Expr> = variants
         .iter()
         .map(|v| &v.discriminant.as_ref().unwrap().1)
@@ -557,14 +557,26 @@ fn find_repr(attrs: &[Attribute], expected: &[&str]) -> Option<Ident> {
     repr
 }
 
-fn find_hdf5_rename(attrs: &[Attribute]) -> Option<String> {
-    let mut rename = None;
-    let attr = attrs.iter().find(|a| a.path().is_ident("hdf5"))?;
+/// Read `#[hdf5(rename = "...")]`. An empty name is a compile error, as
+/// libhdf5 refuses empty compound member names (`H5Tinsert`, "no member
+/// name") and enum member names (`H5Tenum_insert`, "no name specified").
+fn find_hdf5_rename(attrs: &[Attribute]) -> syn::Result<Option<String>> {
+    let mut rename: Option<LitStr> = None;
+    let Some(attr) = attrs.iter().find(|a| a.path().is_ident("hdf5")) else {
+        return Ok(None);
+    };
     let _ = attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("rename") && rename.is_none() {
-            rename = Some(meta.value()?.parse::<LitStr>()?.value());
+            rename = Some(meta.value()?.parse::<LitStr>()?);
         }
         Ok(())
     });
-    rename
+    match rename {
+        Some(lit) if lit.value().is_empty() => Err(syn::Error::new_spanned(
+            lit,
+            "HDF5 member names must not be empty",
+        )),
+        Some(lit) => Ok(Some(lit.value())),
+        None => Ok(None),
+    }
 }

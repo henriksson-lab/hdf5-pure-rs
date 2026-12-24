@@ -105,7 +105,9 @@ for address_size, length_size, modern in formats:
             );
             assert_eq!(extendible.read::<u8>().unwrap(), [0, 1, 2, 3, 4, 5]);
         }
-        drop(file);
+        // Open datasets keep the file open (read-only); libhdf5 refuses a
+        // read-write open of a file that is open read-only.
+        drop((plain, bounded, maximum, file));
         {
             let mut file = MutableFile::open_rw(&path).unwrap();
             file.resize_dataset("resize", &[5])

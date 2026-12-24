@@ -276,9 +276,13 @@ pub fn H5_init_library() {
 }
 
 /// Terminate the HDF5 library and release all resources.
+///
+/// The terminating flag is only set while termination runs; libhdf5 clears
+/// `H5_TERM_GLOBAL` once it finishes (H5.c `H5_term_library`).
 pub fn H5_term_library() {
     LIBRARY_TERMINATING.store(true, AtomicOrdering::SeqCst);
     LIBRARY_OPEN.store(false, AtomicOrdering::SeqCst);
+    LIBRARY_TERMINATING.store(false, AtomicOrdering::SeqCst);
 }
 
 /// Disable the library's `atexit` handler; no-op in pure-Rust mode.
@@ -293,14 +297,27 @@ pub fn H5get_free_list_sizes(lists: &FreeListManager) -> FreeListStats {
 }
 
 /// Set per-kind free-list entry limits.
+///
+/// Byte limits as in libhdf5's `H5set_free_list_limits` (H5.c): global and
+/// per-list limits for regular, array and block lists; -1 means no limit,
+/// and factory lists use the block limits.
 pub fn H5set_free_list_limits(
     lists: &mut FreeListManager,
-    regular: usize,
-    block: usize,
-    array: usize,
-    factory: usize,
+    reg_global_lim: i32,
+    reg_list_lim: i32,
+    arr_global_lim: i32,
+    arr_list_lim: i32,
+    blk_global_lim: i32,
+    blk_list_lim: i32,
 ) {
-    lists.set_free_list_limits(regular, block, array, factory);
+    lists.set_free_list_limits(
+        i64::from(reg_global_lim),
+        i64::from(reg_list_lim),
+        i64::from(arr_global_lim),
+        i64::from(arr_list_lim),
+        i64::from(blk_global_lim),
+        i64::from(blk_list_lim),
+    );
 }
 
 /// Echo the requested debug-print mask back to the caller.
@@ -313,9 +330,14 @@ pub fn H5__mpi_delete_cb() -> Result<()> {
     Err(unsupported_support("H5__mpi_delete_cb"))
 }
 
-/// Return the HDF5 library version as `(major, minor, release)`.
+/// Version of libhdf5 this crate tracks (`H5_VERS_MAJOR`, `H5_VERS_MINOR`,
+/// `H5_VERS_RELEASE` in H5public.h of the synced develop tree).
+pub const H5_VERS: (u32, u32, u32) = (2, 4, 0);
+
+/// Return the HDF5 library version as `(major, minor, release)`: the
+/// libhdf5 version this crate mirrors.
 pub fn H5get_libversion() -> (u32, u32, u32) {
-    (0, 1, 0)
+    H5_VERS
 }
 
 /// Return the HDF5 library version through libhdf5-style out parameters.
@@ -1094,10 +1116,12 @@ mod tests {
         assert_eq!(stats.block_bytes, 12);
         assert_eq!(stats.array_bytes, 16);
 
-        H5set_free_list_limits(&mut lists, usize::MAX, 1, 0, usize::MAX);
+        H5set_free_list_limits(&mut lists, -1, -1, 0, -1, 12, 8);
         let stats = H5get_free_list_sizes(&lists);
-        assert_eq!(stats.block_bytes, 4);
+        assert_eq!(stats.block_bytes, 0);
         assert_eq!(stats.array_bytes, 0);
+        lists.blk_free(vec![0; 8]);
+        assert_eq!(H5get_free_list_sizes(&lists).block_bytes, 8);
     }
 
     #[test]
@@ -1138,8 +1162,11 @@ mod tests {
         assert!(!is_terminating);
 
         H5close();
+        // Termination has finished, so the library is no longer terminating.
         H5is_library_terminating_into(&mut is_terminating);
-        assert!(is_terminating);
+        assert!(!is_terminating);
+        assert_eq!(H5get_libversion(), (2, 4, 0));
+        assert!(H5check_version(2, 4, 0));
     }
 
     #[test]

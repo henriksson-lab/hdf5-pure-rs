@@ -81,6 +81,8 @@ with open(sys.argv[1], 'r+b') as raw:
         file.rename_group_link("/first", "item", &grown).unwrap();
         assert_eq!(file.group("first").unwrap().addr(), parent_addr);
         assert_eq!(file.group("second").unwrap().addr(), parent_addr);
+        // libhdf5 refuses to open a file this process holds write-locked.
+        drop(file);
         h5py(
             &path,
             width,
@@ -98,6 +100,7 @@ with h5py.File(sys.argv[1]) as file:
         assert group[grown][:].tolist() == [20, 22]
 "#,
         );
+        let mut file = MutableFile::open_rw(&path).unwrap();
         file.rename_group_link("/second", &grown, "ok").unwrap();
         file.create_root_hard_link("extra", solo_addr).unwrap();
         file.create_root_hard_link("extra_two", solo_addr).unwrap();
@@ -105,6 +108,8 @@ with h5py.File(sys.argv[1]) as file:
         assert_eq!(file.dataset("extra_two").unwrap().addr(), solo_addr);
         file.unlink_group_link("/", "extra").unwrap();
         assert_eq!(&fs::read(&path).unwrap()[..512], &[b'M'; 512]);
+        // libhdf5 refuses to open a file this process holds write-locked.
+        drop(file);
         h5py(
             &path,
             width,

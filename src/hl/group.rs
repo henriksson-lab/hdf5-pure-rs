@@ -311,20 +311,21 @@ fn create_root_compat_dataset<T: H5Type>(
         dtype,
         data,
     };
-    let path = {
+    let (path, access) = {
         let guard = inner.lock();
         if guard.intent != FileIntent::ReadWrite {
             return Err(Error::Unsupported(format!(
                 "hdf5-metno compatibility dataset creation requires a read-write File for group '{parent_name}'"
             )));
         }
-        guard.path.clone().ok_or_else(|| {
+        let path = guard.path.clone().ok_or_else(|| {
             Error::Unsupported(
                 "hdf5-metno compatibility dataset creation requires a file path".into(),
             )
-        })?
+        })?;
+        (path, guard.access_plist.clone())
     };
-    let mut file = MutableFile::open_rw(path)?;
+    let mut file = MutableFile::open_rw_with_access(path, &access)?;
     file.create_compact_contiguous_dataset(parent_name, &spec, None)?;
     refresh_shared_reader(inner, parent_name, name)
 }
@@ -355,17 +356,22 @@ fn refresh_shared_reader(
     reader.set_write_intent(true);
     let superblock = Superblock::read(&mut reader)?;
     let root_addr = superblock.root_addr;
-    *inner.lock() = FileInner {
-        reader,
-        superblock,
-        path: Some(path),
-        origins,
-        intent: FileIntent::ReadWrite,
-        access_plist,
-        dset_no_attrs_hint,
-        open_objects,
-        next_object_id,
-    };
+    {
+        let mut guard = inner.lock();
+        let open_guard = guard.open_guard.take();
+        *guard = FileInner {
+            reader,
+            superblock,
+            path: Some(path),
+            origins,
+            intent: FileIntent::ReadWrite,
+            access_plist,
+            dset_no_attrs_hint,
+            open_objects,
+            next_object_id,
+            open_guard,
+        };
+    }
     Group::open(inner.clone(), "/", root_addr)?
         .open_dataset(&group_child_path(parent_name, dataset_name))
 }
@@ -520,6 +526,7 @@ impl Group {
         let guard = self.inner.lock();
         let intent = guard.intent;
         let path = guard.path.clone();
+        let access = guard.access_plist.clone();
         drop(guard);
 
         if intent != FileIntent::ReadWrite {
@@ -533,7 +540,7 @@ impl Group {
                 "hdf5-metno compatibility group mutation requires a file path".into(),
             )
         })?;
-        MutableFile::open_rw(path)
+        MutableFile::open_rw_with_access(path, &access)
     }
 
     fn refresh_shared_reader_from_path(&self) -> Result<()> {
@@ -557,7 +564,9 @@ impl Group {
         let mut reader = HdfReader::new(BufReader::new(read_file));
         reader.set_write_intent(true);
         let superblock = Superblock::read(&mut reader)?;
-        *self.inner.lock() = FileInner {
+        let mut guard = self.inner.lock();
+        let open_guard = guard.open_guard.take();
+        *guard = FileInner {
             reader,
             superblock,
             path: Some(path),
@@ -567,6 +576,7 @@ impl Group {
             dset_no_attrs_hint,
             open_objects,
             next_object_id,
+            open_guard,
         };
         Ok(())
     }
@@ -1246,8 +1256,13 @@ impl Group {
         Ok(len)
     }
 
-    pub fn create_plist(&self) -> crate::hl::plist::object_create::ObjectCreate {
-        crate::hl::plist::object_create::ObjectCreate::default()
+    /// Return the group creation properties stored in the group's object
+    /// header (`H5Gget_create_plist`).
+    pub fn create_plist(&self) -> Result<crate::hl::plist::object_create::ObjectCreate> {
+        let mut guard = self.inner.lock();
+        let oh = ObjectHeader::read_at(&mut guard.reader, self.addr)?;
+        let sizeof_addr = guard.superblock.sizeof_addr;
+        crate::hl::plist::object_create::ObjectCreate::from_group_header(&oh, sizeof_addr)
     }
 
     pub fn info(&self) -> Result<GroupInfo> {

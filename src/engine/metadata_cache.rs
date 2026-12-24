@@ -91,7 +91,12 @@ pub struct MetadataCache {
     write_done_callback: Option<String>,
     auto_resize_config: MetadataCacheResizeConfig,
     logs: Vec<String>,
+    logging_enabled: bool,
 }
+
+/// Most per-entry event records kept while logging is enabled; older
+/// records are dropped first so the log stays bounded.
+const MAX_LOG_EVENT_RECORDS: usize = 4096;
 
 impl MetadataCache {
     /// Initialize an empty metadata cache.
@@ -105,6 +110,7 @@ impl MetadataCache {
         self.candidate_list.clear();
         self.clean_list.clear();
         self.logs.clear();
+        self.logging_enabled = false;
         self.cache_image_pending = false;
         self.serialization_in_progress = false;
     }
@@ -398,7 +404,21 @@ impl MetadataCache {
     }
 
     /// Expunge an entry (mark deleted and remove).
+    ///
+    /// Protected and pinned entries are refused (`H5C_expunge_entry`,
+    /// H5Centry.c: "Target entry is protected" / "Target entry is pinned").
     pub fn expunge_entry(&mut self, addr: u64) -> Result<MetadataCacheEntry> {
+        let entry = self.require_entry(addr)?;
+        if entry.protected {
+            return Err(Error::InvalidFormat(format!(
+                "metadata cache entry {addr:#x} is protected"
+            )));
+        }
+        if entry.pinned {
+            return Err(Error::InvalidFormat(format!(
+                "metadata cache entry {addr:#x} is pinned"
+            )));
+        }
         let entry = self.remove_entry(addr)?;
         self.log_deleted_entry(addr);
         Ok(entry)
@@ -507,8 +527,21 @@ impl MetadataCache {
     }
 
     /// Create a flush dependency between parent and child.
+    ///
+    /// As in `H5C_create_flush_dependency` (H5Centry.c) an entry can't depend
+    /// on itself and the parent must be pinned or protected.
     pub fn create_flush_dependency(&mut self, parent: u64, child: u64) -> Result<()> {
-        self.require_entry(parent)?;
+        if parent == child {
+            return Err(Error::InvalidFormat(
+                "metadata cache entry can't be its own flush dependency parent".into(),
+            ));
+        }
+        let parent_entry = self.require_entry(parent)?;
+        if !parent_entry.pinned && !parent_entry.protected {
+            return Err(Error::InvalidFormat(
+                "parent entry isn't pinned or protected".into(),
+            ));
+        }
         self.require_entry(child)?;
         self.require_entry_mut(parent)?.children.insert(child);
         self.require_entry_mut(child)?.parents.insert(parent);
@@ -519,6 +552,12 @@ impl MetadataCache {
     pub fn protect(&mut self, addr: u64) -> Result<&[u8]> {
         let pending = self.cache_image_pending;
         let entry = self.require_entry_mut(addr)?;
+        // H5C_protect: "Target already protected & not read only".
+        if entry.protected {
+            return Err(Error::InvalidFormat(format!(
+                "metadata cache entry {addr:#x} is already protected"
+            )));
+        }
         entry.protected = true;
         if pending {
             entry.serialized = true;
@@ -528,8 +567,24 @@ impl MetadataCache {
     }
 
     /// Resize the in-core image of an entry.
+    ///
+    /// A size of 0 is refused (`H5C_resize_entry`: "New size is
+    /// non-positive") and growth that can't be allocated fails instead of
+    /// aborting.
     pub fn resize_entry(&mut self, addr: u64, new_size: usize) -> Result<()> {
+        if new_size == 0 {
+            return Err(Error::InvalidFormat(
+                "metadata cache entry size must be positive".into(),
+            ));
+        }
         let entry = self.require_entry_mut(addr)?;
+        if let Some(extra) = new_size.checked_sub(entry.image.len()) {
+            entry.image.try_reserve_exact(extra).map_err(|err| {
+                Error::InvalidFormat(format!(
+                    "metadata cache entry resize allocation failed: {err}"
+                ))
+            })?;
+        }
         entry.image.resize(new_size, 0);
         entry.dirty = true;
         Ok(())
@@ -553,6 +608,12 @@ impl MetadataCache {
     /// Release a previously protected entry.
     pub fn unprotect(&mut self, addr: u64, dirtied: bool) -> Result<()> {
         let entry = self.require_entry_mut(addr)?;
+        // H5C_unprotect: "Entry already unprotected".
+        if !entry.protected {
+            return Err(Error::InvalidFormat(format!(
+                "metadata cache entry {addr:#x} is not protected"
+            )));
+        }
         entry.protected = false;
         if dirtied {
             entry.dirty = true;
@@ -668,8 +729,14 @@ impl MetadataCache {
     }
 
     /// Create a proxy entry used to chain flush dependencies.
+    ///
+    /// Proxy entries are inserted pinned (`H5AC_proxy_entry_add_child`
+    /// inserts with `H5AC__PIN_ENTRY_FLAG`), so they can act as flush
+    /// dependency parents.
     pub fn proxy_entry_create(&mut self, addr: u64, image: Vec<u8>) -> Result<()> {
-        self.insert_entry(MetadataCacheEntry::new(addr, "proxy", image))
+        let mut entry = MetadataCacheEntry::new(addr, "proxy", image);
+        entry.pinned = true;
+        self.insert_entry(entry)
     }
 
     /// Add a parent dependency to a proxy entry.
@@ -805,10 +872,43 @@ impl MetadataCache {
             .copied()
     }
 
-    /// Append an arbitrary event record to the cache log.
+    /// Append an event record to the cache log.
+    ///
+    /// Like libhdf5's cache logging, events are only recorded while logging
+    /// is enabled (`H5C_start_logging`), and at most
+    /// [`MAX_LOG_EVENT_RECORDS`] of them are kept.
     fn log_event(&mut self, kind: &str, addr: u64) {
+        if !self.logging_enabled {
+            return;
+        }
+        let events = self.logs.iter().filter(|r| is_event_record(r)).count();
+        if events >= MAX_LOG_EVENT_RECORDS {
+            let mut to_drop = events + 1 - MAX_LOG_EVENT_RECORDS / 2;
+            self.logs.retain(|record| {
+                if to_drop > 0 && is_event_record(record) {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.logs.push(format!("{kind}:{addr:#x}"));
     }
+}
+
+/// Whether a log record is a per-entry event written by `log_event`.
+fn is_event_record(record: &str) -> bool {
+    [
+        "deleted:",
+        "dirtied:",
+        "cleaned:",
+        "flushed:",
+        "inserted:",
+        "moved:",
+    ]
+    .iter()
+    .any(|prefix| record.starts_with(prefix))
 }
 
 /// Create a fresh metadata cache.
@@ -2705,12 +2805,14 @@ pub fn H5C_log_tear_down(cache: &mut MetadataCache) {
 /// Internal cache helper: start logging.
 #[allow(non_snake_case)]
 pub fn H5C_start_logging(cache: &mut MetadataCache) {
+    cache.logging_enabled = true;
     cache.logs.push("logging:true".into());
 }
 
 /// Internal cache helper: stop logging.
 #[allow(non_snake_case)]
 pub fn H5C_stop_logging(cache: &mut MetadataCache) {
+    cache.logging_enabled = false;
     cache.logs.push("logging:false".into());
 }
 
@@ -2866,6 +2968,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protect_pin_and_flush_dependency_rules_follow_h5c() {
+        let mut cache = MetadataCache::init();
+        for addr in [0x10, 0x20] {
+            cache
+                .insert_entry(MetadataCacheEntry::new(addr, "ohdr", vec![0; 4]))
+                .unwrap();
+        }
+        cache.protect(0x10).unwrap();
+        assert!(cache.protect(0x10).is_err());
+        assert!(cache.expunge_entry(0x10).is_err());
+        assert!(cache.unprotect(0x20, false).is_err());
+        assert!(cache.create_flush_dependency(0x10, 0x10).is_err());
+        // Parent 0x20 is neither pinned nor protected.
+        assert!(cache.create_flush_dependency(0x20, 0x10).is_err());
+        cache.create_flush_dependency(0x10, 0x20).unwrap();
+        cache.destroy_flush_dependency(0x10, 0x20).unwrap();
+        cache.unprotect(0x10, true).unwrap();
+        assert!(cache.resize_entry(0x10, 0).is_err());
+        assert!(cache.resize_entry(0x10, usize::MAX).is_err());
+        cache.resize_entry(0x10, 8).unwrap();
+        cache.expunge_entry(0x10).unwrap();
+    }
+
+    #[test]
+    fn event_log_is_opt_in_and_bounded() {
+        let mut cache = MetadataCache::init();
+        cache
+            .insert_entry(MetadataCacheEntry::new(0x10, "ohdr", vec![0; 4]))
+            .unwrap();
+        for _ in 0..1000 {
+            cache.mark_entry_dirty(0x10).unwrap();
+            cache.mark_entry_clean(0x10).unwrap();
+        }
+        assert_eq!(cache.stats().log_records, 0);
+        H5C_start_logging(&mut cache);
+        for _ in 0..10_000 {
+            cache.mark_entry_dirty(0x10).unwrap();
+            cache.mark_entry_clean(0x10).unwrap();
+        }
+        assert!(cache.stats().log_records <= MAX_LOG_EVENT_RECORDS + 1);
+        assert!(H5C_get_logging_status(&cache));
+    }
+
+    #[test]
     fn cache_tracks_dirty_flush_and_candidates() {
         let mut cache = MetadataCache::init();
         cache
@@ -2915,6 +3061,9 @@ mod tests {
         cache
             .insert_entry(MetadataCacheEntry::new(3, "child", vec![3]))
             .unwrap();
+        // The parent's owner holds it protected (H5Centry.c: a flush
+        // dependency parent must be pinned or protected).
+        cache.protect(1).unwrap();
         cache.proxy_entry_add_parent(2, 1).unwrap();
         cache.proxy_entry_add_child(2, 3).unwrap();
         assert!(cache.flush_dependency_exists(1, 2));

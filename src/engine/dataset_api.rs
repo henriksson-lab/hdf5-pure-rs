@@ -835,6 +835,11 @@ pub fn H5D__compact_readvv_into(
 }
 
 /// Dataset operation: compact writevv.
+///
+/// Compact storage has the fixed size it was constructed with (the
+/// layout message's raw data); a write past its end is refused rather
+/// than growing the buffer, as `H5D__compact_writevv` only copies within
+/// `storage.u.compact.buf`.
 #[allow(non_snake_case)]
 pub fn H5D__compact_writevv(
     storage: &mut CompactStorage,
@@ -844,10 +849,11 @@ pub fn H5D__compact_writevv(
     let end = offset
         .checked_add(data.len())
         .ok_or_else(|| Error::InvalidFormat("compact write overflow".into()))?;
-    if storage.data.len() < end {
-        storage.data.resize(end, 0);
-    }
-    storage.data[offset..end].copy_from_slice(data);
+    let dst = storage
+        .data
+        .get_mut(offset..end)
+        .ok_or_else(|| Error::InvalidFormat("compact write out of bounds".into()))?;
+    dst.copy_from_slice(data);
     storage.space_allocated = true;
     storage.dirty = true;
     Ok(())
@@ -3667,6 +3673,18 @@ pub fn H5D__contig_writevv_cb(data: &[u8]) -> usize {
     data.len()
 }
 
+/// Grow the in-memory contiguous image to `end` bytes, failing instead of
+/// aborting when the allocation can't be made.
+fn grow_contiguous_image(data: &mut Vec<u8>, end: usize) -> Result<()> {
+    if data.len() < end {
+        data.try_reserve(end - data.len()).map_err(|err| {
+            Error::InvalidFormat(format!("contiguous write allocation failed: {err}"))
+        })?;
+        data.resize(end, 0);
+    }
+    Ok(())
+}
+
 /// Dataset operation: contig writevv.
 #[allow(non_snake_case)]
 #[deprecated(note = "use H5D__contig_writevv_slices to write borrowed spans")]
@@ -3678,9 +3696,7 @@ pub fn H5D__contig_writevv(
         let end = offset
             .checked_add(data.len())
             .ok_or_else(|| Error::InvalidFormat("contiguous write overflow".into()))?;
-        if storage.data.len() < end {
-            storage.data.resize(end, 0);
-        }
+        grow_contiguous_image(&mut storage.data, end)?;
         storage.data[*offset..end].copy_from_slice(data);
     }
     storage.allocated = true;
@@ -3697,9 +3713,7 @@ pub fn H5D__contig_writevv_slices(
         let end = offset
             .checked_add(data.len())
             .ok_or_else(|| Error::InvalidFormat("contiguous write overflow".into()))?;
-        if storage.data.len() < end {
-            storage.data.resize(end, 0);
-        }
+        grow_contiguous_image(&mut storage.data, end)?;
         storage.data[*offset..end].copy_from_slice(data);
     }
     storage.allocated = true;
@@ -4663,6 +4677,9 @@ mod tests {
         H5D__compact_readvv_into(&storage, 0, &mut data).unwrap();
         assert_eq!(&data, b"abXY");
         assert!(storage.dirty);
+        assert!(H5D__compact_writevv(&mut storage, 3, b"XY").is_err());
+        assert!(H5D__compact_writevv(&mut storage, usize::MAX - 1, b"XY").is_err());
+        assert_eq!(storage.data, b"abXY");
         H5D__compact_flush(&mut storage);
         assert!(!storage.dirty);
     }
@@ -5304,6 +5321,10 @@ mod tests {
         let mut storage = H5D__contig_construct(Vec::new());
         H5D__contig_writevv_slices(&mut storage, &[(1, b"ab".as_slice())]).unwrap();
         assert_eq!(storage.data, vec![0, b'a', b'b']);
+        assert!(
+            H5D__contig_writevv_slices(&mut storage, &[(usize::MAX / 2, b"ab".as_slice())])
+                .is_err()
+        );
 
         let mut datasets = vec![
             H5D__create_api_common(None, vec![1]),

@@ -116,6 +116,8 @@ pub(crate) struct FileInner<R: Read + Seek> {
     pub dset_no_attrs_hint: bool,
     pub open_objects: HashMap<u64, OpenObjectKind>,
     pub next_object_id: u64,
+    /// Registration in the process-wide open-file table (holds the file lock).
+    pub open_guard: Option<crate::hl::file_lock::OpenFileGuard>,
 }
 
 impl<R: Read + Seek> FileInner<R> {
@@ -238,22 +240,25 @@ impl FileBuilder {
         self.fapl.ensure_runtime_supported_driver()?;
         let path = filename.as_ref();
         let file = match mode {
-            OpenMode::Read => File::open(path)?,
+            OpenMode::Read => {
+                File::open_with_access(path, FileIntent::ReadOnly, self.fapl.clone())?
+            }
             OpenMode::ReadSWMR => Err(Error::Unsupported(
                 "hdf5-metno compatibility: SWMR File open is not supported".into(),
             ))?,
-            OpenMode::ReadWrite => File::open_rw(path)?,
+            OpenMode::ReadWrite => {
+                File::open_with_access(path, FileIntent::ReadWrite, self.fapl.clone())?
+            }
             OpenMode::Create => self.create_with_fcpl(path, false)?,
             OpenMode::CreateExcl => self.create_with_fcpl(path, true)?,
             OpenMode::Append => {
                 if path.exists() {
-                    File::open_rw(path)?
+                    File::open_with_access(path, FileIntent::ReadWrite, self.fapl.clone())?
                 } else {
                     self.create_with_fcpl(path, false)?
                 }
             }
         };
-        file.set_access_plist(self.fapl.clone());
         Ok(file)
     }
 
@@ -273,6 +278,7 @@ impl FileBuilder {
                 self.fcpl.file_space_page_size(),
                 self.fcpl.shared_mesg_indexes(),
                 self.fcpl.shared_mesg_phase_change(),
+                &self.fapl,
             )?
         } else {
             crate::hl::writable_file::WritableFile::create_with_options_and_shared_messages(
@@ -287,10 +293,11 @@ impl FileBuilder {
                 self.fcpl.file_space_page_size(),
                 self.fcpl.shared_mesg_indexes(),
                 self.fcpl.shared_mesg_phase_change(),
+                &self.fapl,
             )?
         };
         let _ = writable.close()?;
-        File::open_rw(path)
+        File::open_with_access(path, FileIntent::ReadWrite, self.fapl.clone())
     }
 
     /// Sets current file access property list to a given one.
@@ -429,7 +436,20 @@ impl File {
     }
 
     fn open_with_intent<P: AsRef<Path>>(path: P, intent: FileIntent) -> Result<Self> {
-        let path_ref = path.as_ref();
+        Self::open_with_access(
+            path.as_ref(),
+            intent,
+            crate::hl::plist::file_access::FileAccess::default(),
+        )
+    }
+
+    /// Open with an explicit file-access property list. The FAPL governs
+    /// file locking (`H5Pset_file_locking`) and is stored on the handle.
+    pub(crate) fn open_with_access(
+        path_ref: &Path,
+        intent: FileIntent,
+        access_plist: crate::hl::plist::file_access::FileAccess,
+    ) -> Result<Self> {
         let f = match intent {
             FileIntent::ReadOnly => fs::File::open(path_ref),
             FileIntent::ReadWrite => fs::OpenOptions::new().read(true).write(true).open(path_ref),
@@ -440,6 +460,17 @@ impl File {
                 format!("failed to open {}: {e}", path_ref.display()),
             ))
         })?;
+
+        let request = match intent {
+            FileIntent::ReadOnly => crate::hl::file_lock::OpenRequest::ReadOnly,
+            FileIntent::ReadWrite => crate::hl::file_lock::OpenRequest::ReadWrite,
+        };
+        let open_guard = crate::hl::file_lock::register_open(
+            &f,
+            path_ref,
+            request,
+            crate::hl::file_lock::LockPolicy::resolve(&access_plist),
+        )?;
 
         let buf = BufReader::new(f);
         let mut reader = HdfReader::new(buf);
@@ -453,10 +484,11 @@ impl File {
             path: Some(path_ref.to_path_buf()),
             origins: FileOrigins::for_open_path(path_ref),
             intent,
-            access_plist: crate::hl::plist::file_access::FileAccess::default(),
+            access_plist,
             dset_no_attrs_hint: false,
             open_objects: HashMap::new(),
             next_object_id: 1,
+            open_guard: Some(open_guard),
         }));
 
         let object_id = register_open_object(&inner, OpenObjectKind::File);
@@ -527,12 +559,16 @@ impl File {
         &self.superblock
     }
 
-    /// Return the current on-disk file size in bytes.
+    /// Return the current file size in bytes, userblock included.
     ///
-    /// This mirrors the useful read-side subset of HDF5's `H5Fget_filesize`
-    /// without exposing the broader file-driver API surface.
+    /// Mirrors `H5Fget_filesize` (H5VLnative_file.c): the larger of the
+    /// end of file and the end of allocated space, plus the base address.
+    /// The superblock's stored end-of-file address already includes the
+    /// base address (`H5F__super_read` sets EOA = stored EOF - base), so
+    /// both sides compare as absolute offsets.
     pub fn file_size(&self) -> Result<u64> {
-        self.inner.lock().reader.len()
+        let physical_len = self.inner.lock().reader.len_physical()?;
+        Ok(physical_len.max(self.superblock.eof_addr))
     }
 
     /// Returns the file size in bytes, or 0 if it cannot be read.
@@ -570,11 +606,45 @@ impl File {
         Ok(())
     }
 
-    /// Closes the file handle.
+    /// Closes the file handle, honouring the FAPL close degree
+    /// (`H5Pset_fclose_degree`, H5Fint.c `H5F_try_close`):
+    ///
+    /// * `Weak`: the file stays open until its last group, dataset or
+    ///   attribute is dropped.
+    /// * `Semi`: fails while groups, datasets or attributes of the file are
+    ///   still open. As this method consumes the handle, the handle is
+    ///   dropped either way (with weak semantics after a failure).
+    /// * `Strong`: the file is closed at once; remaining objects of the file
+    ///   fail every later file access, and the file lock is released.
     ///
     /// Part of the hdf5-metno compatibility layer and should not be removed.
     pub fn close(self) -> Result<()> {
-        Ok(())
+        use crate::hl::plist::file_access::FileCloseDegree;
+
+        let mut guard = self.inner.lock();
+        match guard.access_plist.fclose_degree() {
+            FileCloseDegree::Weak => Ok(()),
+            FileCloseDegree::Semi => {
+                let open = guard
+                    .open_objects
+                    .values()
+                    .filter(|kind| **kind != OpenObjectKind::File)
+                    .count();
+                if open > 0 {
+                    return Err(Error::Other(format!(
+                        "can't close file, there are objects still open ({open})"
+                    )));
+                }
+                Ok(())
+            }
+            FileCloseDegree::Strong => {
+                guard.reader.mark_closed();
+                if let Some(mut open_guard) = guard.open_guard.take() {
+                    open_guard.release();
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Mark this file as ready for opening as SWMR.
@@ -662,14 +732,60 @@ impl File {
         0
     }
 
+    /// Size of the superblock extension object header (all chunks), or 0
+    /// without one, as `H5F__super_size` (H5Fsuper.c) reports it.
+    fn superblock_extension_size(&self) -> Result<u64> {
+        if self.superblock.ext_addr == crate::io::reader::UNDEF_ADDR {
+            return Ok(0);
+        }
+        let mut guard = self.inner.lock();
+        let (_, total) = object_header::ObjectHeader::read_with_space_total(
+            &mut guard.reader,
+            self.superblock.ext_addr,
+        )?;
+        Ok(total)
+    }
+
+    /// SOHM master table size and index storage size, following
+    /// `H5SM_ih_size` (H5SM.c): `H5SM_TABLE_SIZE` for the header, and
+    /// `H5SM_LIST_SIZE(list_max)` for each list index. Storage of v2 B-tree
+    /// indexes and of the shared-message fractal heaps is not included.
+    fn shared_message_sizes(&self) -> Result<(u64, u64)> {
+        let indexes = self.shared_message_indexes()?;
+        if indexes.is_empty() {
+            return Ok((0, 0));
+        }
+        let sizeof_addr = u64::from(self.superblock.sizeof_addr);
+        // H5SM_METADATA_PREFIX_SIZE: signature + checksum.
+        let prefix = 8u64;
+        // H5SM_INDEX_HEADER_SIZE.
+        let index_header = 1 + 1 + 2 + 4 + 3 * 2 + 2 * sizeof_addr;
+        let count = u64::try_from(indexes.len()).unwrap_or(u64::MAX);
+        let header_size = prefix.saturating_add(count.saturating_mul(index_header));
+        // H5SM_SOHM_ENTRY_SIZE: location + hash + max(heap loc, OH loc).
+        let heap_loc = 4u64 + 8;
+        let oh_loc = 1u64 + 1 + 2 + sizeof_addr;
+        let entry_size = 1 + 4 + heap_loc.max(oh_loc);
+        let index_size = indexes
+            .iter()
+            .filter(|index| index.index_kind == 0)
+            .map(|index| prefix + entry_size * u64::from(index.max_list))
+            .fold(0u64, u64::saturating_add);
+        Ok((header_size, index_size))
+    }
+
     /// Return file metadata information in the v2 `H5F_info_t` layout.
+    ///
+    /// The shared-message `message_info_size` covers list indexes only (see
+    /// `shared_message_sizes`).
     pub fn info(&self) -> Result<FileInfo> {
+        let (sohm_header_size, sohm_message_info_size) = self.shared_message_sizes()?;
         Ok(FileInfo {
             superblock: SuperblockInfo {
                 version: self.superblock.version,
                 size: u64::try_from(self.superblock.checked_size()?)
                     .map_err(|_| Error::InvalidFormat("superblock size does not fit u64".into()))?,
-                extension_size: 0,
+                extension_size: self.superblock_extension_size()?,
             },
             free_space: FreeSpaceInfo {
                 version: 0,
@@ -677,8 +793,8 @@ impl File {
                 total_space: self.freespace(),
             },
             shared_messages: SharedMessageInfo {
-                header_size: 0,
-                message_info_size: 0,
+                header_size: sohm_header_size,
+                message_info_size: sohm_message_info_size,
             },
         })
     }
@@ -811,19 +927,22 @@ impl File {
     }
 
     /// Set library format-version bounds for this open file handle.
+    ///
+    /// Invalid combinations are rejected as by `H5Fset_libver_bounds`;
+    /// returns whether the bounds were stored.
     pub fn set_libver_bounds(
         &self,
         low: crate::hl::plist::file_access::LibverBound,
         high: crate::hl::plist::file_access::LibverBound,
-    ) {
-        self.inner.lock().access_plist.set_libver_bounds(low, high);
+    ) -> bool {
+        self.inner.lock().access_plist.set_libver_bounds(low, high)
     }
 
     /// Set latest-format bounds for this open file handle.
     pub fn set_latest_format(&self) {
         use crate::hl::plist::file_access::LibverBound;
 
-        self.set_libver_bounds(LibverBound::Latest, LibverBound::Latest);
+        let _ = self.set_libver_bounds(LibverBound::Latest, LibverBound::Latest);
     }
 
     /// Return metadata cache hit rate. No libhdf5 metadata cache is present.
