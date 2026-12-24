@@ -34,6 +34,8 @@ mod value_read;
 mod virtual_dataset;
 #[path = "dataset/virtual_decode.rs"]
 mod virtual_decode;
+#[path = "dataset/virtual_request.rs"]
+mod virtual_request;
 #[path = "dataset/virtual_source.rs"]
 mod virtual_source;
 

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{binary_heap::PeekMut, BinaryHeap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -18,6 +19,7 @@ use crate::hl::value::H5Value;
 
 use super::storage::visit_contiguous_selection_runs;
 use super::value_read::visit_fixed_string_chunks_until;
+use super::virtual_request::{VirtualRequest, VirtualRequestedPoints, VirtualSelectionAxis};
 use super::{
     u64_from_usize, usize_from_u64, Dataset, DatasetAccess, DatasetInfo, VdsMissingSourcePolicy,
     VdsView,
@@ -137,14 +139,6 @@ struct PrintfMappingExtent {
     block_end: Option<u64>,
 }
 
-// A regular selection is a Cartesian product of clipped per-axis blocks.
-struct VirtualSelectionAxis {
-    start: u64,
-    stride: u64,
-    block: u64,
-    len: u64,
-}
-
 enum SelectedVirtualExtent<'a> {
     Resolved(&'a [u64]),
     Stored,
@@ -153,30 +147,11 @@ enum SelectedVirtualExtent<'a> {
 type VirtualPointVisitor<'a> = dyn FnMut(&[u64]) -> Result<()> + 'a;
 
 struct VirtualProjection {
+    active: ActiveVirtualRead,
     mappings: Vec<ExpandedVirtualMapping>,
     path: Option<PathBuf>,
     resolved: Vec<u64>,
     sources: VirtualSourceCache,
-}
-
-impl VirtualSelectionAxis {
-    fn index(&self, coord: u64) -> Option<u64> {
-        let relative = coord.checked_sub(self.start)?;
-        let index = if self.len <= self.block {
-            relative
-        } else {
-            let within = relative % self.stride;
-            if within >= self.block {
-                return None;
-            }
-            relative / self.stride * self.block + within
-        };
-        (index < self.len).then_some(index)
-    }
-
-    fn coordinate(&self, index: u64) -> u64 {
-        self.start + (index / self.block) * self.stride + index % self.block
-    }
 }
 
 struct VirtualSourceCacheEntry {
@@ -196,19 +171,68 @@ enum VirtualSourceData<'a> {
     },
 }
 
+// Identity of a virtual dataset: its file and object header address.
+#[derive(PartialEq)]
+enum VirtualDatasetFile {
+    Path(PathBuf),
+    Memory(usize),
+}
+
+thread_local! {
+    static ACTIVE_VIRTUAL_READS: RefCell<Vec<(VirtualDatasetFile, u64)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+// Marks a virtual dataset as being read on this thread until dropped, so a
+// mapping that leads back to it fails instead of recursing without bound.
+struct ActiveVirtualRead {
+    addr: u64,
+}
+
+impl ActiveVirtualRead {
+    fn enter(file: VirtualDatasetFile, addr: u64) -> Result<Self> {
+        ACTIVE_VIRTUAL_READS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active
+                .iter()
+                .any(|(active_file, active_addr)| *active_addr == addr && *active_file == file)
+            {
+                return Err(Error::InvalidFormat(
+                    "virtual dataset source mappings refer back to the virtual dataset".into(),
+                ));
+            }
+            active.push((file, addr));
+            Ok(Self { addr })
+        })
+    }
+}
+
+impl Drop for ActiveVirtualRead {
+    fn drop(&mut self) {
+        ACTIVE_VIRTUAL_READS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(index) = active.iter().rposition(|(_, addr)| *addr == self.addr) {
+                active.remove(index);
+            }
+        });
+    }
+}
+
+// Source files and datasets opened during one virtual dataset operation.
 struct VirtualSourceCache {
-    indexes: HashMap<PathBuf, Vec<VirtualSourceCacheDatasetIndex>>,
+    // The file holding the virtual dataset, used for same-file (".") sources.
+    current: Option<File>,
+    files: HashMap<PathBuf, File>,
+    // Entry index by resolved source path and dataset name.
+    indexes: HashMap<PathBuf, HashMap<String, usize>>,
     entries: Vec<VirtualSourceCacheEntry>,
 }
 
-struct VirtualSourceCacheDatasetIndex {
-    dataset_name: String,
-    index: usize,
-}
-
 impl VirtualSourceCache {
-    fn new() -> Self {
+    fn new(current: Option<File>) -> Self {
         Self {
+            current,
+            files: HashMap::new(),
             indexes: HashMap::new(),
             entries: Vec::new(),
         }
@@ -234,19 +258,9 @@ impl VirtualSourceCache {
     ) -> Result<VirtualSourceData<'_>> {
         let index = self.source_index(file_path, mapping, access)?;
         let entry = &mut self.entries[index];
-        let chunked = entry.info.layout.layout_class == LayoutClass::Chunked;
-        let nested = entry.info.layout.layout_class == LayoutClass::Virtual;
-        let external = entry.info.layout.layout_class == LayoutClass::Contiguous
-            && entry.info.external_file_list.is_some()
-            && entry
-                .info
-                .layout
-                .contiguous_addr
-                .is_some_and(crate::io::reader::is_undef_addr);
-        if entry.raw.is_none()
-            && (chunked || external || nested)
-            && !matches!(mapping.source_select, VirtualSelection::All)
-        {
+        if entry.raw.is_none() && !matches!(mapping.source_select, VirtualSelection::All) {
+            // Read only the selected source elements; a mapping may select a
+            // few elements of a very large source.
             let element_size = usize_from_u64(
                 u64::from(entry.info.datatype.size),
                 "virtual source datatype size",
@@ -258,35 +272,24 @@ impl VirtualSourceCache {
             }
             let selection = &mapping.source_select;
             let dims = with_clipped_axis(&entry.info.dataspace.dims, source_clip);
-            let raw = if chunked {
-                entry.dataset.read_chunked_gather_from_points(
-                    &entry.info,
-                    element_size,
-                    None,
-                    |point| Dataset::visit_virtual_selection_points(selection, &dims, point),
-                )?
-            } else if external {
-                entry.dataset.read_external_raw_selection(
-                    &entry.info,
-                    access,
-                    element_size,
-                    |point| Dataset::visit_virtual_selection_points(selection, &dims, point),
-                )?
+            let extent = if entry.info.layout.layout_class == LayoutClass::Virtual {
+                Dataset::nested_source_selection_extent(selection, &dims)?
             } else {
-                let extent = Dataset::nested_source_selection_extent(selection, &dims)?;
-                entry.dataset.read_nested_virtual_projection(
-                    &entry.info,
-                    access,
-                    element_size,
-                    |point| {
-                        Dataset::visit_virtual_selection_points(
-                            selection,
-                            extent.as_deref().unwrap_or(&dims),
-                            point,
-                        )
-                    },
-                )?
+                None
             };
+            let raw = entry.dataset.read_virtual_source_points(
+                &entry.info,
+                access,
+                element_size,
+                None,
+                |point| {
+                    Dataset::visit_virtual_selection_points(
+                        selection,
+                        extent.as_deref().unwrap_or(&dims),
+                        point,
+                    )
+                },
+            )?;
             let len = raw.len() / element_size;
             let raw = crate::hl::conversion::convert_between_datatypes(
                 &raw,
@@ -335,18 +338,17 @@ impl VirtualSourceCache {
     ) -> Result<usize> {
         let source_path =
             Dataset::resolve_virtual_source_path(file_path, &mapping.file_name, access)?;
-        if let Some(indexes) = self.indexes.get(&source_path) {
-            if let Some(index) = indexes
-                .iter()
-                .find(|entry| entry.dataset_name == mapping.dataset_name.as_str())
-                .map(|entry| entry.index)
-            {
-                return Ok(index);
-            }
+        if let Some(&index) = self
+            .indexes
+            .get(&source_path)
+            .and_then(|indexes| indexes.get(mapping.dataset_name.as_str()))
+        {
+            return Ok(index);
         }
 
-        let source = crate::hl::file::File::open(&source_path)?;
-        let dataset = source.dataset(&mapping.dataset_name)?;
+        let dataset = self
+            .source_file(&source_path, &mapping.file_name)?
+            .dataset(&mapping.dataset_name)?;
         let info = dataset.info()?;
         let index = self.entries.len();
         self.entries.push(VirtualSourceCacheEntry {
@@ -357,11 +359,23 @@ impl VirtualSourceCache {
         self.indexes
             .entry(source_path)
             .or_default()
-            .push(VirtualSourceCacheDatasetIndex {
-                dataset_name: mapping.dataset_name.clone(),
-                index,
-            });
+            .insert(mapping.dataset_name.clone(), index);
         Ok(index)
+    }
+
+    fn source_file(&mut self, source_path: &Path, file_name: &str) -> Result<&File> {
+        if file_name == "." {
+            if let Some(current) = &self.current {
+                return Ok(current);
+            }
+        }
+        if !self.files.contains_key(source_path) {
+            let file = File::open(source_path)?;
+            self.files.insert(source_path.to_path_buf(), file);
+        }
+        self.files
+            .get(source_path)
+            .ok_or_else(|| Error::InvalidFormat("virtual source file was not cached".into()))
     }
 
     fn source_projection(
@@ -650,6 +664,21 @@ impl<'a> IrregularBlockCursor<'a> {
 }
 
 impl Dataset {
+    fn enter_virtual_read(&self) -> Result<ActiveVirtualRead> {
+        let path = self.inner.lock().path.clone();
+        let file = match path {
+            Some(path) => VirtualDatasetFile::Path(path.canonicalize().unwrap_or(path)),
+            None => VirtualDatasetFile::Memory(std::sync::Arc::as_ptr(&self.inner) as usize),
+        };
+        ActiveVirtualRead::enter(file, self.addr)
+    }
+
+    /// Source cache for one operation on this virtual dataset. Same-file
+    /// sources reuse this dataset's open file instead of reopening it.
+    fn virtual_source_cache(&self) -> VirtualSourceCache {
+        VirtualSourceCache::new(Some(File::from_inner(self.inner.clone())))
+    }
+
     pub(crate) fn virtual_mapping_infos_with_info_into(
         &self,
         info: &DatasetInfo,
@@ -753,7 +782,7 @@ impl Dataset {
         drop(guard);
 
         let mappings = Self::decode_virtual_mappings(&heap_data, sizeof_size)?;
-        let mut source_cache = VirtualSourceCache::new();
+        let mut source_cache = self.virtual_source_cache();
         let mut mappings = Self::expand_virtual_printf_mappings(
             &mappings,
             path.as_deref(),
@@ -770,16 +799,18 @@ impl Dataset {
     }
 
     pub(super) fn read_virtual_dataset(
+        &self,
         heap_data: &[u8],
         sizeof_size: usize,
         file_path: Option<&Path>,
         info: &DatasetInfo,
         access: &DatasetAccess,
     ) -> Result<Vec<u8>> {
+        let _active = self.enter_virtual_read()?;
         let mappings = Self::decode_virtual_mappings(heap_data, sizeof_size)?;
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
 
-        let mut source_cache = VirtualSourceCache::new();
+        let mut source_cache = self.virtual_source_cache();
         let mut mappings =
             Self::expand_virtual_printf_mappings(&mappings, file_path, access, &mut source_cache)?;
         let output_dims = Self::virtual_output_dims_with_cache(
@@ -808,7 +839,9 @@ impl Dataset {
         Ok(output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn read_virtual_dataset_into(
+        &self,
         heap_data: &[u8],
         sizeof_size: usize,
         file_path: Option<&Path>,
@@ -817,10 +850,11 @@ impl Dataset {
         stored_extent: Option<&[u64]>,
         output: &mut [u8],
     ) -> Result<()> {
+        let _active = self.enter_virtual_read()?;
         let mappings = Self::decode_virtual_mappings(heap_data, sizeof_size)?;
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
 
-        let mut source_cache = VirtualSourceCache::new();
+        let mut source_cache = self.virtual_source_cache();
         let mut mappings =
             Self::expand_virtual_printf_mappings(&mappings, file_path, access, &mut source_cache)?;
         let resolved_dims = Self::virtual_output_dims_with_cache(
@@ -869,12 +903,13 @@ impl Dataset {
         count: usize,
         access: &DatasetAccess,
     ) -> Result<Vec<u8>> {
+        let request = VirtualRequest::from_selection(selection, shape, count)?;
         self.read_virtual_dataset_points(
             info,
             SelectedVirtualExtent::Resolved(shape),
             count,
             access,
-            |visit| selection.visit_points(shape, visit),
+            &request,
         )
     }
 
@@ -888,8 +923,8 @@ impl Dataset {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let first = vec![0; projection.resolved.len()];
-        Self::read_projected_virtual_raw_points(info, projection, 1, access, |visit| visit(&first))
+        let request = VirtualRequest::first(projection.resolved.len());
+        Self::read_projected_virtual_raw_points(info, projection, 1, access, &request)
     }
 
     pub(super) fn read_virtual_strings(
@@ -903,19 +938,16 @@ impl Dataset {
         let count = Self::dataspace_element_count(info.dataspace.space_type, &shape)?;
         let count = if first_only { count.min(1) } else { count };
         let count = usize_from_u64(count, "virtual dataset string count")?;
+        let request = if first_only && count != 0 {
+            VirtualRequest::first(shape.len())
+        } else {
+            VirtualRequest::all(&shape, count)?
+        };
         Self::read_virtual_value_points(
             projection,
             count,
             access,
-            |visit| {
-                if count == 0 {
-                    Ok(())
-                } else if first_only {
-                    visit(&vec![0; shape.len()])
-                } else {
-                    Self::visit_virtual_selection_points(&VirtualSelection::All, &shape, visit)
-                }
-            },
+            &request,
             |entry, points| {
                 entry
                     .dataset
@@ -929,7 +961,7 @@ impl Dataset {
         projection: VirtualProjection,
         count: usize,
         access: &DatasetAccess,
-        visit_points: impl FnOnce(&mut VirtualPointVisitor<'_>) -> Result<()>,
+        request: &VirtualRequest,
         mut read_source: impl FnMut(&VirtualSourceCacheEntry, &[Vec<u64>]) -> Result<Vec<T>>,
         fill: impl FnOnce() -> Result<T>,
     ) -> Result<Vec<T>> {
@@ -938,24 +970,18 @@ impl Dataset {
             Error::InvalidFormat(format!("virtual dataset value allocation failed: {err}"))
         })?;
         output.resize_with(count, || None);
-        Self::apply_virtual_projection(
-            projection,
-            count,
-            access,
-            visit_points,
-            |entry, points, matches| {
-                let values = read_source(entry, points)?;
-                for (src, dest) in matches {
-                    output[dest] = Some(
-                        values
-                            .get(src)
-                            .ok_or_else(virtual_selection_size_mismatch)?
-                            .clone(),
-                    );
-                }
-                Ok(())
-            },
-        )?;
+        Self::apply_virtual_projection(projection, request, access, |entry, points, matches| {
+            let values = read_source(entry, points)?;
+            for (src, dest) in matches {
+                output[dest] = Some(
+                    values
+                        .get(src)
+                        .ok_or_else(virtual_selection_size_mismatch)?
+                        .clone(),
+                );
+            }
+            Ok(())
+        })?;
 
         let fill = output.iter().any(Option::is_none).then(fill).transpose()?;
         output
@@ -984,16 +1010,21 @@ impl Dataset {
             Vec::new()
         } else {
             let projection = self.virtual_projection(info, access)?;
-            Self::read_virtual_value_points(
-                projection,
+            let request = VirtualRequest::Points(VirtualRequestedPoints::collect(
+                info.dataspace.dims.len(),
                 count,
-                access,
                 |visit| {
                     for point in inside {
                         visit(point)?;
                     }
                     Ok(())
                 },
+            )?);
+            Self::read_virtual_value_points(
+                projection,
+                count,
+                access,
+                &request,
                 read_source,
                 &fill,
             )?
@@ -1078,16 +1109,12 @@ impl Dataset {
         let shape = projection.resolved.clone();
         let count = Self::dataspace_element_count(info.dataspace.space_type, &shape)?;
         let count = usize_from_u64(count, "virtual dataset field count")?;
+        let request = VirtualRequest::all(&shape, count)?;
         Self::read_virtual_value_points(
             projection,
             count,
             access,
-            |visit| {
-                if count != 0 {
-                    Self::visit_virtual_selection_points(&VirtualSelection::All, &shape, visit)?;
-                }
-                Ok(())
-            },
+            &request,
             |entry, points| {
                 self.read_projected_virtual_field_values(info, field, entry, access, points)
             },
@@ -1182,7 +1209,7 @@ impl Dataset {
         extent: SelectedVirtualExtent<'_>,
         count: usize,
         access: &DatasetAccess,
-        visit_points: impl FnOnce(&mut VirtualPointVisitor<'_>) -> Result<()>,
+        request: &VirtualRequest,
     ) -> Result<Vec<u8>> {
         let projection = self.virtual_projection(info, access)?;
         if let SelectedVirtualExtent::Resolved(shape) = extent {
@@ -1192,7 +1219,7 @@ impl Dataset {
                 ));
             }
         }
-        Self::read_projected_virtual_raw_points(info, projection, count, access, visit_points)
+        Self::read_projected_virtual_raw_points(info, projection, count, access, request)
     }
 
     fn read_projected_virtual_raw_points(
@@ -1200,31 +1227,24 @@ impl Dataset {
         projection: VirtualProjection,
         count: usize,
         access: &DatasetAccess,
-        visit_points: impl FnOnce(&mut VirtualPointVisitor<'_>) -> Result<()>,
+        request: &VirtualRequest,
     ) -> Result<Vec<u8>> {
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
         let mut output = Self::filled_data(count, element_size, info)?;
-        Self::apply_virtual_projection(
-            projection,
-            count,
-            access,
-            visit_points,
-            |entry, points, matches| {
-                let raw =
-                    entry
-                        .dataset
-                        .read_projected_virtual_source(&entry.info, access, points)?;
-                let raw = crate::hl::conversion::convert_between_datatypes(
-                    &raw,
-                    &entry.info.datatype,
-                    &info.datatype,
-                )?;
-                for (src, dest) in matches {
-                    Self::copy_virtual_element(&raw, src, dest, element_size, &mut output)?;
-                }
-                Ok(())
-            },
-        )?;
+        Self::apply_virtual_projection(projection, request, access, |entry, points, matches| {
+            let raw = entry
+                .dataset
+                .read_projected_virtual_source(&entry.info, access, points)?;
+            let raw = crate::hl::conversion::convert_between_datatypes(
+                &raw,
+                &entry.info.datatype,
+                &info.datatype,
+            )?;
+            for (src, dest) in matches {
+                Self::copy_virtual_element(&raw, src, dest, element_size, &mut output)?;
+            }
+            Ok(())
+        })?;
         Ok(output)
     }
 
@@ -1251,8 +1271,9 @@ impl Dataset {
                 guard.anchored_path(),
             )
         };
+        let active = self.enter_virtual_read()?;
         let mappings = Self::decode_virtual_mappings(&heap, size_width)?;
-        let mut sources = VirtualSourceCache::new();
+        let mut sources = self.virtual_source_cache();
         let mut mappings =
             Self::expand_virtual_printf_mappings(&mappings, path.as_deref(), access, &mut sources)?;
         let resolved = Self::virtual_output_dims_with_cache(
@@ -1263,6 +1284,7 @@ impl Dataset {
             &mut sources,
         )?;
         Ok(VirtualProjection {
+            active,
             mappings,
             path,
             resolved,
@@ -1272,9 +1294,8 @@ impl Dataset {
 
     fn apply_virtual_projection(
         projection: VirtualProjection,
-        count: usize,
+        request: &VirtualRequest,
         access: &DatasetAccess,
-        visit_points: impl FnOnce(&mut VirtualPointVisitor<'_>) -> Result<()>,
         mut copy_mapping: impl FnMut(
             &VirtualSourceCacheEntry,
             &[Vec<u64>],
@@ -1282,28 +1303,12 @@ impl Dataset {
         ) -> Result<()>,
     ) -> Result<()> {
         let VirtualProjection {
+            active: _active,
             mappings,
             path,
             resolved,
             mut sources,
         } = projection;
-        let mut requested = HashMap::<Vec<u64>, Vec<usize>>::new();
-        let mut dest = 0usize;
-        visit_points(&mut |point| {
-            if dest == count {
-                return Err(virtual_selection_size_mismatch());
-            }
-            if let Some(positions) = requested.get_mut(point) {
-                positions.push(dest);
-            } else {
-                requested.insert(point.to_vec(), vec![dest]);
-            }
-            dest += 1;
-            Ok(())
-        })?;
-        if dest != count {
-            return Err(virtual_selection_size_mismatch());
-        }
 
         for ExpandedVirtualMapping {
             mapping,
@@ -1322,7 +1327,7 @@ impl Dataset {
             };
             let clip = matches!(dims, Cow::Owned(_)).then_some(resolved.as_slice());
             let mut matched =
-                Self::virtual_mapping_ordinals(&mapping.virtual_select, &dims, &requested, clip)?;
+                Self::virtual_mapping_ordinals(&mapping.virtual_select, &dims, request, clip)?;
             if matched.is_empty() {
                 continue;
             }
@@ -1466,51 +1471,47 @@ impl Dataset {
     fn virtual_mapping_ordinals(
         selection: &VirtualSelection,
         dims: &[u64],
-        requested: &HashMap<Vec<u64>, Vec<usize>>,
+        request: &VirtualRequest,
         clip: Option<&[u64]>,
     ) -> Result<Vec<(u64, usize)>> {
         let mut matched = Vec::new();
         if let Some(axes) = Self::virtual_selection_axes(selection, dims)? {
-            for (point, positions) in requested {
-                if clip.is_some_and(|clip| !inside_virtual_extent(point, clip)) {
-                    continue;
-                }
-                let mut ordinal = Some(0u64);
-                for (axis, &coord) in axes.iter().zip(point) {
-                    ordinal = match (ordinal, axis.index(coord)) {
-                        (Some(ordinal), Some(index)) => Some(
-                            ordinal
-                                .checked_mul(axis.len)
-                                .and_then(|ordinal| ordinal.checked_add(index))
-                                .ok_or_else(|| {
-                                    Error::InvalidFormat(
-                                        "virtual selection ordinal overflow".into(),
-                                    )
-                                })?,
-                        ),
-                        _ => None,
-                    };
-                }
-                if let Some(ordinal) = ordinal {
-                    matched.extend(positions.iter().map(|&dest| (ordinal, dest)));
+            request.match_regular(&axes, clip, &mut matched)?;
+        } else {
+            if let Some((low, high)) = Self::irregular_selection_bounds(selection, dims.len()) {
+                if !request.may_intersect(&low, &high) {
+                    return Ok(matched);
                 }
             }
-        } else {
-            let mut ordinal = 0u64;
-            Self::visit_virtual_selection_points(selection, dims, |point| {
-                if let Some(positions) = requested
-                    .get(point)
-                    .filter(|_| clip.is_none_or(|clip| inside_virtual_extent(point, clip)))
-                {
-                    matched.extend(positions.iter().map(|&dest| (ordinal, dest)));
-                }
-                ordinal = ordinal.checked_add(1).ok_or_else(|| {
-                    Error::InvalidFormat("virtual selection ordinal overflow".into())
-                })?;
-                Ok(())
-            })?;
+            request.match_visited(
+                clip,
+                |visit| Self::visit_virtual_selection_points(selection, dims, visit),
+                &mut matched,
+            )?;
         }
         Ok(matched)
+    }
+
+    /// Half-open bounding box of an irregular hyperslab selection.
+    fn irregular_selection_bounds(
+        selection: &VirtualSelection,
+        rank: usize,
+    ) -> Option<(Vec<u64>, Vec<u64>)> {
+        let VirtualSelection::Irregular(blocks) = selection else {
+            return None;
+        };
+        let mut low = vec![u64::MAX; rank];
+        let mut high = vec![0u64; rank];
+        for block in blocks {
+            if block.start.len() != rank || block.block.len() != rank {
+                return None;
+            }
+            for dim in 0..rank {
+                low[dim] = low[dim].min(block.start[dim]);
+                high[dim] = high[dim].max(block.start[dim].saturating_add(block.block[dim]));
+            }
+        }
+        Some((low, high))
     }
 
     fn virtual_selection_points_at(
@@ -1568,11 +1569,14 @@ impl Dataset {
         element_size: usize,
         visit_points: impl FnOnce(&mut VirtualPointVisitor<'_>) -> Result<()>,
     ) -> Result<Vec<u8>> {
+        let rank = info.dataspace.dims.len();
+        let mut inside_coords = Vec::new();
         let mut inside = Vec::new();
         let mut count = 0usize;
         visit_points(&mut |point| {
             if inside_virtual_extent(point, &info.dataspace.dims) {
-                inside.push((count, point.to_vec()));
+                inside_coords.extend_from_slice(point);
+                inside.push(count);
             }
             count = count.checked_add(1).ok_or_else(|| {
                 Error::InvalidFormat("virtual source selection size overflow".into())
@@ -1586,19 +1590,30 @@ impl Dataset {
         if inside.is_empty() {
             return Ok(output);
         }
+        let request = VirtualRequest::Points(VirtualRequestedPoints::collect(
+            rank,
+            inside.len(),
+            |visit| {
+                if rank == 0 {
+                    for _ in &inside {
+                        visit(&[])?;
+                    }
+                    return Ok(());
+                }
+                for point in inside_coords.chunks_exact(rank) {
+                    visit(point)?;
+                }
+                Ok(())
+            },
+        )?);
         let raw = self.read_virtual_dataset_points(
             info,
             SelectedVirtualExtent::Stored,
             inside.len(),
             access,
-            |visit| {
-                for (_, point) in &inside {
-                    visit(point)?;
-                }
-                Ok(())
-            },
+            &request,
         )?;
-        for (src, (dest, _)) in inside.into_iter().enumerate() {
+        for (src, dest) in inside.into_iter().enumerate() {
             Self::copy_virtual_element(&raw, src, dest, element_size, &mut output)?;
         }
         Ok(output)
@@ -1611,54 +1626,74 @@ impl Dataset {
         points: &[Vec<u64>],
     ) -> Result<Vec<u8>> {
         let element_size = usize_from_u64(u64::from(info.datatype.size), "datatype size")?;
+        self.read_virtual_source_points(info, access, element_size, Some(points.len()), |point| {
+            for coords in points {
+                point(coords)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Read the visited source elements, in visit order, without reading the
+    /// rest of the source dataset.
+    fn read_virtual_source_points(
+        &self,
+        info: &DatasetInfo,
+        access: &DatasetAccess,
+        element_size: usize,
+        expected_count: Option<usize>,
+        visit: impl FnOnce(&mut VirtualPointVisitor<'_>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
         if element_size == 0 {
             return Err(Error::InvalidFormat(
                 "zero-sized virtual source datatype".into(),
             ));
         }
-        let visit = |point: &mut dyn FnMut(&[u64]) -> Result<()>| -> Result<()> {
-            for coords in points {
-                point(coords)?;
-            }
-            Ok(())
-        };
         if info.layout.layout_class == LayoutClass::Virtual {
-            return self
-                .read_nested_virtual_projection(info, access, element_size, |point| visit(point));
+            return self.read_nested_virtual_projection(info, access, element_size, visit);
         }
         if info.layout.layout_class == LayoutClass::Chunked {
-            return self.read_chunked_gather_from_points(
-                info,
-                element_size,
-                Some(points.len()),
-                |point| visit(point),
-            );
+            return self.read_chunked_gather_from_points(info, element_size, expected_count, visit);
         }
         let addr = info.layout.contiguous_addr;
         if info.layout.layout_class == LayoutClass::Contiguous
             && addr.is_some_and(crate::io::reader::is_undef_addr)
         {
             return if info.external_file_list.is_some() {
-                self.read_external_raw_selection(info, access, element_size, |point| visit(point))
+                self.read_external_raw_selection(info, access, element_size, visit)
             } else {
-                Self::filled_data(points.len(), element_size, info)
+                let mut count = 0usize;
+                visit(&mut |_| {
+                    count = count.checked_add(1).ok_or_else(|| {
+                        Error::InvalidFormat("virtual source selection size overflow".into())
+                    })?;
+                    Ok(())
+                })?;
+                Self::filled_data(count, element_size, info)
             };
         }
 
-        let len = points
-            .len()
-            .checked_mul(element_size)
-            .ok_or_else(|| Error::InvalidFormat("virtual source selection size overflow".into()))?;
-        let mut raw = vec![0; len];
-        let mut written = 0usize;
+        let mut raw = Vec::new();
+        if let Some(count) = expected_count {
+            let len = count.checked_mul(element_size).ok_or_else(|| {
+                Error::InvalidFormat("virtual source selection size overflow".into())
+            })?;
+            raw.try_reserve_exact(len).map_err(|err| {
+                Error::InvalidFormat(format!("virtual source allocation failed: {err}"))
+            })?;
+        }
         let mut guard = self.inner.lock();
         visit_contiguous_selection_runs(
             &info.dataspace.dims,
             element_size,
-            |point| visit(point),
+            visit,
             |offset, len| {
-                let dst = checked_byte_window_mut(&mut raw, written, len, "virtual source output")?
-                    .ok_or_else(virtual_selection_size_mismatch)?;
+                let written = raw.len();
+                let end = written.checked_add(len).ok_or_else(|| {
+                    Error::InvalidFormat("virtual source selection size overflow".into())
+                })?;
+                raw.resize(end, 0);
+                let dst = &mut raw[written..];
                 match info.layout.layout_class {
                     LayoutClass::Compact => {
                         let data = info.layout.compact_data.as_deref().ok_or_else(|| {
@@ -1698,7 +1733,6 @@ impl Dataset {
                         ))
                     }
                 }
-                written += len;
                 Ok(())
             },
         )?;
@@ -2412,7 +2446,7 @@ impl Dataset {
             .cloned()
             .map(ExpandedVirtualMapping::from)
             .collect::<Vec<_>>();
-        let mut source_cache = VirtualSourceCache::new();
+        let mut source_cache = VirtualSourceCache::new(None);
         Self::virtual_output_dims_with_cache(
             &mut mappings,
             file_path,
@@ -2515,6 +2549,10 @@ impl Dataset {
                         printf.shape_extent
                     }
                 } else {
+                    // A source whose rank differs from the virtual dataset
+                    // cannot size it; its virtual selection bounds do.
+                    let source_info =
+                        source_info.filter(|info| info.dataspace.dims.len() == output_dims.len());
                     let declared = if printf_axes[dim] || source_info.is_none() {
                         Self::virtual_mapping_declared_output_extent(&mapping.virtual_select, dim)?
                     } else {

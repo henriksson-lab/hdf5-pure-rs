@@ -180,7 +180,7 @@ impl Dataset {
         )?;
         let sizeof_size = usize::from(guard.reader.sizeof_size());
         drop(guard);
-        Self::read_virtual_dataset(&heap_data, sizeof_size, path.as_deref(), info, access)
+        self.read_virtual_dataset(&heap_data, sizeof_size, path.as_deref(), info, access)
     }
 
     pub(super) fn read_virtual_raw_into_with_info(
@@ -209,7 +209,7 @@ impl Dataset {
         )?;
         let sizeof_size = usize::from(guard.reader.sizeof_size());
         drop(guard);
-        Self::read_virtual_dataset_into(
+        self.read_virtual_dataset_into(
             &heap_data,
             sizeof_size,
             path.as_deref(),
