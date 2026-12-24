@@ -18,6 +18,8 @@ pub(crate) struct SharedMessageIndex {
     pub(crate) minimum_message_size: u32,
     pub(crate) max_list: u16,
     pub(crate) min_btree: u16,
+    /// `H5SM_index_type_t`: 0 = list, 1 = v2 B-tree.
+    pub(crate) index_kind: u8,
     heap_addr: u64,
 }
 
@@ -212,6 +214,7 @@ fn read_shared_message_table<R: Read + Seek>(
             minimum_message_size,
             max_list,
             min_btree,
+            index_kind: kind,
             heap_addr,
         });
     }

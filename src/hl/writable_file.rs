@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use crate::engine::writer::{AttrSpec, HdfFileWriter, SharedMessageIndexConfig};
 use crate::error::{Error, Result};
 use crate::hl::dataset_builder::DatasetBuilder;
+use crate::hl::file_lock::{register_open, LockPolicy, OpenFileGuard, OpenRequest};
+use crate::hl::plist::file_access::{FileAccess, LibverBound};
 use crate::hl::plist::file_create::FileSpaceStrategy;
 use crate::hl::types::{values_as_bytes_checked, H5Type};
 
@@ -11,11 +13,33 @@ use crate::hl::types::{values_as_bytes_checked, H5Type};
 ///
 /// Use the builder methods to create groups, datasets, and attributes,
 /// then call `flush()` or `close()` to finalize and write to disk.
+///
+/// Dropping a `WritableFile` without calling `close()` finalizes it on a
+/// best-effort basis (errors are ignored), the way libhdf5 flushes files
+/// still open at library shutdown. Call `close()` to observe errors.
 pub struct WritableFile {
     writer: HdfFileWriter<fs::File>,
     path: PathBuf,
     #[allow(dead_code)]
     current_group: String,
+    access: FileAccess,
+    /// Set once `close()` has finalized the file, so `Drop` does not
+    /// finalize it a second time.
+    closed: bool,
+    /// Registration in the process-wide open-file table (holds the
+    /// exclusive file lock while the file is being written).
+    #[allow(dead_code)]
+    open_guard: OpenFileGuard,
+}
+
+impl Drop for WritableFile {
+    fn drop(&mut self) {
+        // A panic while already unwinding would abort the process, so a file
+        // dropped during a panic is left as is.
+        if !self.closed && !std::thread::panicking() {
+            let _ = self.writer.finalize();
+        }
+    }
 }
 
 fn encode_file_space_strategy(strategy: FileSpaceStrategy) -> u8 {
@@ -40,6 +64,51 @@ struct FileCreateLayout<'a> {
     shared_mesg_phase_change: (u32, u32),
 }
 
+/// Superblock version for a new file under library-version bounds,
+/// following `H5F__super_init` (H5Fsuper.c): the version is raised to the
+/// low bound's minimum and must not exceed the high bound's maximum
+/// (`HDF5_superblock_ver_bounds`). libhdf5 derives the version from the
+/// bounds and the features used; the pure-Rust writer only emits v2/v3
+/// superblocks, so the requested version is lowered to the high bound when
+/// that still leaves a writable version.
+fn superblock_version_for_bounds(requested: u8, low: LibverBound, high: LibverBound) -> Result<u8> {
+    if !FileAccess::valid_libver_bounds(low, high) {
+        return Err(Error::InvalidFormat(format!(
+            "invalid (low, high) combination of library version bounds: ({low:?}, {high:?})"
+        )));
+    }
+    if !matches!(requested, 2 | 3) {
+        // Not a version this writer emits; `set_superblock_version` reports it.
+        return Ok(requested);
+    }
+    let version = requested
+        .min(high.superblock_version_bound())
+        .max(low.superblock_version_bound());
+    if version > high.superblock_version_bound() {
+        return Err(Error::Unsupported(format!(
+            "superblock version out of bounds for library version bounds ({low:?}, {high:?})"
+        )));
+    }
+    Ok(version)
+}
+
+/// Refuse file-space settings whose superblock-extension message the high
+/// bound does not allow: the file-space info message needs the 1.10 format
+/// (`H5O_fsinfo_ver_bounds`, H5Ofsinfo.c).
+fn check_file_space_bounds(high: LibverBound, layout: &FileCreateLayout<'_>) -> Result<()> {
+    let non_default = layout.file_space_strategy != FileSpaceStrategy::FreeSpaceManager
+        || layout.file_space_persist
+        || layout.file_space_threshold != 1
+        || layout.file_space_page_size != 4096;
+    if non_default && high.as_raw() < LibverBound::V110.as_raw() {
+        return Err(Error::Unsupported(format!(
+            "non-default file-space settings need the 1.10 file format, \
+             above the library version high bound {high:?}"
+        )));
+    }
+    Ok(())
+}
+
 impl WritableFile {
     /// Create a new HDF5 file (truncating if it exists).
     pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -49,10 +118,30 @@ impl WritableFile {
             2,
             8,
             8,
-            FileSpaceStrategy::Aggregate,
+            FileSpaceStrategy::FreeSpaceManager,
             false,
             1,
             4096,
+        )
+    }
+
+    /// Create a new HDF5 file (truncating if it exists) with an explicit
+    /// file-access property list. The FAPL's file-locking setting and
+    /// library-version bounds are honoured, like `H5Fcreate` with a FAPL.
+    pub fn create_with_access<P: AsRef<Path>>(path: P, access: &FileAccess) -> Result<Self> {
+        Self::create_with_options_and_shared_messages(
+            path,
+            0,
+            2,
+            8,
+            8,
+            FileSpaceStrategy::FreeSpaceManager,
+            false,
+            1,
+            4096,
+            &[],
+            (50, 40),
+            access,
         )
     }
 
@@ -64,7 +153,7 @@ impl WritableFile {
             2,
             8,
             8,
-            FileSpaceStrategy::Aggregate,
+            FileSpaceStrategy::FreeSpaceManager,
             false,
             1,
             4096,
@@ -96,6 +185,7 @@ impl WritableFile {
             file_space_page_size,
             &[],
             (50, 40),
+            &FileAccess::default(),
         )
     }
 
@@ -114,10 +204,12 @@ impl WritableFile {
         file_space_page_size: u64,
         shared_mesg_indexes: &[crate::hl::plist::file_create::SharedMessageIndex],
         shared_mesg_phase_change: (u32, u32),
+        access: &FileAccess,
     ) -> Result<Self> {
         Self::create_impl(
             path.as_ref(),
-            false,
+            OpenRequest::Truncate,
+            access,
             userblock,
             FileCreateLayout {
                 superblock_version,
@@ -133,43 +225,31 @@ impl WritableFile {
         )
     }
 
-    /// Validate the layout options, then create (or, with `exclusive`,
-    /// atomically create-new) the file and write its initial structure.
-    /// Options are checked on an in-memory writer first so invalid options
-    /// never truncate an existing file, as H5Fcreate checks its property
-    /// lists before opening.
+    /// Validate the layout options and library-version bounds, then create
+    /// (or, with `OpenRequest::Exclusive`, atomically create-new) the file
+    /// and write its initial structure. Options are checked on an in-memory
+    /// writer first so invalid options never truncate an existing file, as
+    /// H5Fcreate checks its property lists before opening.
     fn create_impl(
         path: &Path,
-        exclusive: bool,
+        request: OpenRequest,
+        access: &FileAccess,
         userblock: u64,
-        layout: FileCreateLayout<'_>,
+        mut layout: FileCreateLayout<'_>,
     ) -> Result<Self> {
         crate::engine::writer::validate_userblock_size(userblock)?;
+        let (low, high) = access.libver_bounds();
+        layout.superblock_version =
+            superblock_version_for_bounds(layout.superblock_version, low, high)?;
+        check_file_space_bounds(high, &layout)?;
         let mut probe =
             HdfFileWriter::new_with_base_addr(std::io::Cursor::new(Vec::new()), userblock);
         Self::configure_writer(&mut probe, &layout)?;
 
-        let f = if exclusive {
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|err| {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        Error::Io(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            format!("file already exists: {}", path.display()),
-                        ))
-                    } else {
-                        Error::Io(err)
-                    }
-                })?
-        } else {
-            fs::File::create(path)?
-        };
+        let (f, open_guard) = Self::open_for_create(path, request, access)?;
         let mut writer = HdfFileWriter::new_with_base_addr(f, userblock);
         Self::configure_writer(&mut writer, &layout)?;
+        writer.set_libver_high_bound(high.as_raw());
         writer.begin()?;
         writer.create_root_group()?;
 
@@ -177,7 +257,41 @@ impl WritableFile {
             writer,
             path: path.to_path_buf(),
             current_group: String::from("/"),
+            access: access.clone(),
+            closed: false,
+            open_guard,
         })
+    }
+
+    /// Open (without truncating), register and lock the file, and only then
+    /// truncate it, so a create refused because the file is open (in this
+    /// process, `H5Fint.c` "unable to truncate a file which is already
+    /// open", or locked by another process) leaves its contents intact.
+    fn open_for_create(
+        path: &Path,
+        request: OpenRequest,
+        access: &FileAccess,
+    ) -> Result<(fs::File, OpenFileGuard)> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        if request == OpenRequest::Exclusive {
+            options.create_new(true);
+        } else {
+            options.create(true).truncate(false);
+        }
+        let f = options.open(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("file already exists: {}", path.display()),
+                ))
+            } else {
+                Error::Io(err)
+            }
+        })?;
+        let guard = register_open(&f, path, request, LockPolicy::resolve(access))?;
+        f.set_len(0)?;
+        Ok((f, guard))
     }
 
     /// Apply the file-creation layout options to a writer.
@@ -218,7 +332,7 @@ impl WritableFile {
             2,
             8,
             8,
-            FileSpaceStrategy::Aggregate,
+            FileSpaceStrategy::FreeSpaceManager,
             false,
             1,
             4096,
@@ -251,6 +365,7 @@ impl WritableFile {
             file_space_page_size,
             &[],
             (50, 40),
+            &FileAccess::default(),
         )
     }
 
@@ -267,10 +382,12 @@ impl WritableFile {
         file_space_page_size: u64,
         shared_mesg_indexes: &[crate::hl::plist::file_create::SharedMessageIndex],
         shared_mesg_phase_change: (u32, u32),
+        access: &FileAccess,
     ) -> Result<Self> {
         Self::create_impl(
             path.as_ref(),
-            true,
+            OpenRequest::Exclusive,
+            access,
             userblock,
             FileCreateLayout {
                 superblock_version,
@@ -466,7 +583,16 @@ impl WritableFile {
     /// Finalize and close the file. Returns a read-only File handle.
     pub fn close(mut self) -> Result<crate::hl::file::File> {
         self.writer.finalize()?;
-        crate::hl::file::File::open(&self.path)
+        self.closed = true;
+        let path = std::mem::take(&mut self.path);
+        let access = self.access.clone();
+        // Release the writer's descriptor and exclusive lock before reopening.
+        drop(self);
+        crate::hl::file::File::open_with_access(
+            &path,
+            crate::hl::file::FileIntent::ReadOnly,
+            access,
+        )
     }
 
     /// Finalize the file (writes superblock and all metadata).

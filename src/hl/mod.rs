@@ -7,6 +7,7 @@ pub mod dataset_builder;
 pub mod dataspace;
 pub mod datatype;
 pub mod file;
+pub(crate) mod file_lock;
 pub mod group;
 pub mod link;
 pub mod location;

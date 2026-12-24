@@ -14,7 +14,8 @@ pub struct LinkAccess {
 impl Default for LinkAccess {
     fn default() -> Self {
         Self {
-            max_link_traversals: 40,
+            // H5L_NUM_LINKS (H5Lprivate.h).
+            max_link_traversals: 16,
             external_link_prefix: None,
             external_link_access: FileAccess::default(),
             external_link_acc_flags: 0,
@@ -35,8 +36,15 @@ impl LinkAccess {
     }
 
     /// Set maximum number of soft/external link traversals.
-    pub fn set_nlinks(&mut self, nlinks: usize) {
+    ///
+    /// Mirrors `H5Pset_nlinks` (H5Plapl.c): zero is rejected and leaves the
+    /// limit unchanged. Returns whether the limit was stored.
+    pub fn set_nlinks(&mut self, nlinks: usize) -> bool {
+        if nlinks == 0 {
+            return false;
+        }
         self.max_link_traversals = nlinks;
+        true
     }
 
     /// Prefix applied to external-link filenames.

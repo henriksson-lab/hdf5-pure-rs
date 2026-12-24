@@ -17,7 +17,8 @@ pub struct DataTransfer {
 impl Default for DataTransfer {
     fn default() -> Self {
         Self {
-            buffer_size: 0,
+            // H5D_XFER_MAX_TEMP_BUF_DEF (H5Pdxpl.c): 1 MiB.
+            buffer_size: 1024 * 1024,
             preserve: false,
             data_transform: None,
             edc_check: true,
@@ -43,8 +44,15 @@ impl DataTransfer {
     }
 
     /// Set type-conversion/background buffer size.
-    pub fn set_buffer(&mut self, size: usize) {
+    ///
+    /// Mirrors `H5Pset_buffer` (H5Pdxpl.c): a zero size is rejected and
+    /// leaves the size unchanged. Returns whether the size was stored.
+    pub fn set_buffer(&mut self, size: usize) -> bool {
+        if size == 0 {
+            return false;
+        }
         self.buffer_size = size;
+        true
     }
 
     /// Whether compound-field preservation is enabled during conversion.
@@ -121,8 +129,17 @@ impl DataTransfer {
     }
 
     /// Set B-tree split ratios.
-    pub fn set_btree_ratios(&mut self, left: f64, middle: f64, right: f64) {
+    ///
+    /// Mirrors `H5Pset_btree_ratios` (H5Pdxpl.c): every ratio must lie in
+    /// `[0, 1]`; otherwise nothing is changed. Returns whether the ratios
+    /// were stored.
+    pub fn set_btree_ratios(&mut self, left: f64, middle: f64, right: f64) -> bool {
+        let valid = |ratio: f64| (0.0..=1.0).contains(&ratio);
+        if !(valid(left) && valid(middle) && valid(right)) {
+            return false;
+        }
         self.btree_ratios = (left.to_bits(), middle.to_bits(), right.to_bits());
+        true
     }
 
     /// Hyperslab vector size hint.
@@ -131,8 +148,15 @@ impl DataTransfer {
     }
 
     /// Set hyperslab vector size hint.
-    pub fn set_hyper_vector_size(&mut self, size: usize) {
+    ///
+    /// Mirrors `H5Pset_hyper_vector_size` (H5Pdxpl.c): zero is rejected.
+    /// Returns whether the size was stored.
+    pub fn set_hyper_vector_size(&mut self, size: usize) -> bool {
+        if size < 1 {
+            return false;
+        }
         self.hyper_vector_size = size;
+        true
     }
 
     /// Whether write buffers may be modified.

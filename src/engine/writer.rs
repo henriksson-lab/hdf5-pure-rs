@@ -50,6 +50,8 @@ pub struct HdfFileWriter<W: Write + Seek> {
     file_space_page_size: u64,
     shared_mesg_indexes: Vec<SharedMessageIndexConfig>,
     shared_mesg_phase_change: (u32, u32),
+    /// `H5F_libver_t` high bound (0..=5) limiting emitted format versions.
+    libver_high_bound: u8,
     /// Map of group paths to their original object-header allocations.
     groups: HashMap<String, GroupHeaderSlot>,
     /// Pending links: (parent_path, child_name, child_addr).
@@ -3061,6 +3063,12 @@ fn validate_dtype_spec(dtype: &DtypeSpec) -> Result<()> {
             }
             let mut ranges = Vec::with_capacity(fields.len());
             for field in fields {
+                // H5Tinsert (H5Tcompound.c) refuses an empty member name.
+                if field.name.is_empty() {
+                    return Err(Error::InvalidFormat(
+                        "compound datatype member has no name".into(),
+                    ));
+                }
                 let field_end = field
                     .offset
                     .checked_add(field.dtype.size())
@@ -3098,6 +3106,12 @@ fn validate_dtype_spec(dtype: &DtypeSpec) -> Result<()> {
                     members.len(),
                     u16::MAX
                 )));
+            }
+            // H5Tenum_insert (H5Tenum.c) refuses an empty member name.
+            if members.iter().any(|(name, _)| name.is_empty()) {
+                return Err(Error::InvalidFormat(
+                    "enum datatype member has no name".into(),
+                ));
             }
             validate_dtype_spec(base)?;
             if !matches!(
@@ -3175,12 +3189,14 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             superblock_version: 2,
             sizeof_addr: 8,
             sizeof_size: 8,
-            file_space_strategy: 2,
+            // H5F_FILE_SPACE_STRATEGY_DEF (H5Fpublic.h) is FSM_AGGR.
+            file_space_strategy: 0,
             file_space_persist: false,
             file_space_threshold: 1,
             file_space_page_size: 4096,
             shared_mesg_indexes: Vec::new(),
             shared_mesg_phase_change: (50, 40),
+            libver_high_bound: 5,
             groups: HashMap::new(),
             links: Vec::new(),
             hard_links: Vec::new(),
@@ -3190,6 +3206,40 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             pending_group_attr_specs: HashMap::new(),
             special_links: Vec::new(),
         }
+    }
+
+    /// Set the library-version high bound (`H5F_libver_t` value, 0..=5)
+    /// that limits the format versions this writer may emit.
+    pub fn set_libver_high_bound(&mut self, high: u8) {
+        self.libver_high_bound = high;
+    }
+
+    /// libhdf5 picks a version-1 B-tree chunk index (layout version 3) when
+    /// the high bound is below 1.10 (`H5D__layout_set_version`); do the same
+    /// for an automatic index choice.
+    fn chunk_index_for_bounds(&self, index: ChunkIndexChoice) -> ChunkIndexChoice {
+        if index == ChunkIndexChoice::Auto && self.libver_high_bound < 2 {
+            ChunkIndexChoice::BTreeV1
+        } else {
+            index
+        }
+    }
+
+    /// Chunked datasets are written with layout message version 4, which
+    /// needs the 1.10 format (`H5O_layout_ver_bounds`, H5Dlayout.c). Only the
+    /// streamed-chunk path can emit version-3 (v1 B-tree) layouts, so the
+    /// other paths refuse a lower high bound rather than producing a file
+    /// the bound excludes.
+    fn ensure_chunked_layout_allowed(&self) -> Result<()> {
+        if self.libver_high_bound < 2 {
+            return Err(Error::Unsupported(
+                "chunked datasets need layout version 4 (1.10 file format), which exceeds \
+                 the library version high bound; write it through the chunk stream with \
+                 ChunkIndexChoice::BTreeV1 for a version-3 layout"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Set the v2/v3 superblock version used for newly encoded files.
@@ -3272,7 +3322,10 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 "file-space strategy {strategy} is invalid"
             )));
         }
-        if page_size == 0 || page_size > 1024 * 1024 * 1024 {
+        // H5Pset_file_space_page_size (H5Pfcpl.c) refuses sizes below
+        // H5F_FILE_SPACE_PAGE_SIZE_MIN (512); the upper bound mirrors the
+        // reader's H5F_FILE_SPACE_PAGE_SIZE_MAX check.
+        if !(512..=1024 * 1024 * 1024).contains(&page_size) {
             return Err(Error::InvalidFormat(format!(
                 "file-space page size {page_size} is invalid"
             )));
@@ -3286,8 +3339,11 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         Ok(())
     }
 
+    /// libhdf5 omits the file-space info message only for the default
+    /// settings (H5Fsuper.c `non_default_fs_settings`): FSM_AGGR, not
+    /// persisted, threshold 1, page size 4096.
     fn should_write_file_space_info(&self) -> bool {
-        self.file_space_strategy != 2
+        self.file_space_strategy != 0
             || self.file_space_persist
             || self.file_space_threshold != 1
             || self.file_space_page_size != 4096
@@ -4606,6 +4662,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let element_size_usize = element_size;
         let element_size = u32::try_from(element_size_usize)
             .map_err(|_| Error::InvalidFormat("chunk element size exceeds u32".into()))?;
+        self.ensure_chunked_layout_allowed()?;
         let early_alloc = fill.is_some_and(|fill| fill.alloc_time == 1);
         let chunk_index_type = h5d_chunk_idx_type_for_writer(
             spec.shape,
@@ -5219,6 +5276,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         attrs: &[AttrSpec],
         index: ChunkIndexChoice,
     ) -> Result<u64> {
+        let index = self.chunk_index_for_bounds(index);
         if chunks.is_empty() && index == ChunkIndexChoice::Auto {
             return self.create_sparse_chunked_dataset_with_attrs_and_fill(
                 parent,
@@ -5395,6 +5453,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         attrs: &[AttrSpec],
         index: ChunkIndexChoice,
     ) -> Result<u64> {
+        let index = self.chunk_index_for_bounds(index);
         self.ensure_child_name_available(parent, spec.name)?;
         validate_unique_attr_names(attrs)?;
         let mut dtype_bytes = Vec::new();
@@ -5653,6 +5712,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let element_size_u32 = u32::try_from(element_size)
             .map_err(|_| Error::InvalidFormat("chunk element size exceeds u32".into()))?;
         let mut layout_bytes = Vec::new();
+        self.ensure_chunked_layout_allowed()?;
         let has_filters = compression_level.is_some() || shuffle || fletcher32;
         let chunk_index_type = h5d_chunk_idx_type_for_writer(
             spec.shape,

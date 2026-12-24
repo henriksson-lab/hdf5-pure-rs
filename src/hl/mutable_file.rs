@@ -52,11 +52,30 @@ pub struct MutableFile {
 
 impl MutableFile {
     /// Open an existing HDF5 file for read-write access.
+    ///
+    /// The file is registered and locked like libhdf5's `H5Fopen` with
+    /// `H5F_ACC_RDWR`: opening fails when this process already has the file
+    /// open read-only, or another process holds a lock on it.
     pub fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_rw_with_access(path, &crate::hl::plist::file_access::FileAccess::default())
+    }
+
+    /// Open an existing HDF5 file for read-write access with an explicit
+    /// file-access property list (governs file locking).
+    pub fn open_rw_with_access<P: AsRef<Path>>(
+        path: P,
+        access: &crate::hl::plist::file_access::FileAccess,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
         // Open for reading
         let read_file = fs::File::open(&path)?;
+        let open_guard = crate::hl::file_lock::register_open(
+            &read_file,
+            &path,
+            crate::hl::file_lock::OpenRequest::ReadWrite,
+            crate::hl::file_lock::LockPolicy::resolve(access),
+        )?;
         let mut reader = HdfReader::new(BufReader::new(read_file));
         reader.set_write_intent(true);
         let superblock = Superblock::read(&mut reader)?;
@@ -67,10 +86,11 @@ impl MutableFile {
             path: Some(path.clone()),
             origins: crate::hl::file::FileOrigins::for_open_path(&path),
             intent: FileIntent::ReadWrite,
-            access_plist: crate::hl::plist::file_access::FileAccess::default(),
+            access_plist: access.clone(),
             dset_no_attrs_hint: false,
             open_objects: HashMap::new(),
             next_object_id: 1,
+            open_guard: Some(open_guard),
         }));
 
         // Open separately for writing

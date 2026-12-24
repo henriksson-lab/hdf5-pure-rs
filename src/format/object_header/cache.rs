@@ -93,6 +93,8 @@ impl ObjectHeader {
             pending.extend(continuation_scratch.drain(..));
         }
 
+        collector.record_chunk_ranges(&chunk_ranges);
+
         // The v1 spec says the stored message count is an upper bound on the
         // actual count (including NIL and HEADER_CONTINUATION); we strip both
         // before pushing, so the kept count must be ≤ declared. A `messages`
@@ -254,6 +256,8 @@ impl ObjectHeader {
             )?;
             pending.extend(continuation_scratch.drain(..));
         }
+
+        collector.record_chunk_ranges(&chunk_ranges);
 
         let refcount = messages
             .iter()

@@ -38,6 +38,17 @@ pub struct SharedMessageIndex {
 
 impl FileCreate {
     const MAX_FILE_SPACE_PAGE_SIZE: u64 = 1024 * 1024 * 1024;
+    /// `H5F_FILE_SPACE_PAGE_SIZE_MIN` (H5Fprivate.h).
+    const MIN_FILE_SPACE_PAGE_SIZE: u64 = 512;
+    /// `H5O_SHMESG_MAX_NINDEXES` (H5Opublic.h).
+    pub const MAX_SHARED_MESG_NINDEXES: usize = 8;
+    /// `H5O_SHMESG_MAX_LIST_SIZE` (H5Opublic.h).
+    pub const MAX_SHARED_MESG_LIST_SIZE: u32 = 5000;
+    /// `H5O_SHMESG_ALL_FLAG` (H5Opublic.h).
+    pub const SHARED_MESG_ALL_FLAG: u32 =
+        (1 << 0x0001) | (1 << 0x0003) | (1 << 0x0005) | (1 << 0x000b) | (1 << 0x000c);
+    /// `HDF5_BTREE_IK_MAX_ENTRIES` (H5Fprivate.h).
+    const BTREE_IK_MAX_ENTRIES: u32 = 65536;
 
     /// Default file creation properties used by the pure-Rust writer.
     pub fn new() -> Self {
@@ -48,16 +59,20 @@ impl FileCreate {
     pub fn from_file(f: &crate::hl::file::File) -> Self {
         let sb = f.superblock();
         let (file_space, file_space_page_size) = read_file_space_info_from_extension(f)
-            .unwrap_or(((FileSpaceStrategy::Aggregate, false, 1), 4096));
+            .unwrap_or(((FileSpaceStrategy::FreeSpaceManager, false, 1), 4096));
         let (shared_mesg_indexes, shared_mesg_phase_change) =
             read_shared_message_info_from_extension(f).unwrap_or((Vec::new(), (50, 40)));
+        let (chunk_btree_k, btree_k, sym_leaf_k) = read_btree_k_from_extension(f)
+            .ok()
+            .flatten()
+            .unwrap_or((sb.chunk_btree_k, sb.snode_btree_k, sb.sym_leaf_k));
         Self {
             superblock_version: sb.version,
             sizeof_addr: sb.sizeof_addr,
             sizeof_size: sb.sizeof_size,
-            sym_leaf_k: sb.sym_leaf_k,
-            btree_k: sb.snode_btree_k,
-            chunk_btree_k: sb.chunk_btree_k,
+            sym_leaf_k,
+            btree_k,
+            chunk_btree_k,
             userblock: f.userblock(),
             file_space,
             file_space_page_size,
@@ -106,9 +121,21 @@ impl FileCreate {
     }
 
     /// Set symbol-table internal-node and leaf-node K values.
-    pub fn set_sym_k(&mut self, ik: u16, lk: u16) {
-        self.btree_k = ik;
-        self.sym_leaf_k = lk;
+    ///
+    /// Mirrors `H5Pset_sym_k` (H5Pfcpl.c): a zero value leaves that K
+    /// unchanged, and an `ik` with `2 * ik >= 65536` is rejected (nothing is
+    /// changed). Returns whether the call was accepted.
+    pub fn set_sym_k(&mut self, ik: u16, lk: u16) -> bool {
+        if ik > 0 && u32::from(ik) * 2 >= Self::BTREE_IK_MAX_ENTRIES {
+            return false;
+        }
+        if ik > 0 {
+            self.btree_k = ik;
+        }
+        if lk > 0 {
+            self.sym_leaf_k = lk;
+        }
+        true
     }
 
     /// Indexed-storage B-tree internal-node K value.
@@ -119,8 +146,16 @@ impl FileCreate {
     }
 
     /// Set indexed-storage B-tree internal-node K value.
-    pub fn set_istore_k(&mut self, ik: u16) {
+    ///
+    /// Mirrors `H5Pset_istore_k` (H5Pfcpl.c): zero and values with
+    /// `2 * ik >= 65536` are rejected and leave the current value unchanged.
+    /// Returns whether the value was stored.
+    pub fn set_istore_k(&mut self, ik: u16) -> bool {
+        if ik == 0 || u32::from(ik) * 2 >= Self::BTREE_IK_MAX_ENTRIES {
+            return false;
+        }
         self.chunk_btree_k = ik;
+        true
     }
 
     /// Userblock size in bytes.
@@ -163,11 +198,12 @@ impl FileCreate {
 
     /// Set file-space page size in bytes.
     ///
-    /// The pure-Rust reader accepts the same bounded page-size range when it
-    /// parses file-space info messages. Invalid sizes are rejected and leave
-    /// the current value unchanged.
+    /// Mirrors `H5Pset_file_space_page_size` (H5Pfcpl.c): sizes below 512
+    /// (`H5F_FILE_SPACE_PAGE_SIZE_MIN`) are rejected, as are sizes above
+    /// 1 GiB (`H5F_FILE_SPACE_PAGE_SIZE_MAX`, which libhdf5 enforces on
+    /// open). Invalid sizes leave the current value unchanged.
     pub fn set_file_space_page_size(&mut self, page_size: u64) -> bool {
-        if page_size == 0 || page_size > Self::MAX_FILE_SPACE_PAGE_SIZE {
+        if !(Self::MIN_FILE_SPACE_PAGE_SIZE..=Self::MAX_FILE_SPACE_PAGE_SIZE).contains(&page_size) {
             return false;
         }
         self.file_space_page_size = page_size;
@@ -180,7 +216,14 @@ impl FileCreate {
     }
 
     /// Set the number of shared object-header-message indexes.
-    pub fn set_shared_mesg_nindexes(&mut self, count: usize) {
+    ///
+    /// Mirrors `H5Pset_shared_mesg_nindexes` (H5Pfcpl.c): counts above
+    /// `H5O_SHMESG_MAX_NINDEXES` (8) are rejected and leave the indexes
+    /// unchanged. Returns whether the count was stored.
+    pub fn set_shared_mesg_nindexes(&mut self, count: usize) -> bool {
+        if count > Self::MAX_SHARED_MESG_NINDEXES {
+            return false;
+        }
         self.shared_mesg_indexes.resize(
             count,
             SharedMessageIndex {
@@ -188,6 +231,7 @@ impl FileCreate {
                 minimum_message_size: 0,
             },
         );
+        true
     }
 
     /// Shared object-header-message index configuration by index.
@@ -206,7 +250,14 @@ impl FileCreate {
     }
 
     /// Set one shared object-header-message index configuration.
+    ///
+    /// Mirrors `H5Pset_shared_mesg_index` (H5Pfcpl.c): message-type flags
+    /// beyond `H5O_SHMESG_ALL_FLAG` and index numbers past the configured
+    /// count are rejected.
     pub fn set_shared_mesg_index(&mut self, index: usize, config: SharedMessageIndex) -> bool {
+        if config.message_type_flags > Self::SHARED_MESG_ALL_FLAG {
+            return false;
+        }
         if let Some(slot) = self.shared_mesg_indexes.get_mut(index) {
             *slot = config;
             true
@@ -221,8 +272,22 @@ impl FileCreate {
     }
 
     /// Set shared-message list/tree phase-change thresholds.
-    pub fn set_shared_mesg_phase_change(&mut self, max_list: u32, min_btree: u32) {
+    ///
+    /// Mirrors `H5Pset_shared_mesg_phase_change` (H5Pfcpl.c): `min_btree`
+    /// may not exceed `max_list + 1`, both are limited to
+    /// `H5O_SHMESG_MAX_LIST_SIZE` (5000), and `max_list == 0` forces
+    /// `min_btree` to 0. Rejected values leave the thresholds unchanged.
+    /// Returns whether the thresholds were stored.
+    pub fn set_shared_mesg_phase_change(&mut self, max_list: u32, min_btree: u32) -> bool {
+        if u64::from(max_list) + 1 < u64::from(min_btree)
+            || max_list > Self::MAX_SHARED_MESG_LIST_SIZE
+            || min_btree > Self::MAX_SHARED_MESG_LIST_SIZE
+        {
+            return false;
+        }
+        let min_btree = if max_list == 0 { 0 } else { min_btree };
         self.shared_mesg_phase_change = (max_list, min_btree);
+        true
     }
 }
 
@@ -230,8 +295,11 @@ fn read_file_space_info_from_extension(
     f: &crate::hl::file::File,
 ) -> crate::error::Result<((FileSpaceStrategy, bool, u64), u64)> {
     let sb = f.superblock();
+    // No file-space info message means libhdf5's defaults (H5Pfcpl.c
+    // H5F_CRT_FILE_SPACE_STRATEGY_DEF = FSM_AGGR, not persisted,
+    // threshold 1, page size 4096).
     if sb.ext_addr == crate::io::reader::UNDEF_ADDR {
-        return Ok(((FileSpaceStrategy::Aggregate, false, 1), 4096));
+        return Ok(((FileSpaceStrategy::FreeSpaceManager, false, 1), 4096));
     }
 
     let oh = f.object_header_at(sb.ext_addr)?;
@@ -240,9 +308,51 @@ fn read_file_space_info_from_extension(
         .iter()
         .find(|msg| msg.msg_type == crate::format::object_header::MSG_FILE_SPACE_INFO)
     else {
-        return Ok(((FileSpaceStrategy::Aggregate, false, 1), 4096));
+        return Ok(((FileSpaceStrategy::FreeSpaceManager, false, 1), 4096));
     };
     decode_file_space_info_message(&msg.data, sb.sizeof_size)
+}
+
+/// Read the B-tree 'K' values message (`H5O_BTREEK_ID`) from the superblock
+/// extension, which libhdf5 writes for v2+ superblocks with non-default
+/// K values (H5Fsuper.c). Returns `(istore_k, sym_ik, sym_lk)`.
+fn read_btree_k_from_extension(
+    f: &crate::hl::file::File,
+) -> crate::error::Result<Option<(u16, u16, u16)>> {
+    let sb = f.superblock();
+    if sb.ext_addr == crate::io::reader::UNDEF_ADDR {
+        return Ok(None);
+    }
+    let oh = f.object_header_at(sb.ext_addr)?;
+    let Some(msg) = oh
+        .messages
+        .iter()
+        .find(|msg| msg.msg_type == crate::format::object_header::MSG_BTREE_K)
+    else {
+        return Ok(None);
+    };
+    decode_btree_k_message(&msg.data).map(Some)
+}
+
+/// Decode an `H5O_BTREEK_ID` message (H5Obtreek.c): version 0, then the
+/// chunk B-tree internal K, the group B-tree internal K and the group leaf K.
+fn decode_btree_k_message(data: &[u8]) -> crate::error::Result<(u16, u16, u16)> {
+    let mut pos = 0usize;
+    let version = read_u8_at(data, &mut pos, "B-tree K message version")?;
+    if version != 0 {
+        return Err(crate::error::Error::InvalidFormat(format!(
+            "B-tree K message version {version}"
+        )));
+    }
+    let mut read_k = |context: &str| -> crate::error::Result<u16> {
+        let value = read_le_uint_at(data, &mut pos, 2, context)?;
+        u16::try_from(value)
+            .map_err(|_| crate::error::Error::InvalidFormat(format!("{context} overflow")))
+    };
+    let chunk_k = read_k("B-tree K chunk internal K")?;
+    let snode_k = read_k("B-tree K group internal K")?;
+    let sym_leaf_k = read_k("B-tree K group leaf K")?;
+    Ok((chunk_k, snode_k, sym_leaf_k))
 }
 
 fn read_shared_message_info_from_extension(
@@ -344,7 +454,8 @@ impl Default for FileCreate {
             btree_k: 16,
             chunk_btree_k: 32,
             userblock: 0,
-            file_space: (FileSpaceStrategy::Aggregate, false, 1),
+            // H5F_FILE_SPACE_STRATEGY_DEF is FSM_AGGR (H5Fpublic.h).
+            file_space: (FileSpaceStrategy::FreeSpaceManager, false, 1),
             file_space_page_size: 4096,
             shared_mesg_indexes: Vec::new(),
             shared_mesg_phase_change: (50, 40),

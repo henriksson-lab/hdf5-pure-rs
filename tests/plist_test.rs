@@ -115,7 +115,10 @@ fn test_file_create_plist() {
     assert_eq!(plist.sym_k(), (16, 4));
     assert_eq!(plist.istore_k(), 32);
     assert_eq!(plist.userblock(), 0);
-    assert_eq!(plist.file_space(), (FileSpaceStrategy::Aggregate, false, 1));
+    assert_eq!(
+        plist.file_space(),
+        (FileSpaceStrategy::FreeSpaceManager, false, 1)
+    );
     assert_eq!(plist.file_space_page_size(), 4096);
     assert_eq!(plist.shared_mesg_nindexes(), 0);
     assert_eq!(plist.shared_mesg_index(0), None);
@@ -683,7 +686,7 @@ fn test_property_list_fapl_driver_switch_clears_stale_config_properties() {
 #[test]
 fn test_misc_property_list_defaults() {
     let mut dxpl = DataTransfer::new();
-    assert_eq!(dxpl.buffer(), (0, None, None));
+    assert_eq!(dxpl.buffer(), (1024 * 1024, None, None)); // H5D_XFER_MAX_TEMP_BUF_DEF
     assert!(!dxpl.preserve());
     dxpl.set_buffer(4096);
     dxpl.set_preserve(true);
@@ -735,7 +738,7 @@ fn test_misc_property_list_defaults() {
     assert_eq!(ocrt.est_link_info(), (12, 24));
 
     let mut lapl = LinkAccess::new();
-    assert_eq!(lapl.nlinks(), 40);
+    assert_eq!(lapl.nlinks(), 16); // H5L_NUM_LINKS
     lapl.set_nlinks(8);
     lapl.set_elink_prefix(Some("/tmp/hdf5-links"));
     lapl.set_elink_acc_flags(7);
