@@ -355,6 +355,14 @@ impl VirtualSourceCache {
             .source_file(&source_path, &mapping.file_name)?
             .dataset(&mapping.dataset_name)?;
         let info = dataset.info()?;
+        // libhdf5 can't open such a source (H5D__contig_check at open) and
+        // treats it as missing (H5D__virtual_open_source_dset).
+        if !dataset.contiguous_storage_fits_file(&info)? {
+            return Err(Error::InvalidFormat(format!(
+                "missing source dataset '{}': invalid dataset size, likely file corruption",
+                mapping.dataset_name
+            )));
+        }
         let index = self.entries.len();
         self.entries.push(VirtualSourceCacheEntry {
             dataset,
@@ -721,6 +729,33 @@ impl<'a> IrregularBlockCursor<'a> {
 }
 
 impl Dataset {
+    /// H5D__contig_check: contiguous storage at a defined address must hold
+    /// the whole extent within the file.
+    fn contiguous_storage_fits_file(&self, info: &DatasetInfo) -> Result<bool> {
+        if info.layout.layout_class != LayoutClass::Contiguous || info.external_file_list.is_some()
+        {
+            return Ok(true);
+        }
+        let Some(addr) = info
+            .layout
+            .contiguous_addr
+            .filter(|&addr| !crate::io::reader::is_undef_addr(addr))
+        else {
+            return Ok(true);
+        };
+        let Some(data_size) =
+            Self::dataspace_element_count(info.dataspace.space_type, &info.dataspace.dims)
+                .ok()
+                .and_then(|count| count.checked_mul(u64::from(info.datatype.size)))
+        else {
+            return Ok(false);
+        };
+        let Some(end) = addr.checked_add(data_size) else {
+            return Ok(false);
+        };
+        Ok(end <= self.inner.lock().reader.len()?)
+    }
+
     fn enter_virtual_read(&self) -> Result<ActiveVirtualRead> {
         let path = self.inner.lock().path.clone();
         let file = match path {

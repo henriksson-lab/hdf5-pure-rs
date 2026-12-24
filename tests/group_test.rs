@@ -2147,12 +2147,11 @@ fn test_file_and_group_list_into_helpers_replace_stale_output_on_success() {
 #[test]
 fn test_file_and_group_list_into_helpers_preserve_stale_output_on_errors() {
     let file = File::open("tests/data/attrs.h5").unwrap();
-    let stale_attr = file.attr("int_attr").unwrap();
-    let mut attrs = vec![stale_attr.clone()];
-    let err = file.attrs_by_creation_order_into(&mut attrs).unwrap_err();
-    assert!(matches!(err, hdf5_pure_rust::Error::Unsupported(_)));
-    assert_eq!(attrs.len(), 1);
-    assert_eq!(attrs[0].name(), stale_attr.name());
+    // Creation-order listing works on v1 headers too (header position).
+    let mut attrs = vec![file.attr("int_attr").unwrap()];
+    file.attrs_by_creation_order_into(&mut attrs).unwrap();
+    assert_eq!(attrs.len(), 4);
+    assert_eq!(attrs[0].name(), "string_attr");
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("list_into_error_preserves_stale.h5");

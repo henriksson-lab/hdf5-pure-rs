@@ -317,12 +317,8 @@ pub fn link_exists(group: &crate::hl::group::Group, name: &str) -> crate::Result
 fn sort_attrs_by_creation_order(
     attrs: &mut Vec<crate::hl::attribute::Attribute>,
 ) -> crate::Result<()> {
-    if attrs.iter().any(|attr| attr.creation_order().is_none()) {
-        attrs.clear();
-        return Err(crate::Error::Unsupported(
-            "object does not track attribute creation order".into(),
-        ));
-    }
+    // Untracked dense attributes (no valid creation order) sort last, as
+    // libhdf5's H5O_MAX_CRT_ORDER_IDX sentinel does.
     attrs.sort_by_key(|attr| attr.creation_order().unwrap_or(u64::MAX));
     Ok(())
 }

@@ -57,11 +57,12 @@ impl FillValueMessage {
                     "fill value v2 missing value size".into(),
                 ));
             }
-            let size = read_u32_len_at(data, 4, "fill value v2 value size")?;
-            if size > 0 {
-                Some(checked_window(data, 8, size, "fill value v2 value")?)
-            } else {
-                None
+            // Signed in v1/v2 (INT32DECODE, H5O__fill_new_decode): a size
+            // of zero or less means no value.
+            let size = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            match usize::try_from(size) {
+                Ok(size) if size > 0 => Some(checked_window(data, 8, size, "fill value v2 value")?),
+                _ => None,
             }
         } else {
             None

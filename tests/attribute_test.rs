@@ -139,9 +139,10 @@ fn test_read_array_attr_v0() {
     assert!(attr.space().is_simple());
     assert_eq!(attr.space().shape(), &[3]);
     assert_eq!(attr.raw_dataspace_message_ref().dims.as_slice(), &[3]);
+    // A v1 header numbers attributes by position (H5Aget_info: valid, 3).
     let info = attr.info();
-    assert!(!info.creation_order_valid);
-    assert_eq!(info.creation_order, 0);
+    assert!(info.creation_order_valid);
+    assert_eq!(info.creation_order, 3);
     assert_eq!(info.char_encoding, 0);
     assert_eq!(info.data_size, 24);
     assert_eq!(attr.create_plist().char_encoding(), info.char_encoding);
@@ -170,8 +171,9 @@ fn test_dataset_attr_v0() {
     assert!(has_ds_attr);
     assert_eq!(val, 100);
 
-    let mut attrs = vec![attr];
-    assert!(ds.attrs_by_creation_order_into(&mut attrs).is_err());
+    // libhdf5 iterates untracked attributes by creation order too.
+    let mut attrs = Vec::new();
+    ds.attrs_by_creation_order_into(&mut attrs).unwrap();
     assert_eq!(attrs.len(), 1);
     assert_eq!(attrs[0].name(), "ds_attr");
 }
@@ -268,8 +270,27 @@ fn test_dense_attributes_creation_order_indexing_enabled_and_disabled() {
         vec![7, 207]
     );
 
+    // Untracked dense attributes have no valid creation order but are
+    // still iterated (h5py iterates all 32 by H5_INDEX_CRT_ORDER).
+    assert!(untracked
+        .attrs()
+        .unwrap()
+        .iter()
+        .all(|attr| attr.creation_order().is_none()));
+
+    // v1 headers: creation order is header position (h5py order).
     let old_file = File::open("tests/data/attrs.h5").unwrap();
-    assert!(location_attr_count_by_creation_order(&old_file).is_err());
+    let mut names = Vec::new();
+    old_file
+        .visit_attrs_by_creation_order(|attr| {
+            names.push(attr.name().to_string());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        names,
+        ["string_attr", "int_attr", "float_attr", "array_attr"]
+    );
 }
 
 #[test]
