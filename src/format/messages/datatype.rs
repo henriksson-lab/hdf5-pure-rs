@@ -1549,7 +1549,7 @@ fn validate_complex_properties(
     Ok(())
 }
 
-fn datatype_encoded_len(data: &[u8]) -> Result<usize> {
+pub(crate) fn datatype_encoded_len(data: &[u8]) -> Result<usize> {
     let _depth = DatatypeNestingGuard::enter()?;
     if data.len() < 8 {
         return Err(Error::InvalidFormat("datatype message too short".into()));
