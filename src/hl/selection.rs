@@ -5,6 +5,11 @@ use std::{
 
 use crate::{Error, Result};
 
+mod spans;
+
+pub use spans::HyperslabSpans;
+use spans::SpanOp;
+
 const MAX_MATERIALIZED_SELECTION_POINTS: usize = 1_000_000;
 
 /// A selection specifies which elements to read from a dataset.
@@ -20,6 +25,9 @@ pub enum Selection {
     Hyperslab(Vec<HyperslabDim>),
     /// A contiguous range along each dimension.
     Slice(Vec<SliceInfo>),
+    /// Irregular hyperslab (for example a union of hyperslabs) stored as a
+    /// span tree; selected in row-major order like [`Selection::Points`].
+    Spans(HyperslabSpans),
 }
 
 /// hdf5-metno compatibility raw-selection alias backed by this crate's selection type.
@@ -75,6 +83,7 @@ enum SelectionPointIterKind {
         dims: Vec<HyperslabDim>,
         out_shape: Vec<u64>,
     },
+    Spans(HyperslabSpans),
 }
 
 impl Iterator for SelectionPointIter {
@@ -109,6 +118,7 @@ impl SelectionPointIter {
                 dims: dims.clone(),
                 out_shape: dims.iter().map(HyperslabDim::output_count).collect(),
             },
+            Selection::Spans(spans) => SelectionPointIterKind::Spans(spans.clone()),
         };
         let mut iter = Self {
             kind,
@@ -182,6 +192,9 @@ impl SelectionPointIter {
                         })?;
                 }
                 Ok(())
+            }
+            SelectionPointIterKind::Spans(spans) => {
+                spans.coordinate_at(usize_to_u64(index, "selection index")?, out)
             }
         }
     }
@@ -780,7 +793,10 @@ impl Selection {
 
     /// Local classification equivalent of the MPI span-hyperslab branch.
     pub fn mpio_span_hyper_type(&self) -> bool {
-        matches!(self, Selection::Hyperslab(_) | Selection::Slice(_)) && !self.is_regular()
+        matches!(
+            self,
+            Selection::Hyperslab(_) | Selection::Slice(_) | Selection::Spans(_)
+        ) && !self.is_regular()
     }
 
     /// Deserialize a tagged selection payload.
@@ -795,6 +811,7 @@ impl Selection {
             1 => Selection::all_deserialize(rest),
             2 => Selection::point_deserialize(rest),
             3 => Selection::hyper_deserialize(rest),
+            4 => Ok(spans_to_selection(HyperslabSpans::deserialize(rest)?)),
             _ => Err(Error::InvalidFormat(format!(
                 "unknown selection serialization tag {tag}"
             ))),
@@ -823,6 +840,7 @@ impl Selection {
             Selection::Points(points) => points.first().map(Vec::len),
             Selection::Hyperslab(dims) => Some(dims.len()),
             Selection::Slice(slices) => Some(slices.len()),
+            Selection::Spans(spans) => Some(spans.rank()),
         }
     }
 
@@ -830,7 +848,7 @@ impl Selection {
     pub fn out_ndim(&self) -> Option<usize> {
         match self {
             Selection::All | Selection::None => None,
-            Selection::Points(_) => Some(1),
+            Selection::Points(_) | Selection::Spans(_) => Some(1),
             Selection::Hyperslab(dims) => Some(usize::from(!dims.is_empty())),
             Selection::Slice(slices) => Some(slices.len()),
         }
@@ -843,7 +861,10 @@ impl Selection {
 
     /// hdf5-metno compatibility layer: classify hyperslab-like selections; do not remove.
     pub fn is_hyperslab(&self) -> bool {
-        matches!(self, Selection::Hyperslab(_) | Selection::Slice(_))
+        matches!(
+            self,
+            Selection::Hyperslab(_) | Selection::Slice(_) | Selection::Spans(_)
+        )
     }
 
     /// Return the HDF5-style selection class.
@@ -852,7 +873,9 @@ impl Selection {
             Selection::None => SelectionType::None,
             Selection::All => SelectionType::All,
             Selection::Points(_) => SelectionType::Points,
-            Selection::Hyperslab(_) | Selection::Slice(_) => SelectionType::Hyperslab,
+            Selection::Hyperslab(_) | Selection::Slice(_) | Selection::Spans(_) => {
+                SelectionType::Hyperslab
+            }
         }
     }
 
@@ -875,6 +898,10 @@ impl Selection {
                 encoded.push(3);
                 self.hyper_serialize_into(&mut encoded)?;
             }
+            Selection::Spans(spans) => {
+                encoded.push(4);
+                spans.serialize_into(&mut encoded);
+            }
         }
         out.clear();
         out.extend_from_slice(&encoded);
@@ -895,6 +922,7 @@ impl Selection {
             Selection::Points(points) => out.push(u64::try_from(points.len()).unwrap_or(u64::MAX)),
             Selection::Hyperslab(dims) => out.extend(dims.iter().map(HyperslabDim::output_count)),
             Selection::Slice(slices) => out.extend(slices.iter().map(|s| s.count())),
+            Selection::Spans(spans) => out.push(spans.nelem()),
         }
     }
 
@@ -916,6 +944,8 @@ impl Selection {
                     .iter()
                     .try_fold(1u64, |acc, slice| acc.checked_mul(slice.count()))
             }
+            Selection::Spans(spans) if spans.rank() == ds_shape.len() => Some(spans.nelem()),
+            Selection::Spans(_) => None,
         }
     }
 
@@ -933,6 +963,14 @@ impl Selection {
         }
         if let Selection::Hyperslab(dims) = self {
             return validate_hyperslab_dims(ds_shape, dims).is_ok();
+        }
+        if let Selection::Spans(spans) = self {
+            return spans.rank() == ds_shape.len()
+                && spans.bounds().is_none_or(|(_, end)| {
+                    end.iter()
+                        .zip(ds_shape)
+                        .all(|(&coord, &extent)| coord < extent)
+                });
         }
         if let Selection::Points(points) = self {
             return points.iter().all(|point| {
@@ -985,6 +1023,17 @@ impl Selection {
                 }
                 true
             }
+            Selection::Spans(spans) => {
+                if spans.rank() != ds_shape.len() {
+                    return false;
+                }
+                let Some((lo, hi)) = spans.bounds() else {
+                    return false;
+                };
+                start.extend_from_slice(&lo);
+                end.extend_from_slice(&hi);
+                true
+            }
         }
     }
 
@@ -1031,6 +1080,7 @@ impl Selection {
                     acc.checked_mul(blocks)
                 })
             }
+            Selection::Spans(spans) => (spans.rank() == ds_shape.len()).then(|| spans.nblocks()),
         }
     }
 
@@ -1060,6 +1110,11 @@ impl Selection {
             }
             Selection::Slice(slices) => {
                 visit_slice_blocks(slices, &mut callback)?;
+                Ok(true)
+            }
+            Selection::Spans(spans) => {
+                check_spans_rank(ds_shape, spans)?;
+                spans.visit_blocks(&mut callback)?;
                 Ok(true)
             }
         }
@@ -1107,6 +1162,7 @@ impl Selection {
             Selection::All => Some(ds_shape.len()),
             Selection::Hyperslab(dims) => Some(dims.len()),
             Selection::Slice(slices) => Some(slices.len()),
+            Selection::Spans(spans) => Some(spans.rank()),
         }
     }
 
@@ -1266,7 +1322,7 @@ impl Selection {
     pub fn is_regular(&self) -> bool {
         match self {
             Selection::Hyperslab(dims) => hyperslab_is_empty(dims).is_ok(),
-            Selection::Points(_) => false,
+            Selection::Points(_) | Selection::Spans(_) => false,
             _ => true,
         }
     }
@@ -1354,10 +1410,16 @@ impl Selection {
         self.select_shape_same(other, ds_shape)
     }
 
-    /// Combine two selections with set union, returning explicit points.
+    /// Combine two selections with set union.
+    ///
+    /// Block-representable operands (none/all/slice/hyperslab/spans) yield a
+    /// span-tree selection; point selections yield explicit points.
     pub fn combine_or(&self, other: &Selection, ds_shape: &[u64]) -> Result<Selection> {
         use std::collections::BTreeSet;
 
+        if let Some(combined) = self.combine_spans(other, ds_shape, SpanOp::Or)? {
+            return Ok(combined);
+        }
         let mut points = BTreeSet::new();
         self.bounded_materialized_point_count(ds_shape)?;
         other.bounded_materialized_point_count(ds_shape)?;
@@ -1388,8 +1450,11 @@ impl Selection {
         self.combine_hyperslab(other, ds_shape)
     }
 
-    /// Combine two selections with set intersection, returning explicit points.
+    /// Combine two selections with set intersection.
     pub fn combine_and(&self, other: &Selection, ds_shape: &[u64]) -> Result<Selection> {
+        if let Some(combined) = self.combine_spans(other, ds_shape, SpanOp::And)? {
+            return Ok(combined);
+        }
         let lhs = self.collect_point_set(ds_shape)?;
         other.bounded_materialized_point_count(ds_shape)?;
         let mut points = std::collections::BTreeSet::new();
@@ -1413,8 +1478,11 @@ impl Selection {
         self.modify_select(other, ds_shape)
     }
 
-    /// Combine two selections with symmetric difference, returning explicit points.
+    /// Combine two selections with symmetric difference.
     pub fn combine_xor(&self, other: &Selection, ds_shape: &[u64]) -> Result<Selection> {
+        if let Some(combined) = self.combine_spans(other, ds_shape, SpanOp::Xor)? {
+            return Ok(combined);
+        }
         let mut lhs = self.collect_point_set(ds_shape)?;
         for point in other.collect_point_set(ds_shape)? {
             if !lhs.remove(point.as_slice()) {
@@ -1424,8 +1492,11 @@ impl Selection {
         Ok(points_to_selection(lhs.into_iter().collect()))
     }
 
-    /// Subtract `other` from this selection, returning explicit points.
+    /// Subtract `other` from this selection.
     pub fn combine_and_not(&self, other: &Selection, ds_shape: &[u64]) -> Result<Selection> {
+        if let Some(combined) = self.combine_spans(other, ds_shape, SpanOp::AndNot)? {
+            return Ok(combined);
+        }
         let rhs = other.collect_point_set(ds_shape)?;
         self.bounded_materialized_point_count(ds_shape)?;
         let mut points = std::collections::BTreeSet::new();
@@ -1439,6 +1510,9 @@ impl Selection {
     }
 
     fn intersects(&self, other: &Selection, ds_shape: &[u64]) -> Result<bool> {
+        if let Some(combined) = self.combine_spans(other, ds_shape, SpanOp::And)? {
+            return Ok(!combined.is_none());
+        }
         let lhs = self.collect_point_set(ds_shape)?;
         other.bounded_materialized_point_count(ds_shape)?;
         let mut found = false;
@@ -1447,6 +1521,54 @@ impl Selection {
             Ok(())
         })?;
         Ok(found)
+    }
+
+    /// Combine block-representable selections as span trees. Returns
+    /// `Ok(None)` when either operand needs the explicit-point path.
+    fn combine_spans(
+        &self,
+        other: &Selection,
+        ds_shape: &[u64],
+        op: SpanOp,
+    ) -> Result<Option<Selection>> {
+        let Some(lhs) = self.to_span_tree(ds_shape)? else {
+            return Ok(None);
+        };
+        let Some(rhs) = other.to_span_tree(ds_shape)? else {
+            return Ok(None);
+        };
+        Ok(Some(spans_to_selection(lhs.combine(&rhs, op)?)))
+    }
+
+    /// Convert a block-representable selection of `ds_shape`'s rank into a
+    /// span tree, or return `Ok(None)` for points, scalar dataspaces and
+    /// rank mismatches.
+    fn to_span_tree(&self, ds_shape: &[u64]) -> Result<Option<HyperslabSpans>> {
+        if ds_shape.is_empty() {
+            return Ok(None);
+        }
+        let dims: Vec<(u64, u64, u64, u64)> = match self {
+            Selection::None => vec![(0, 1, 0, 1); ds_shape.len()],
+            Selection::All => ds_shape.iter().map(|&extent| (0, 1, 1, extent)).collect(),
+            Selection::Slice(slices) if slices.len() == ds_shape.len() => slices
+                .iter()
+                .map(|slice| match slice.step {
+                    1 => (slice.start, 1, 1, slice.count()),
+                    step => (slice.start, step, slice.count(), 1),
+                })
+                .collect(),
+            Selection::Hyperslab(dims) if dims.len() == ds_shape.len() => {
+                hyperslab_is_empty(dims)?;
+                dims.iter()
+                    .map(|dim| (dim.start, dim.stride, dim.count, dim.block))
+                    .collect()
+            }
+            Selection::Spans(spans) if spans.rank() == ds_shape.len() => {
+                return Ok(Some(spans.clone()));
+            }
+            _ => return Ok(None),
+        };
+        HyperslabSpans::from_regular(&dims).map(Some)
     }
 
     fn bounded_materialized_point_count(&self, ds_shape: &[u64]) -> Result<usize> {
@@ -1525,6 +1647,10 @@ impl Selection {
                 check_hyperslab_rank(ds_shape, dims)?;
                 visit_hyperslab_points(dims, &mut callback)
             }
+            Selection::Spans(spans) => {
+                check_spans_rank(ds_shape, spans)?;
+                spans.visit_points(&mut callback)
+            }
         }
     }
 
@@ -1539,6 +1665,7 @@ impl Selection {
             Selection::Points(points) => points.first().map_or(ds_shape.len(), Vec::len),
             Selection::Slice(slices) => slices.len(),
             Selection::Hyperslab(dims) => dims.len(),
+            Selection::Spans(spans) => spans.rank(),
         };
         let capacity = if rank == 0 {
             usize::MAX
@@ -2379,6 +2506,7 @@ impl Selection {
             Selection::Points(points) => points.first().map_or(0, Vec::len),
             Selection::Hyperslab(dims) => dims.len(),
             Selection::Slice(slices) => slices.len(),
+            Selection::Spans(spans) => spans.rank(),
         };
         (0..touched).find(|&dim| max_dims.get(dim).copied() == Some(u64::MAX))
     }
@@ -2467,6 +2595,12 @@ impl Selection {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Selection::Slice(shifted))
             }
+            Selection::Spans(spans) => {
+                check_rank("hyperslab span selection", spans.rank(), offsets.len())?;
+                Ok(Selection::Spans(spans.map_coords(&|dim, coord| {
+                    shift_coord_unsigned(coord, offsets[dim])
+                })?))
+            }
         }
     }
 
@@ -2509,7 +2643,10 @@ impl Selection {
         match self {
             Selection::All => out.extend(ds_shape.iter().map(|&d| SliceInfo::new(0, d))),
             Selection::Slice(slices) => out.extend_from_slice(slices),
-            Selection::None | Selection::Points(_) | Selection::Hyperslab(_) => {}
+            Selection::None
+            | Selection::Points(_)
+            | Selection::Hyperslab(_)
+            | Selection::Spans(_) => {}
         }
     }
 
@@ -2571,6 +2708,12 @@ impl Selection {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Selection::Slice(shifted))
             }
+            Selection::Spans(spans) => {
+                check_rank("hyperslab span selection", spans.rank(), offsets.len())?;
+                Ok(Selection::Spans(spans.map_coords(&|dim, coord| {
+                    shift_coord(coord, offsets[dim])
+                })?))
+            }
         }
     }
 }
@@ -2629,6 +2772,7 @@ pub fn H5S_select_serial_size(selection: &Selection) -> Result<usize> {
         Selection::None | Selection::All => 0,
         Selection::Points(_) => selection.point_serial_size()?,
         Selection::Hyperslab(_) | Selection::Slice(_) => selection.hyper_get_enc_size_real()?,
+        Selection::Spans(spans) => spans.serial_size()?,
     })
 }
 
@@ -3945,7 +4089,11 @@ pub fn H5S__verify_offsets(selection: &Selection, offsets: &[i64]) -> bool {
 fn is_hyperslab_like(selection: &Selection) -> bool {
     matches!(
         selection,
-        Selection::All | Selection::None | Selection::Hyperslab(_) | Selection::Slice(_)
+        Selection::All
+            | Selection::None
+            | Selection::Hyperslab(_)
+            | Selection::Slice(_)
+            | Selection::Spans(_)
     )
 }
 
@@ -4066,6 +4214,25 @@ fn point_is_inside_block(point: &[u64], start: &[u64], end: &[u64]) -> bool {
             .zip(start)
             .zip(end)
             .all(|((&coord, &lo), &hi)| lo <= hi && coord >= lo && coord <= hi)
+}
+
+fn spans_to_selection(spans: HyperslabSpans) -> Selection {
+    if spans.is_empty() {
+        Selection::None
+    } else {
+        Selection::Spans(spans)
+    }
+}
+
+fn check_spans_rank(shape: &[u64], spans: &HyperslabSpans) -> Result<()> {
+    if spans.rank() != shape.len() {
+        return Err(Error::InvalidFormat(format!(
+            "hyperslab span rank {} does not match dataset rank {}",
+            spans.rank(),
+            shape.len()
+        )));
+    }
+    Ok(())
 }
 
 fn points_to_selection(points: Vec<Vec<u64>>) -> Selection {

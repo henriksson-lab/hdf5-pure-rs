@@ -53,6 +53,11 @@ impl Dataset {
             let all_data = self.read_dataset_values::<T>(&info)?;
             return Self::extract_point_selection(&all_data, shape, points);
         }
+        if let Selection::Spans(_) = selection {
+            let count = Self::selection_output_len(shape, selection)?;
+            let all_data = self.read_dataset_values::<T>(&info)?;
+            return Self::extract_visited_selection(&all_data, shape, selection, count);
+        }
         if let crate::hl::selection::Selection::Hyperslab(dims) = &selection {
             if Self::validate_hyperslab_selection(shape, dims)? {
                 return Ok(Vec::new());
@@ -243,6 +248,7 @@ impl Dataset {
             selection,
             crate::hl::selection::Selection::Points(_)
                 | crate::hl::selection::Selection::Hyperslab(_)
+                | crate::hl::selection::Selection::Spans(_)
         ) {
             let slices = selection.to_slices(shape);
             let elem_size = T::type_size();
@@ -295,6 +301,9 @@ impl Dataset {
         if let crate::hl::selection::Selection::Points(points) = selection {
             Self::extract_point_selection_into(&all_data, shape, points, out)?;
             return Ok(());
+        }
+        if let Selection::Spans(_) = selection {
+            return Self::extract_visited_selection_into(&all_data, shape, selection, out);
         }
         if let crate::hl::selection::Selection::Hyperslab(dims) = selection {
             let mut out_shape = Vec::new();
@@ -427,7 +436,20 @@ impl Dataset {
                     output,
                 )
             };
-            read_contiguous_selection_runs(selection, shape, elem_size, &mut raw, &mut read_range)?;
+            let storage_len = Self::dataspace_element_count(info.dataspace.space_type, shape)?
+                .checked_mul(u64::from(info.datatype.size))
+                .ok_or_else(|| Error::InvalidFormat("contiguous dataset size overflow".into()))?;
+            // Like libhdf5's external-file-list I/O, external storage is not
+            // sieved: a window could reach into files the selection skips.
+            read_contiguous_selection_runs(
+                selection,
+                shape,
+                elem_size,
+                storage_len,
+                0,
+                &mut raw,
+                &mut read_range,
+            )?;
         } else {
             Self::filled_data_into(count, elem_size, info, &mut raw)?;
         }
@@ -462,19 +484,27 @@ impl Dataset {
                 "contiguous dataset extends past the end of the file".into(),
             ));
         }
-        read_contiguous_selection_runs(selection, shape, elem_size, raw, &mut |offset, output| {
-            let len = u64_from_usize(output.len(), "selection byte length")?;
-            if offset.checked_add(len).is_none_or(|end| end > total_bytes) {
-                return Err(Error::InvalidFormat(
-                    "selection range exceeds contiguous dataset storage".into(),
-                ));
-            }
-            let start = addr
-                .checked_add(offset)
-                .ok_or_else(|| Error::InvalidFormat("selection read address overflow".into()))?;
-            guard.reader.seek(start)?;
-            guard.reader.read_exact(output)
-        })
+        read_contiguous_selection_runs(
+            selection,
+            shape,
+            elem_size,
+            total_bytes,
+            CONTIGUOUS_SIEVE_BUF_SIZE,
+            raw,
+            &mut |offset, output| {
+                let len = u64_from_usize(output.len(), "selection byte length")?;
+                if offset.checked_add(len).is_none_or(|end| end > total_bytes) {
+                    return Err(Error::InvalidFormat(
+                        "selection range exceeds contiguous dataset storage".into(),
+                    ));
+                }
+                let start = addr.checked_add(offset).ok_or_else(|| {
+                    Error::InvalidFormat("selection read address overflow".into())
+                })?;
+                guard.reader.seek(start)?;
+                guard.reader.read_exact(output)
+            },
+        )
     }
 
     fn validate_slice_output_len(actual: usize, expected: usize) -> Result<()> {
@@ -521,6 +551,15 @@ impl Dataset {
                 let total_out = Self::selection_output_elements(&out_shape)?;
                 usize_from_u64(total_out, "hyperslab selection element count")
             }
+            Selection::Spans(spans) => {
+                if !selection.select_valid(shape) {
+                    return Err(Error::InvalidFormat(format!(
+                        "hyperslab span selection of rank {} exceeds the dataset extent",
+                        spans.rank()
+                    )));
+                }
+                usize_from_u64(spans.nelem(), "hyperslab span selection element count")
+            }
             _ => {
                 let slices = selection.to_slices(shape);
                 Self::validate_selection_slices(shape, &slices)?;
@@ -557,7 +596,7 @@ impl Dataset {
         info.layout.layout_class == LayoutClass::Chunked
             && shape == info.dataspace.dims
             && match selection {
-                Selection::Points(_) => true,
+                Selection::Points(_) | Selection::Spans(_) => true,
                 Selection::Slice(slices) => slices.iter().any(|slice| slice.step != 1),
                 Selection::Hyperslab(dims) => dims
                     .iter()
@@ -671,6 +710,55 @@ impl Dataset {
             }
         }
         Ok(())
+    }
+
+    /// Gather a selection from a fully read row-major buffer into a new vector.
+    fn extract_visited_selection<T: crate::hl::types::H5Type>(
+        all_data: &[T],
+        shape: &[u64],
+        selection: &Selection,
+        count: usize,
+    ) -> Result<Vec<T>> {
+        let strides = Self::row_major_strides(shape)?;
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(count)
+            .map_err(|err| Error::InvalidFormat(format!("selection allocation failed: {err}")))?;
+        selection.visit_points(shape, |point| {
+            let index = Self::linear_index(point, &strides)?;
+            let value = all_data.get(index).ok_or_else(|| {
+                Error::InvalidFormat("selection coordinate exceeds dataset storage".into())
+            })?;
+            result.push(*value);
+            Ok(())
+        })?;
+        Self::validate_slice_output_len(result.len(), count)?;
+        Ok(result)
+    }
+
+    /// Gather a selection from a fully read row-major buffer by visiting its
+    /// coordinates in selection order.
+    fn extract_visited_selection_into<T: crate::hl::types::H5Type>(
+        all_data: &[T],
+        shape: &[u64],
+        selection: &Selection,
+        out: &mut [T],
+    ) -> Result<()> {
+        let strides = Self::row_major_strides(shape)?;
+        let mut written = 0usize;
+        selection.visit_points(shape, |point| {
+            let index = Self::linear_index(point, &strides)?;
+            let value = all_data.get(index).ok_or_else(|| {
+                Error::InvalidFormat("selection coordinate exceeds dataset storage".into())
+            })?;
+            let slot = out
+                .get_mut(written)
+                .ok_or_else(|| Error::InvalidFormat("selection output overflow".into()))?;
+            *slot = *value;
+            written += 1;
+            Ok(())
+        })?;
+        Self::validate_slice_output_len(written, out.len())
     }
 
     fn extract_point_selection<T: crate::hl::types::H5Type>(
@@ -1197,10 +1285,23 @@ impl Dataset {
     }
 }
 
+/// Default contiguous-storage sieve buffer size, matching libhdf5's
+/// `H5D_ACS_DATA_SIEVE_BUF_SIZE` default (64 KiB, `H5Pset_sieve_buf_size`).
+const CONTIGUOUS_SIEVE_BUF_SIZE: usize = 64 * 1024;
+
+/// Read the selected elements of contiguous storage into `output` in
+/// selection order.
+///
+/// `storage_len` is the logical byte length of the dataset storage and bounds
+/// the sieve window. Runs smaller than `sieve_size` are served through a sieve
+/// buffer, like `H5D__contig_readvv_sieve_cb`, so nearby elements share one
+/// storage read; a `sieve_size` of zero reads every run directly.
 fn read_contiguous_selection_runs(
     selection: &Selection,
     shape: &[u64],
     elem_size: usize,
+    storage_len: u64,
+    sieve_size: usize,
     output: &mut [u8],
     read_range: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<()> {
@@ -1217,9 +1318,16 @@ fn read_contiguous_selection_runs(
                 .ok_or_else(|| Error::InvalidFormat("selection byte offset overflow".into()))?;
             return read_range(offset, output);
         }
+        Selection::Points(points) => {
+            let mut sieve = ContiguousSieve::new(storage_len, sieve_size);
+            return read_contiguous_point_runs(
+                points, shape, elem_size, output, &mut sieve, read_range,
+            );
+        }
         _ => {}
     }
 
+    let mut sieve = ContiguousSieve::new(storage_len, sieve_size);
     let mut written = 0usize;
     visit_contiguous_selection_runs(
         shape,
@@ -1230,7 +1338,7 @@ fn read_contiguous_selection_runs(
                 .checked_add(len)
                 .filter(|&end| end <= output.len())
                 .ok_or_else(|| Error::InvalidFormat("selection output overflow".into()))?;
-            read_range(addr, &mut output[written..end])?;
+            sieve.read(addr, &mut output[written..end], read_range)?;
             written = end;
             Ok(())
         },
@@ -1241,6 +1349,127 @@ fn read_contiguous_selection_runs(
         ));
     }
     Ok(())
+}
+
+/// Read an explicit point list from contiguous storage.
+///
+/// Values are written in the requested point order (duplicates included), but
+/// storage is visited in ascending byte order so the sieve window is reused
+/// by every nearby point instead of being refilled for each element.
+fn read_contiguous_point_runs(
+    points: &[Vec<u64>],
+    shape: &[u64],
+    elem_size: usize,
+    output: &mut [u8],
+    sieve: &mut ContiguousSieve,
+    read_range: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let expected = points
+        .len()
+        .checked_mul(elem_size)
+        .ok_or_else(|| Error::InvalidFormat("selection output overflow".into()))?;
+    if expected != output.len() {
+        return Err(Error::InvalidFormat(
+            "selection element count does not match output".into(),
+        ));
+    }
+    let elem_bytes = u64_from_usize(elem_size, "selection datatype size")?;
+    let mut order = Vec::new();
+    order
+        .try_reserve_exact(points.len())
+        .map_err(|err| Error::InvalidFormat(format!("selection allocation failed: {err}")))?;
+    for (index, point) in points.iter().enumerate() {
+        order.push((
+            contiguous_point_byte_offset(point, shape, elem_bytes)?,
+            index,
+        ));
+    }
+    if !order.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+        order.sort_unstable();
+    }
+    for (addr, index) in order {
+        let start = index * elem_size;
+        sieve.read(addr, &mut output[start..start + elem_size], read_range)?;
+    }
+    Ok(())
+}
+
+/// Return the byte offset of one point in row-major contiguous storage.
+fn contiguous_point_byte_offset(point: &[u64], shape: &[u64], elem_bytes: u64) -> Result<u64> {
+    if point.len() != shape.len() {
+        return Err(Error::InvalidFormat(format!(
+            "selection point rank {} does not match dataspace rank {}",
+            point.len(),
+            shape.len()
+        )));
+    }
+    point
+        .iter()
+        .zip(shape)
+        .try_fold(0u64, |index, (&coord, &extent)| {
+            index.checked_mul(extent)?.checked_add(coord)
+        })
+        .and_then(|index| index.checked_mul(elem_bytes))
+        .ok_or_else(|| Error::InvalidFormat("selection byte offset overflow".into()))
+}
+
+/// Data sieve over contiguous storage, after libhdf5's
+/// `H5D__contig_readvv_sieve_cb`: a request that lies inside the cached
+/// window is copied from it; a request at least as large as the sieve buffer
+/// is read directly; anything else refills the window starting at the
+/// request, clamped to the end of the storage.
+struct ContiguousSieve {
+    buf: Vec<u8>,
+    start: u64,
+    len: usize,
+    storage_len: u64,
+    sieve_size: usize,
+}
+
+impl ContiguousSieve {
+    fn new(storage_len: u64, sieve_size: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            len: 0,
+            storage_len,
+            sieve_size,
+        }
+    }
+
+    fn read(
+        &mut self,
+        addr: u64,
+        output: &mut [u8],
+        read_range: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let len = u64_from_usize(output.len(), "selection byte length")?;
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| Error::InvalidFormat("selection read address overflow".into()))?;
+        let window_end = self.start + u64_from_usize(self.len, "sieve length")?;
+        if self.len != 0 && addr >= self.start && end <= window_end {
+            let offset = usize_from_u64(addr - self.start, "sieve offset")?;
+            output.copy_from_slice(&self.buf[offset..offset + output.len()]);
+            return Ok(());
+        }
+        if output.len() >= self.sieve_size || end > self.storage_len {
+            // Large requests bypass the sieve; out-of-range requests are left
+            // to `read_range`, which reports them.
+            return read_range(addr, output);
+        }
+        let window = (self.storage_len - addr).min(u64_from_usize(self.sieve_size, "sieve size")?);
+        let window = usize_from_u64(window, "sieve length")?;
+        self.len = 0;
+        if self.buf.len() < window {
+            self.buf.resize(window, 0);
+        }
+        read_range(addr, &mut self.buf[..window])?;
+        self.start = addr;
+        self.len = window;
+        output.copy_from_slice(&self.buf[..output.len()]);
+        Ok(())
+    }
 }
 
 fn copy_h5_values<T: crate::hl::types::H5Type>(values: &[T], context: &str) -> Result<Vec<T>> {
