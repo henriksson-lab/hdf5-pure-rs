@@ -16,7 +16,7 @@ fn int(size: u32, signed: bool, big_endian: bool) -> RuntimeDatatype {
     b.extend_from_slice(&size.to_le_bytes());
     b.extend_from_slice(&0u16.to_le_bytes());
     b.extend_from_slice(&((size * 8) as u16).to_le_bytes());
-    H5Tdecode(&b).unwrap()
+    H5T__decode_message(&b).unwrap()
 }
 
 fn f64_le() -> RuntimeDatatype {
@@ -26,7 +26,7 @@ fn f64_le() -> RuntimeDatatype {
     b.extend_from_slice(&64u16.to_le_bytes());
     b.extend_from_slice(&[52, 11, 0, 52]);
     b.extend_from_slice(&1023u32.to_le_bytes());
-    H5Tdecode(&b).unwrap()
+    H5T__decode_message(&b).unwrap()
 }
 
 fn member_names(dtype: &RuntimeDatatype) -> Vec<(String, usize)> {
@@ -272,4 +272,15 @@ fn bit_helpers_treat_the_buffer_as_one_bit_vector() {
         H5T__bit_find(&[0x04], 0, 8, H5TBitSearchDirection::Lsb, true),
         Some(2)
     );
+}
+
+#[test]
+fn h5tencode_image_has_the_libhdf5_header() {
+    // libhdf5 2.4.0 H5Tencode(H5T_STD_I32LE).
+    let expected = [3u8, 0, 0x10, 0x08, 0, 0, 4, 0, 0, 0, 0, 0, 0x20, 0];
+    let mut encoded = Vec::new();
+    H5Tencode_into(&int(4, true, false), &mut encoded).unwrap();
+    assert_eq!(encoded, expected);
+    assert_eq!(H5Tget_size(&H5Tdecode(&expected).unwrap()), 4);
+    assert!(H5Tdecode(&expected[2..]).is_err());
 }

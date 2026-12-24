@@ -269,9 +269,29 @@ pub fn H5T_reclaim_cb(dtype: &RuntimeDatatype, data: &mut Vec<u8>) {
     H5Treclaim(dtype, data);
 }
 
-/// Encode a datatype to its on-disk representation.
+/// Message ID and encode version that prefix an `H5Tencode` image (H5T.c
+/// `H5T_encode`: `H5O_DTYPE_ID`, `H5T_ENCODE_VERSION`).
+const H5O_DTYPE_ID: u8 = 3;
+const H5T_ENCODE_VERSION: u8 = 0;
+
+/// Encode a datatype as `H5Tencode` does (H5T.c `H5T_encode`): the
+/// datatype message ID and encode version, then the datatype message.
 #[allow(non_snake_case)]
 pub fn H5Tencode_into(dtype: &RuntimeDatatype, out: &mut Vec<u8>) -> Result<()> {
+    let mut message = Vec::new();
+    encode_message_image_into(dtype, &mut message)?;
+    out.try_reserve_exact(message.len() + 2)
+        .map_err(|err| Error::InvalidFormat(format!("datatype output allocation failed: {err}")))?;
+    out.clear();
+    out.push(H5O_DTYPE_ID);
+    out.push(H5T_ENCODE_VERSION);
+    out.extend_from_slice(&message);
+    Ok(())
+}
+
+/// Encode a datatype's on-disk datatype message (no `H5Tencode` header),
+/// validating it with the message decoder.
+fn encode_message_image_into(dtype: &RuntimeDatatype, out: &mut Vec<u8>) -> Result<()> {
     let len = 8usize
         .checked_add(dtype.message.properties.len())
         .ok_or_else(|| Error::InvalidFormat("datatype image length overflow".into()))?;
@@ -300,9 +320,22 @@ pub fn H5Tencode(dtype: &RuntimeDatatype) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decode a datatype from its on-disk representation.
+/// Decode an `H5Tencode` image (H5T.c `H5T_decode`): it must start with
+/// the datatype message ID and encode version 0.
 #[allow(non_snake_case)]
 pub fn H5Tdecode(bytes: &[u8]) -> Result<RuntimeDatatype> {
+    match bytes {
+        [H5O_DTYPE_ID, H5T_ENCODE_VERSION, message @ ..] => H5T__decode_message(message),
+        [H5O_DTYPE_ID, _, ..] => Err(Error::InvalidFormat(
+            "unknown version of encoded datatype".into(),
+        )),
+        _ => Err(Error::InvalidFormat("not an encoded datatype".into())),
+    }
+}
+
+/// Decode a bare on-disk datatype message into a transient datatype.
+#[allow(non_snake_case)]
+pub fn H5T__decode_message(bytes: &[u8]) -> Result<RuntimeDatatype> {
     Ok(RuntimeDatatype {
         name: None,
         message: DatatypeMessage::decode(bytes)?,
@@ -2323,7 +2356,7 @@ pub fn H5Tinsert(
     // A member with a newer encoding upgrades the parent first
     // (H5T__insert -> H5T__upgrade_version, H5Tcompound.c).
     let mut encoded_member = Vec::new();
-    H5Tencode_into(&member, &mut encoded_member)?;
+    encode_message_image_into(&member, &mut encoded_member)?;
     let mut next = if member.message.version > dtype.message.version {
         upgrade_datatype_message(&dtype.message, member.message.version)?
     } else {
@@ -2493,7 +2526,7 @@ pub fn H5Tarray_create2(base: &RuntimeDatatype, dims: &[u64]) -> Result<RuntimeD
     let version = base.message.version.max(2);
 
     let mut base_image = Vec::new();
-    H5Tencode_into(base, &mut base_image)?;
+    encode_message_image_into(base, &mut base_image)?;
     let mut properties = vec![dims_u32.len() as u8];
     if version < 3 {
         properties.extend_from_slice(&[0; 3]);
@@ -2526,7 +2559,7 @@ pub fn H5Tarray_create2(base: &RuntimeDatatype, dims: &[u64]) -> Result<RuntimeD
 #[allow(non_snake_case)]
 pub fn H5Tvlen_create(base: &RuntimeDatatype) -> Result<RuntimeDatatype> {
     let mut base_image = Vec::new();
-    H5Tencode_into(base, &mut base_image)?;
+    encode_message_image_into(base, &mut base_image)?;
     // hvl_t: a size_t length and a pointer.
     let size = (std::mem::size_of::<usize>() + std::mem::size_of::<*const u8>()) as u32;
     Ok(new_derived_datatype(
@@ -11775,7 +11808,7 @@ mod tests {
 
     fn compound_fields(dtype: &RuntimeDatatype) -> Vec<(String, usize, u32)> {
         let mut image = Vec::new();
-        H5Tencode_into(dtype, &mut image).unwrap();
+        encode_message_image_into(dtype, &mut image).unwrap();
         DatatypeMessage::decode(&image)
             .unwrap()
             .compound_fields_iter()
@@ -11863,7 +11896,10 @@ mod tests {
         dtype.message.properties[2..4].copy_from_slice(&32u16.to_le_bytes());
         let mut image = Vec::new();
         H5Tencode_into(&dtype, &mut image).unwrap();
+        assert_eq!(&image[..2], &[3, 0]);
         let decoded = H5Tdecode(&image).unwrap();
+        assert!(H5Tdecode(&image[2..]).is_err());
+        assert!(H5Tdecode(&[&[3u8, 1][..], &image[2..]].concat()).is_err());
         assert_eq!(decoded.message.version, dtype.message.version);
         assert_eq!(decoded.message.class, dtype.message.class);
         assert_eq!(decoded.message.class_bits, dtype.message.class_bits);
