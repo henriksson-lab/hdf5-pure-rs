@@ -209,6 +209,12 @@ impl ChunkedDatasetStream {
         payload: &[u8],
     ) -> Result<()> {
         self.check_coords(coords)?;
+        // H5Dwrite_chunk refuses an empty buffer.
+        if payload.is_empty() {
+            return Err(Error::InvalidFormat(
+                "encoded chunk payload is empty".into(),
+            ));
+        }
         if !self.seen.insert(coords.to_vec()) {
             return Err(Error::InvalidFormat(format!(
                 "chunk at {coords:?} was already written"

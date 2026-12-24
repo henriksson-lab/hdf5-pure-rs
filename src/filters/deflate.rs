@@ -29,11 +29,8 @@ pub fn decompress_with_hint_into(
     decoder
         .read_to_end(&mut decoded)
         .map_err(|e| Error::InvalidFormat(format!("deflate decompression failed: {e}")))?;
-    if decoder.total_in() != data.len() as u64 {
-        return Err(Error::InvalidFormat(
-            "deflate decompression left trailing input bytes".into(),
-        ));
-    }
+    // Bytes after the end of the zlib stream are ignored, as libhdf5's
+    // inflate loop stops at Z_STREAM_END (H5Zdeflate.c).
     out.extend_from_slice(&decoded);
     Ok(())
 }
@@ -64,11 +61,8 @@ pub(crate) fn decompress_bounded_into(
             "deflate decompression output exceeds {limit} bytes"
         )));
     }
-    if decoder.total_in() != data.len() as u64 {
-        return Err(Error::InvalidFormat(
-            "deflate decompression left trailing input bytes".into(),
-        ));
-    }
+    // Bytes after the end of the zlib stream are ignored, as libhdf5's
+    // inflate loop stops at Z_STREAM_END (H5Zdeflate.c).
     out.extend_from_slice(&decoded);
     Ok(())
 }
@@ -135,11 +129,8 @@ pub(crate) fn decompress_exact_in_place(data: &[u8], out: &mut [u8]) -> Result<(
             decoder.total_out()
         )));
     }
-    if decoder.total_in() != data.len() as u64 {
-        return Err(Error::InvalidFormat(
-            "deflate decompression left trailing input bytes".into(),
-        ));
-    }
+    // Bytes after the end of the zlib stream are ignored, as libhdf5's
+    // inflate loop stops at Z_STREAM_END (H5Zdeflate.c).
     Ok(())
 }
 
@@ -179,19 +170,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deflate_vec_decode_preserves_output_on_trailing_input() {
+    fn deflate_decode_ignores_bytes_after_the_stream() {
         let mut encoded = Vec::new();
         compress_into(b"payload", 6, &mut encoded).unwrap();
         encoded.extend_from_slice(b"trailing");
 
-        let mut out = b"stale".to_vec();
-        let err = decompress_into(&encoded, &mut out).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("deflate decompression left trailing input bytes"),
-            "unexpected error: {err}"
-        );
-        assert_eq!(out, b"stale");
+        let mut out = Vec::new();
+        decompress_into(&encoded, &mut out).unwrap();
+        assert_eq!(out, b"payload");
     }
 
     #[test]

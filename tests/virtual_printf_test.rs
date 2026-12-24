@@ -229,8 +229,11 @@ for view, expected in [(h5py.h5d.VDS_LAST_AVAILABLE, last), (h5py.h5d.VDS_FIRST_
         (VdsView::LastAvailable, 1, [14, 9, 9]),
         (VdsView::FirstMissing, 0, [6, 11, 0]),
     ] {
+        // The h5py reference uses a printf gap of 1 for the last-available view.
+        let gap = u64::from(view == VdsView::LastAvailable);
         let access = DatasetAccess::new()
             .with_virtual_view(view)
+            .with_virtual_printf_gap(gap)
             .with_virtual_missing_source_policy(VdsMissingSourcePolicy::Fill);
         for (series, width) in ["sparse", "trailing", "leading"].into_iter().zip(widths) {
             let dataset = file.dataset(series).unwrap();

@@ -2273,7 +2273,7 @@ fn test_unsupported_filters_fail_explicitly() {
 }
 
 #[test]
-fn test_deflate_filter_rejects_trailing_bytes_without_expected_size() {
+fn test_deflate_filter_ignores_trailing_bytes_as_libhdf5_does() {
     let mut encoded = Vec::new();
     hdf5_pure_rust::filters::deflate::compress_into(b"deflate payload", 6, &mut encoded).unwrap();
     encoded.extend_from_slice(b"junk");
@@ -2288,13 +2288,9 @@ fn test_deflate_filter_rejects_trailing_bytes_without_expected_size() {
         }],
     };
 
-    let err = hdf5_pure_rust::filters::apply_pipeline_reverse(&encoded, &pipeline, 1)
-        .expect_err("deflate chunks with trailing bytes should fail");
-    assert!(
-        err.to_string()
-            .contains("deflate decompression left trailing input bytes"),
-        "unexpected error: {err}"
-    );
+    // libhdf5's inflate loop stops at the end of the zlib stream.
+    let decoded = hdf5_pure_rust::filters::apply_pipeline_reverse(&encoded, &pipeline, 1).unwrap();
+    assert_eq!(decoded, b"deflate payload");
 }
 
 #[cfg(not(feature = "blosc"))]

@@ -86,14 +86,17 @@ fn vlen_writer_does_not_materialize_disabled_or_raw_fills() {
     let path = dir.path().join("vlen_unwritten_padding.h5");
     {
         let mut file = WritableFile::create(&path).unwrap();
-        file.new_dataset_builder("never")
+        // libhdf5 refuses fill time NEVER for variable-length data
+        // (H5D__create): unwritten elements would hold garbage heap IDs.
+        assert!(file
+            .new_dataset_builder("never")
             .shape(&[2])
             .max_shape(&[8])
             .chunk(&[4])
             .fill_properties(1, FILL_TIME_NEVER)
             .vlen_utf8_fill_value("missing")
             .write_vlen_utf8_strings(&["a", "b"])
-            .unwrap();
+            .is_err());
         file.new_dataset_builder("raw_descriptor")
             .shape(&[2])
             .max_shape(&[8])
@@ -105,11 +108,12 @@ fn vlen_writer_does_not_materialize_disabled_or_raw_fills() {
     }
 
     let mut file = MutableFile::open_rw(&path).unwrap();
-    for name in ["never", "raw_descriptor"] {
-        file.resize_dataset(name, &[4]).unwrap();
-        assert_eq!(
-            file.dataset(name).unwrap().read_strings().unwrap(),
-            ["a", "b", "", ""]
-        );
-    }
+    file.resize_dataset("raw_descriptor", &[4]).unwrap();
+    assert_eq!(
+        file.dataset("raw_descriptor")
+            .unwrap()
+            .read_strings()
+            .unwrap(),
+        ["a", "b", "", ""]
+    );
 }

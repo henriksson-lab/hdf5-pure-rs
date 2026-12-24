@@ -130,10 +130,11 @@ pub fn decompress_into(data: &[u8], client_data: &[u32], out: &mut Vec<u8>) -> R
 
     if let Some(raw) = full_precision_raw {
         decoded.copy_from_slice(raw);
-        // libhdf5 writes full-width elements in native byte order. For
-        // elements narrower than its minimum-value word, that word also
-        // distinguishes native chunks from older Rust chunks in file order.
-        if size < C_MINVAL_SIZE && minval_size == C_MINVAL_SIZE && order != NATIVE_ORDER {
+        // libhdf5 writes full-width elements in native byte order, at every
+        // element size (H5Zscaleoffset.c, H5Z__scaleoffset_convert). For
+        // elements narrower than its minimum-value word, a narrow word marks
+        // older Rust chunks written in file order.
+        if minval_size == C_MINVAL_SIZE && order != NATIVE_ORDER {
             for element in decoded.chunks_exact_mut(size) {
                 element.reverse();
             }
@@ -354,7 +355,7 @@ pub fn scaleoffset_compress_into(
 
     if minbits == size * 8 {
         encoded.extend_from_slice(&data[..expected]);
-        if c_full_width && order != NATIVE_ORDER {
+        if order != NATIVE_ORDER {
             for element in encoded[HEADER_LEN..].chunks_exact_mut(size) {
                 element.reverse();
             }

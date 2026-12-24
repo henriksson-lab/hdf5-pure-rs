@@ -592,14 +592,10 @@ impl Dataset {
         let Selection::Slice(slices) = selection else {
             return None;
         };
-        let filtered = info
-            .filter_pipeline
-            .as_ref()
-            .is_some_and(|pipeline| !pipeline.filters.is_empty());
-        // Validate the selected payload. The fallback's typed whole-dataset
-        // read can reject otherwise valid selections on an unrelated value.
+        // Step-1 slices of chunked data read only the chunks they touch
+        // (and validate only the selected payload), instead of reading the
+        // whole dataset and extracting.
         if info.layout.layout_class != LayoutClass::Chunked
-            || !(filtered || T::requires_validation())
             || shape != info.dataspace.dims
             || shape.len() != slices.len()
             || slices.iter().zip(shape).any(|(slice, &extent)| {

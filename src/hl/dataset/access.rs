@@ -23,6 +23,7 @@ pub struct DatasetAccess {
     pub(super) virtual_view: VdsView,
     pub(super) virtual_prefix: Option<PathBuf>,
     pub(super) virtual_missing_source_policy: VdsMissingSourcePolicy,
+    virtual_printf_gap: u64,
     append_flush: bool,
     efile_prefix: Option<PathBuf>,
     io_threads: bool,
@@ -34,6 +35,7 @@ impl Default for DatasetAccess {
             virtual_view: VdsView::LastAvailable,
             virtual_prefix: None,
             virtual_missing_source_policy: VdsMissingSourcePolicy::Error,
+            virtual_printf_gap: 0,
             append_flush: false,
             efile_prefix: None,
             io_threads: true,
@@ -76,6 +78,23 @@ impl DatasetAccess {
     pub fn with_virtual_missing_source_policy(mut self, policy: VdsMissingSourcePolicy) -> Self {
         self.virtual_missing_source_policy = policy;
         self
+    }
+
+    /// How many missing printf-named source files in a row an unlimited
+    /// VDS looks past when finding its extent (`H5Pset_virtual_printf_gap`;
+    /// default 0: stop at the first missing one).
+    pub fn with_virtual_printf_gap(mut self, gap: u64) -> Self {
+        self.virtual_printf_gap = gap;
+        self
+    }
+
+    /// See [`with_virtual_printf_gap`](Self::with_virtual_printf_gap).
+    pub fn set_virtual_printf_gap(&mut self, gap: u64) {
+        self.virtual_printf_gap = gap;
+    }
+
+    pub fn virtual_printf_gap(&self) -> u64 {
+        self.virtual_printf_gap
     }
 
     pub fn virtual_view(&self) -> VdsView {

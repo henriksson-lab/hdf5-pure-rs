@@ -1712,9 +1712,42 @@ impl Dataset {
             .len()
             .checked_mul(element_size)
             .ok_or_else(|| Error::InvalidFormat("virtual source selection size overflow".into()))?;
+        let mut guard = self.inner.lock();
+        // Every selected element is read from the source's storage, so an
+        // element larger than that storage (or storage past the end of the
+        // file) is a corrupt header, not a reason to allocate.
+        let element_bytes = u64::try_from(element_size)
+            .map_err(|_| Error::InvalidFormat("virtual source element size overflow".into()))?;
+        match info.layout.layout_class {
+            LayoutClass::Compact => {
+                let stored = info.layout.compact_data.as_deref().map_or(0, <[u8]>::len);
+                if element_size > stored {
+                    return Err(Error::InvalidFormat(
+                        "virtual source element is larger than its compact data".into(),
+                    ));
+                }
+            }
+            LayoutClass::Contiguous => {
+                let (Some(addr), Some(size)) =
+                    (info.layout.contiguous_addr, info.layout.contiguous_size)
+                else {
+                    return Err(Error::InvalidFormat(
+                        "contiguous virtual source has no storage".into(),
+                    ));
+                };
+                if element_bytes > size {
+                    return Err(Error::InvalidFormat(
+                        "virtual source element is larger than its storage".into(),
+                    ));
+                }
+                guard
+                    .reader
+                    .ensure_range_in_file(addr, size, "contiguous virtual source")?;
+            }
+            _ => {}
+        }
         let mut raw = vec![0; len];
         let mut written = 0usize;
-        let mut guard = self.inner.lock();
         visit_contiguous_selection_runs(
             &info.dataspace.dims,
             element_size,
@@ -2099,7 +2132,29 @@ impl Dataset {
                 &mut blocks,
             )?;
         }
-        Ok(blocks)
+        Ok(Self::printf_blocks_within_gap(
+            blocks,
+            access.virtual_printf_gap(),
+        ))
+    }
+
+    /// The blocks libhdf5 finds probing block numbers in order: it stops
+    /// once `gap + 1` numbers in a row are missing (H5D__virtual_set_extent_unlim,
+    /// `printf_gap`), so files past such a hole are not part of the extent.
+    fn printf_blocks_within_gap(mut blocks: Vec<u64>, gap: u64) -> Vec<u64> {
+        blocks.sort_unstable();
+        blocks.dedup();
+        let mut next = 0u64;
+        let mut kept = 0;
+        for &block in &blocks {
+            if block - next.min(block) > gap {
+                break;
+            }
+            next = block.saturating_add(1);
+            kept += 1;
+        }
+        blocks.truncate(kept);
+        blocks
     }
 
     fn collect_virtual_printf_file_blocks(
@@ -2578,26 +2633,26 @@ impl Dataset {
                         printf.shape_extent
                     }
                 } else {
-                    let declared = if printf_axes[dim] || source_info.is_none() {
-                        Self::virtual_mapping_declared_output_extent(&mapping.virtual_select, dim)?
-                    } else {
-                        None
-                    };
+                    // A bounded virtual selection fixes the extent by itself
+                    // (H5D__virtual_store_layout / H5S_SELECT_BOUNDS); only
+                    // an unlimited one takes it from the source.
+                    let declared =
+                        Self::virtual_mapping_declared_output_extent(&mapping.virtual_select, dim)?;
                     if printf_axes[dim] {
                         if let Some(declared) = declared {
                             min_extents[dim] = min_extents[dim].max(declared);
                             continue;
                         }
                     }
-                    if let Some(source_info) = source_info {
+                    if let Some(declared) = declared {
+                        declared
+                    } else if let Some(source_info) = source_info {
                         Self::virtual_mapping_output_extent(
                             &mapping.source_select,
                             &mapping.virtual_select,
                             &source_info.dataspace.dims,
                             dim,
                         )?
-                    } else if let Some(declared) = declared {
-                        declared
                     } else {
                         continue;
                     }
@@ -2682,6 +2737,11 @@ impl Dataset {
         source_dims: &[u64],
         dim: usize,
     ) -> Result<u64> {
+        if dim >= source_dims.len() {
+            return Err(Error::InvalidFormat(
+                "virtual mapping source has fewer dimensions than the virtual dataset".into(),
+            ));
+        }
         match virtual_select {
             VirtualSelection::All => Ok(source_dims[dim]),
             VirtualSelection::Points(points) => {

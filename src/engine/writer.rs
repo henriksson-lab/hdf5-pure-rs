@@ -206,10 +206,6 @@ pub(crate) enum ChunkIndexEntries<'a> {
         slots: &'a [(usize, ChunkBTreeEntry)],
         len: usize,
     },
-    Reordered {
-        entries: &'a ChunkIndexEntries<'a>,
-        order: &'a [usize],
-    },
     Sequential {
         first_addr: u64,
         chunk_size: u32,
@@ -218,8 +214,8 @@ pub(crate) enum ChunkIndexEntries<'a> {
     },
 }
 
-/// A [`ChunkIndexEntries::Reordered`] slot with no chunk (address undefined).
-const NO_CHUNK: usize = usize::MAX;
+/// Chunks by index slot, sorted, and the index's slot count.
+type SlotEntries = (Vec<(usize, ChunkBTreeEntry)>, usize);
 
 /// Index-array slot order for chunks written in the current extent's
 /// row-major order. A fixed array holds one element per chunk of the
@@ -229,47 +225,64 @@ const NO_CHUNK: usize = usize::MAX;
 /// H5D__chunk_set_info_real, H5Dchunk.c:744-765). An extensible array uses
 /// the same grid with the unlimited dimension moved first
 /// (H5D__earray_idx_get_addr, swizzled_max_down_chunks; [`ChunkGrid`]) and
-/// holds elements up to the highest one set. For each slot, the index of the
-/// chunk in current row-major order, or [`NO_CHUNK`]; `None` when the two
-/// orders coincide.
+/// holds elements up to the highest one set. Returns the chunks of
+/// `entries` (in current row-major order) by slot, sorted, with the index's
+/// slot count; `None` when the two orders coincide. Memory follows the
+/// chunks, not the slots: a large maximum extent costs nothing here.
 ///
 /// [`ChunkGrid`]: crate::format::chunk_grid::ChunkGrid
-fn chunk_slot_order(
+fn chunk_slot_entries(
+    entries: &ChunkIndexEntries<'_>,
     max_shape: &[u64],
     chunk_dims: &[u64],
     n_chunks_per_dim: &[usize],
     fixed_array: bool,
-) -> Result<Option<Vec<usize>>> {
+) -> Result<Option<SlotEntries>> {
     let grid = crate::format::chunk_grid::ChunkGrid::new(max_shape, chunk_dims)?;
     let total: usize = n_chunks_per_dim.iter().product();
-    let slots = (0..total)
-        .map(|i| {
-            let coords = chunk_coords_from_linear_index(n_chunks_per_dim, chunk_dims, i)?;
-            grid.index(&coords)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(total).map_err(|err| {
+        Error::InvalidFormat(format!("chunk slot table allocation failed: {err}"))
+    })?;
+    let mut in_order = true;
+    for i in 0..total {
+        let coords = chunk_coords_from_linear_index(n_chunks_per_dim, chunk_dims, i)?;
+        let slot = grid.index(&coords)?;
+        in_order &= slot == i;
+        let (child_addr, chunk_size, filter_mask) = entries.entry_at(i)?;
+        if child_addr != UNDEF_ADDR {
+            slots.push((
+                slot,
+                ChunkBTreeEntry {
+                    coords: Vec::new(),
+                    chunk_size,
+                    filter_mask,
+                    child_addr,
+                },
+            ));
+        }
+    }
     let len = if fixed_array {
         usize::try_from(
             max_shape
                 .iter()
                 .zip(chunk_dims)
                 .map(|(&m, &c)| m.div_ceil(c))
-                .product::<u64>(),
+                .try_fold(1u64, |acc, n| acc.checked_mul(n))
+                .ok_or_else(|| Error::InvalidFormat("fixed-array element count overflow".into()))?,
         )
         .map_err(|_| Error::InvalidFormat("fixed-array element count exceeds usize".into()))?
     } else {
-        slots.iter().max().map_or(0, |&m| m + 1)
+        slots.iter().map(|(slot, _)| slot + 1).max().unwrap_or(0)
     };
-    if len == total && slots.iter().enumerate().all(|(i, &slot)| i == slot) {
+    if len == total && in_order {
         return Ok(None);
     }
-    let mut order = vec![NO_CHUNK; len];
-    for (i, slot) in slots.into_iter().enumerate() {
-        *order
-            .get_mut(slot)
-            .ok_or_else(|| Error::InvalidFormat("chunk slot exceeds index size".into()))? = i;
+    slots.sort_unstable_by_key(|(slot, _)| *slot);
+    if slots.last().is_some_and(|(slot, _)| *slot >= len) {
+        return Err(Error::InvalidFormat("chunk slot exceeds index size".into()));
     }
-    Ok(Some(order))
+    Ok(Some((slots, len)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +317,6 @@ impl<'a> ChunkIndexEntries<'a> {
         match self {
             Self::Materialized(entries) => entries.len(),
             Self::SparseSlots { len, .. } => *len,
-            Self::Reordered { order, .. } => order.len(),
             Self::Sequential { count, .. } => *count,
         }
     }
@@ -330,15 +342,6 @@ impl<'a> ChunkIndexEntries<'a> {
                     }
                     Err(_) => Ok((UNDEF_ADDR, 0, 0)),
                 }
-            }
-            Self::Reordered { entries, order } => {
-                let source = order.get(index).ok_or_else(|| {
-                    Error::InvalidFormat("reordered chunk index slot out of bounds".into())
-                })?;
-                if *source == NO_CHUNK {
-                    return Ok((UNDEF_ADDR, 0, 0));
-                }
-                entries.entry_at(*source)
             }
             Self::Sequential {
                 first_addr,
@@ -743,9 +746,13 @@ impl DtypeSpec {
     fn encode_opaque_into(buf: &mut Vec<u8>, size: u32, tag: &str) -> Result<()> {
         validate_dtype_name(tag, "opaque datatype tag")?;
         Self::encode_opaque_header_into(buf, size, tag)?;
+        // The tag is padded to a multiple of eight bytes of its own length
+        // (H5O__dtype_encode_helper), not to an absolute buffer offset:
+        // inside a compound or array the type does not start aligned.
+        let tag_start = buf.len();
         buf.extend_from_slice(tag.as_bytes());
         buf.push(0);
-        while buf.len() % 8 != 0 {
+        while (buf.len() - tag_start) % 8 != 0 {
             buf.push(0);
         }
         Ok(())
@@ -1713,6 +1720,7 @@ const ALLOC_TIME_LATE: u8 = 2;
 const ALLOC_TIME_INCR: u8 = 3;
 /// `H5D_FILL_TIME_IFSET`.
 const FILL_TIME_IFSET: u8 = 2;
+const FILL_TIME_NEVER: u8 = 1;
 
 /// Message flags as libhdf5 sets them when it creates the message:
 /// datatype and fill value (H5Dint.c:1015,1019), filter pipeline
@@ -1732,8 +1740,11 @@ fn message_flags(msg_type: u16, layout_constant: bool) -> u8 {
 
 /// H5D__layout_oh_create (H5Dlayout.c:380-385): the layout message is
 /// constant only for early allocation, a non-compact layout, no filters and
-/// a non-empty dataspace.
-fn layout_message_is_constant(messages: &[(u16, &[u8])]) -> bool {
+/// a non-empty dataspace. libhdf5 has allocated the storage by then
+/// (H5D__alloc_storage); storage left unallocated (a resizable dataset with
+/// no chunks written) must stay changeable, or H5Dset_extent cannot record
+/// the storage it allocates.
+fn layout_message_is_constant(messages: &[(u16, &[u8])], sizeof_addr: u8, sizeof_size: u8) -> bool {
     let find = |t: u16| messages.iter().find(|(m, _)| *m == t).map(|(_, d)| *d);
     let (Some(layout), Some(fill), Some(space)) =
         (find(MSG_LAYOUT), find(MSG_FILL_VALUE), find(MSG_DATASPACE))
@@ -1743,7 +1754,20 @@ fn layout_message_is_constant(messages: &[(u16, &[u8])]) -> bool {
     let early = fill.first() == Some(&3) && fill.get(1).is_some_and(|f| f & 0x03 == 1);
     let compact = layout.get(1) == Some(&0);
     let filtered = find(MSG_FILTER_PIPELINE).is_some();
-    early && !compact && !filtered && dataspace_has_points(space)
+    if !(early && !compact && !filtered && dataspace_has_points(space)) {
+        return false;
+    }
+    let Ok(decoded) = crate::format::messages::data_layout::DataLayoutMessage::decode(
+        layout,
+        sizeof_addr,
+        sizeof_size,
+    ) else {
+        return false;
+    };
+    decoded
+        .chunk_index_addr
+        .or(decoded.contiguous_addr)
+        .is_some_and(|addr| !crate::io::reader::is_undef_addr(addr))
 }
 
 /// True unless a version-2 simple dataspace has a zero dimension (scalar
@@ -1788,7 +1812,15 @@ fn encode_fill_value_message_into(
     buf: &mut Vec<u8>,
     fill: Option<FillValueSpec<'_>>,
     default_alloc_time: u8,
+    contains_vlen: bool,
 ) -> Result<()> {
+    // Variable-length data must be initialized, or reading never-written
+    // elements dereferences garbage heap IDs (H5D__create, H5Dint.c).
+    if contains_vlen && fill.is_some_and(|fill| fill.fill_time == FILL_TIME_NEVER) {
+        return Err(Error::InvalidFormat(
+            "fill time NEVER is not allowed for datatypes with variable-length data".into(),
+        ));
+    }
     let Some(fill) = fill else {
         buf.extend_from_slice(&[3u8, default_alloc_time | (FILL_TIME_IFSET << 2)]);
         return Ok(());
@@ -1824,7 +1856,9 @@ fn encode_fill_value_message_into(
         );
         buf.extend_from_slice(value);
     } else {
-        flags |= 0x10;
+        // No value is libhdf5's default (zeros), flagged neither as user
+        // defined nor as undefined; "undefined" with fill time ALLOC is a
+        // state H5D__init_space refuses (H5Dint.c).
         buf.push(flags);
     }
     Ok(())
@@ -3430,7 +3464,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 .unwrap_or(ordered.len());
             ordered.insert(at, (MSG_ATTR_INFO, attr_info.as_slice()));
         }
-        let layout_constant = layout_message_is_constant(&ordered);
+        let layout_constant =
+            layout_message_is_constant(&ordered, self.sizeof_addr, self.sizeof_size);
         let mut message_refs: Vec<ObjectHeaderMessageRef<'_>> = ordered
             .iter()
             .map(|(msg_type, data)| ObjectHeaderMessageRef {
@@ -3716,7 +3751,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         layout_bytes.extend_from_slice(spec.data);
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_EARLY)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_EARLY,
+            spec.dtype.contains_vlen(),
+        )?;
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
             (MSG_DATATYPE, dtype_bytes),
@@ -3793,7 +3833,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         layout_bytes.extend_from_slice(spec.data);
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_EARLY)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_EARLY,
+            spec.dtype.contains_vlen(),
+        )?;
 
         let messages: Vec<(u16, &[u8])> = vec![
             (MSG_DATASPACE, &ds_bytes),
@@ -3850,7 +3895,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_LATE)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_LATE,
+            spec.dtype.contains_vlen(),
+        )?;
 
         let messages: Vec<(u16, &[u8])> = vec![
             (MSG_DATASPACE, &ds_bytes),
@@ -3969,7 +4019,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         let mut vlen_fill_data = Vec::new();
         let effective_fill = self.prepare_vlen_utf8_fill(fill, vlen_fill, &mut vlen_fill_data)?;
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, effective_fill, ALLOC_TIME_LATE)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            effective_fill,
+            ALLOC_TIME_LATE,
+            true,
+        )?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -4266,7 +4321,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             self.sizeof_size,
         )?;
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_LATE)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_LATE,
+            spec.dtype.contains_vlen(),
+        )?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -4487,6 +4547,7 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         attrs: &[AttrSpec],
         typed_vlen: Option<TypedVlenStrings<'_>>,
     ) -> Result<u64> {
+        let contains_vlen = spec.dtype.contains_vlen() || typed_vlen.is_some();
         self.ensure_child_name_available(parent, spec.name)?;
         validate_unique_attr_names(attrs)?;
         let mut dtype_bytes = Vec::new();
@@ -4883,7 +4944,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
                 self.sizeof_size,
             )?;
         } else if chunk_index_type == WriterChunkIndexType::FixedArray {
-            let order = chunk_slot_order(
+            let order = chunk_slot_entries(
+                chunk_index_entries,
                 spec.max_shape.unwrap_or(spec.shape),
                 chunk_dims,
                 &n_chunks_per_dim,
@@ -4891,11 +4953,8 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )?;
             let reordered;
             let chunk_index_entries = match &order {
-                Some(order) => {
-                    reordered = ChunkIndexEntries::Reordered {
-                        entries: chunk_index_entries,
-                        order,
-                    };
+                Some((slots, len)) => {
+                    reordered = ChunkIndexEntries::SparseSlots { slots, len: *len };
                     &reordered
                 }
                 None => chunk_index_entries,
@@ -4916,14 +4975,17 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             )?;
         } else if chunk_index_type == WriterChunkIndexType::ExtensibleArray {
             let max_shape = spec.max_shape.unwrap_or(spec.shape);
-            let order = chunk_slot_order(max_shape, chunk_dims, &n_chunks_per_dim, false)?;
+            let order = chunk_slot_entries(
+                chunk_index_entries,
+                max_shape,
+                chunk_dims,
+                &n_chunks_per_dim,
+                false,
+            )?;
             let reordered_entries;
             let chunk_index_entries = match &order {
-                Some(order) => {
-                    reordered_entries = ChunkIndexEntries::Reordered {
-                        entries: chunk_index_entries,
-                        order,
-                    };
+                Some((slots, len)) => {
+                    reordered_entries = ChunkIndexEntries::SparseSlots { slots, len: *len };
                     &reordered_entries
                 }
                 None => chunk_index_entries,
@@ -4970,7 +5032,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_INCR)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_INCR,
+            contains_vlen,
+        )?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -5499,7 +5566,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_INCR)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_INCR,
+            spec.dtype.contains_vlen(),
+        )?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -5678,7 +5750,12 @@ impl<W: Write + Seek> HdfFileWriter<W> {
         )?;
 
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill, ALLOC_TIME_INCR)?;
+        encode_fill_value_message_into(
+            &mut fill_value_bytes,
+            fill,
+            ALLOC_TIME_INCR,
+            spec.dtype.contains_vlen(),
+        )?;
 
         let mut messages: Vec<(u16, Vec<u8>)> = vec![
             (MSG_DATASPACE, ds_bytes),
@@ -5929,32 +6006,21 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             checked_usize_sum_writer(&[4, 1, 1, sa], "fixed-array chunk data block prefix size")?;
         let entry_count = entries.len();
         let paginated = entry_count > page_elements;
+        // Every page but the last holds `page_elements` elements, each page
+        // followed by its checksum (H5FA__dblock_alloc).
+        let full_page_len = page_elements
+            .checked_mul(raw_element_size)
+            .and_then(|len| len.checked_add(4))
+            .ok_or_else(|| Error::InvalidFormat("fixed-array chunk page size overflow".into()))?;
         let data_block_len = if paginated {
             let page_count = entry_count.div_ceil(page_elements);
             let page_init_len = page_count.div_ceil(8);
-            let mut pages_len = 0usize;
-            for page_index in 0..page_count {
-                let entry_start = page_index.checked_mul(page_elements).ok_or_else(|| {
-                    Error::InvalidFormat("fixed-array page start overflow".into())
+            let pages_len = entry_count
+                .checked_mul(raw_element_size)
+                .and_then(|len| len.checked_add(page_count.checked_mul(4)?))
+                .ok_or_else(|| {
+                    Error::InvalidFormat("fixed-array chunk page block size overflow".into())
                 })?;
-                let page_entry_count = entry_count.saturating_sub(entry_start).min(page_elements);
-                let page_payload_len =
-                    page_entry_count
-                        .checked_mul(raw_element_size)
-                        .ok_or_else(|| {
-                            Error::InvalidFormat(
-                                "fixed-array chunk page payload size overflow".into(),
-                            )
-                        })?;
-                let page_len = checked_usize_sum_writer(
-                    &[page_payload_len, 4],
-                    "fixed-array chunk page size",
-                )?;
-                pages_len = checked_usize_sum_writer(
-                    &[pages_len, page_len],
-                    "fixed-array chunk page block size",
-                )?;
-            }
             checked_usize_sum_writer(
                 &[prefix_payload_len, page_init_len, 4, pages_len],
                 "fixed-array chunk data block size",
@@ -5991,12 +6057,19 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             let page_count = entry_count.div_ceil(page_elements);
             let page_init_len = page_count.div_ceil(8);
             let page_init_start = data_block.len();
+            // The init bitmap has a bit per page; libhdf5 holds it in
+            // memory too, and an array too large for that is refused.
+            data_block.try_reserve_exact(page_init_len).map_err(|err| {
+                Error::InvalidFormat(format!(
+                    "fixed-array page bitmap of {page_init_len} bytes cannot be allocated: {err}"
+                ))
+            })?;
             data_block.resize(page_init_start + page_init_len, 0);
-            let mut initialized = vec![false; page_count];
+            let mut set_pages = Vec::new();
             let mut from = 0;
             while let Some(slot) = entries.next_set_slot(from, entry_count)? {
                 let page_index = slot / page_elements;
-                initialized[page_index] = true;
+                set_pages.push(page_index);
                 data_block[page_init_start + page_index / 8] |= 0x80 >> (page_index % 8);
                 from = (page_index + 1).saturating_mul(page_elements);
             }
@@ -6004,51 +6077,43 @@ impl<W: Write + Seek> HdfFileWriter<W> {
             data_block.extend_from_slice(&prefix_checksum.to_le_bytes());
             self.write_at(data_block_addr, &data_block)?;
 
-            let mut page_offset = u64_from_usize_writer(data_block.len(), "fixed-array prefix")?;
+            // Only pages holding a chunk are written; page `p` starts
+            // `p` full pages after the prefix.
+            let pages_start = u64_from_usize_writer(data_block.len(), "fixed-array prefix")?;
             let mut page = Vec::new();
-            for (page_index, &page_initialized) in initialized.iter().enumerate() {
+            for page_index in set_pages {
                 let entry_start = page_index * page_elements;
                 let entry_end = entry_start.saturating_add(page_elements).min(entry_count);
-                let page_len = (entry_end - entry_start)
-                    .checked_mul(raw_element_size)
-                    .and_then(|len| len.checked_add(4))
-                    .ok_or_else(|| {
-                        Error::InvalidFormat("fixed-array chunk page size overflow".into())
-                    })?;
-                if page_initialized {
-                    page.clear();
-                    for entry_index in entry_start..entry_end {
-                        let (child_addr, chunk_size, filter_mask) =
-                            entries.entry_at(entry_index)?;
-                        append_encoded_addr(&mut page, child_addr, self.sizeof_addr)?;
-                        if filtered {
-                            append_encoded_uint(
-                                &mut page,
-                                u64::from(chunk_size),
-                                chunk_size_len,
-                                "fixed-array filtered chunk size",
-                            )?;
-                            page.extend_from_slice(&filter_mask.to_le_bytes());
-                        }
+                page.clear();
+                for entry_index in entry_start..entry_end {
+                    let (child_addr, chunk_size, filter_mask) = entries.entry_at(entry_index)?;
+                    append_encoded_addr(&mut page, child_addr, self.sizeof_addr)?;
+                    if filtered {
+                        append_encoded_uint(
+                            &mut page,
+                            u64::from(chunk_size),
+                            chunk_size_len,
+                            "fixed-array filtered chunk size",
+                        )?;
+                        page.extend_from_slice(&filter_mask.to_le_bytes());
                     }
-                    let page_checksum = checksum_metadata(&page);
-                    page.extend_from_slice(&page_checksum.to_le_bytes());
-                    debug_assert_eq!(page.len(), page_len);
-                    let page_addr = data_block_addr.checked_add(page_offset).ok_or_else(|| {
-                        Error::InvalidFormat("fixed-array page address overflow".into())
-                    })?;
-                    self.write_at(page_addr, &page)?;
                 }
-                page_offset = page_offset
-                    .checked_add(u64_from_usize_writer(page_len, "fixed-array page size")?)
+                let page_checksum = checksum_metadata(&page);
+                page.extend_from_slice(&page_checksum.to_le_bytes());
+                let page_offset = u64_from_usize_writer(page_index, "fixed-array page index")?
+                    .checked_mul(u64_from_usize_writer(
+                        full_page_len,
+                        "fixed-array page size",
+                    )?)
+                    .and_then(|offset| offset.checked_add(pages_start))
                     .ok_or_else(|| {
                         Error::InvalidFormat("fixed-array page offset overflow".into())
                     })?;
+                let page_addr = data_block_addr.checked_add(page_offset).ok_or_else(|| {
+                    Error::InvalidFormat("fixed-array page address overflow".into())
+                })?;
+                self.write_at(page_addr, &page)?;
             }
-            debug_assert_eq!(
-                page_offset,
-                u64_from_usize_writer(data_block_len, "fixed-array data block size")?
-            );
         } else {
             data_block.reserve(data_block_len - data_block.len());
             for entry_index in 0..entry_count {
@@ -7767,6 +7832,7 @@ mod tests {
                 value: None,
             }),
             super::ALLOC_TIME_LATE,
+            false,
         )
         .is_err());
     }

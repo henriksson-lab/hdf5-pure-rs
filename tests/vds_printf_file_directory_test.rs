@@ -79,7 +79,8 @@ for name in ("relative", "absolute", "prefixed"):
     expected[14..].copy_from_slice(&[14, 15]);
     for name in ["relative", "absolute", "prefixed"] {
         let dataset = file.dataset(name).unwrap();
-        let mut access = DatasetAccess::new();
+        // As in the h5py reference above (H5Pset_virtual_printf_gap(5)).
+        let mut access = DatasetAccess::new().with_virtual_printf_gap(5);
         if name == "prefixed" {
             access.set_virtual_prefix(Some("${ORIGIN}/prefix"));
         }

@@ -415,7 +415,7 @@ impl MutableFile {
         let mut ds_bytes = Vec::new();
         encode_dataspace_for_spec_into(&mut ds_bytes, spec)?;
         let mut fill_value_bytes = Vec::new();
-        encode_fill_value_message_into(&mut fill_value_bytes, fill)?;
+        encode_fill_value_message_into(&mut fill_value_bytes, fill, spec.dtype.contains_vlen())?;
         let mut layout_bytes = Vec::new();
         encode_contiguous_layout_into(
             &mut layout_bytes,
@@ -3099,7 +3099,14 @@ fn encode_contiguous_layout_into(
 fn encode_fill_value_message_into(
     out: &mut Vec<u8>,
     fill: Option<FillValueSpec<'_>>,
+    contains_vlen: bool,
 ) -> Result<()> {
+    if contains_vlen && fill.is_some_and(|fill| fill.fill_time == 1) {
+        // H5D_FILL_TIME_NEVER with variable-length data (H5D__create).
+        return Err(Error::InvalidFormat(
+            "fill time NEVER is not allowed for datatypes with variable-length data".into(),
+        ));
+    }
     let Some(fill) = fill else {
         out.extend_from_slice(&[3, 0x09]);
         return Ok(());
@@ -3129,7 +3136,7 @@ fn encode_fill_value_message_into(
         );
         out.extend_from_slice(value);
     } else {
-        flags |= 0x10;
+        // No value: libhdf5's default (zeros), as in the file writer.
         out.push(flags);
     }
     Ok(())

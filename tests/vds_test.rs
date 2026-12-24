@@ -199,6 +199,12 @@ fn test_reference_virtual_dataset_printf_source_missing_pattern_fills() {
         .with_virtual_missing_source_policy(VdsMissingSourcePolicy::Fill)
         .with_virtual_view(VdsView::LastAvailable);
     let mut dims = Vec::new();
+    // Only f-0.h5 and f-3.h5 exist. With the default printf gap of 0 the
+    // extent stops at the first missing file, as libhdf5 reports (5, 10, 10).
+    shape_with_access_into(&ds, &access, &mut dims);
+    assert_eq!(dims, vec![5, 10, 10]);
+    // Looking past two missing files reaches f-3.h5.
+    let access = access.with_virtual_printf_gap(2);
     shape_with_access_into(&ds, &access, &mut dims);
     assert_eq!(dims, vec![20, 10, 10]);
 
