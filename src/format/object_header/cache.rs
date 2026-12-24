@@ -10,7 +10,7 @@ use crate::format::checksum::checksum_metadata;
 use crate::io::reader::HdfReader;
 
 use super::chunk::read_v1_continuation;
-use super::chunk::{next_chunk_index, read_v2_continuation};
+use super::chunk::{new_chunk_ranges, next_chunk_index, read_v2_continuation};
 use super::msg::{read_v1_messages, read_v2_messages};
 use super::{
     decode_refcount_message, MessageLocationCollector, ObjectHeader, HDR_ATTR_CRT_ORDER_TRACKED,
@@ -60,7 +60,7 @@ impl ObjectHeader {
                 ))
             })?;
         let mut continuations = Vec::new();
-        let mut chunk_ranges = vec![(header_start, chunk_end)];
+        let mut chunk_ranges = new_chunk_ranges(header_start, chunk_end);
 
         read_v1_messages(
             reader,
@@ -220,7 +220,7 @@ impl ObjectHeader {
         let chunk0_range_end = chunk0_data_end
             .checked_add(4)
             .ok_or_else(|| Error::InvalidFormat("object header v2 chunk range overflow".into()))?;
-        let mut chunk_ranges = vec![(header_addr, chunk0_range_end)];
+        let mut chunk_ranges = new_chunk_ranges(header_addr, chunk0_range_end);
 
         read_v2_messages(
             reader,

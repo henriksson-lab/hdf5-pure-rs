@@ -6,6 +6,7 @@
 //! validates that the continuation range is in-bounds and non-overlapping
 //! with already-tracked chunks.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
@@ -15,13 +16,25 @@ use crate::io::reader::HdfReader;
 use super::msg::{read_v1_messages, read_v2_messages};
 use super::{MessageLocationCollector, RawMessage, OCHK_MAGIC};
 
+/// Byte ranges `[start, end)` of the chunks already accepted for one
+/// object header, ordered by start so that the overlap check in
+/// `reserve_continuation_range` only has to look at neighbours instead of
+/// scanning every earlier chunk (a header may have up to 65 535 chunks).
+pub(super) type ChunkRanges = BTreeSet<(u64, u64)>;
+
+/// Start tracking the chunk ranges of a header whose first chunk spans
+/// `[start, end)`.
+pub(super) fn new_chunk_ranges(start: u64, end: u64) -> ChunkRanges {
+    BTreeSet::from([(start, end)])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_v1_continuation<R: Read + Seek>(
     reader: &mut HdfReader<R>,
     addr: u64,
     length: u64,
     messages: &mut Vec<RawMessage>,
-    chunk_ranges: &mut Vec<(u64, u64)>,
+    chunk_ranges: &mut ChunkRanges,
     chunk_index: u16,
     continuations: &mut Vec<(u64, u64)>,
     collector: &mut MessageLocationCollector,
@@ -54,7 +67,7 @@ pub(super) fn read_v2_continuation<R: Read + Seek>(
     length: u64,
     has_crt_order: bool,
     messages: &mut Vec<RawMessage>,
-    chunk_ranges: &mut Vec<(u64, u64)>,
+    chunk_ranges: &mut ChunkRanges,
     chunk_index: u16,
     continuations: &mut Vec<(u64, u64)>,
     checksum_scratch: &mut Vec<u8>,
@@ -116,7 +129,7 @@ pub(super) fn reserve_continuation_range<R: Read + Seek>(
     addr: u64,
     length: u64,
     min_length: u64,
-    chunk_ranges: &mut Vec<(u64, u64)>,
+    chunk_ranges: &mut ChunkRanges,
 ) -> Result<()> {
     if length < min_length {
         return Err(Error::InvalidFormat(
@@ -139,16 +152,33 @@ pub(super) fn reserve_continuation_range<R: Read + Seek>(
             "object header continuation range exceeds file size".into(),
         ));
     }
-    if chunk_ranges
-        .iter()
-        .any(|&(range_start, range_end)| addr < range_end && range_start < end)
-    {
+    if overlaps_tracked_range(chunk_ranges, addr, end) {
         return Err(Error::InvalidFormat(
             "object header continuation range overlaps another metadata chunk".into(),
         ));
     }
-    chunk_ranges.push((addr, end));
+    chunk_ranges.insert((addr, end));
     Ok(())
+}
+
+/// Whether `[addr, end)` (non-empty) intersects a tracked range, i.e. some
+/// `(range_start, range_end)` has `addr < range_end && range_start < end`.
+///
+/// Only ranges starting before `end` can intersect; they are visited from
+/// the highest start down. Accepted non-empty ranges are pairwise disjoint,
+/// so once a non-empty range ends at or before `addr`, every range before it
+/// does too and the walk stops. Empty ranges (only a degenerate first chunk
+/// can be one) are not ordered that way and are simply tested and skipped.
+fn overlaps_tracked_range(chunk_ranges: &ChunkRanges, addr: u64, end: u64) -> bool {
+    for &(range_start, range_end) in chunk_ranges.range(..(end, 0)).rev() {
+        if addr < range_end {
+            return true;
+        }
+        if range_start < range_end {
+            return false;
+        }
+    }
+    false
 }
 
 pub(super) fn next_chunk_index(chunk_index: u16) -> Result<u16> {
@@ -159,7 +189,30 @@ pub(super) fn next_chunk_index(chunk_index: u16) -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::next_chunk_index;
+    use super::{new_chunk_ranges, next_chunk_index, overlaps_tracked_range};
+
+    /// The neighbour-only check must agree with the exhaustive pairwise
+    /// predicate it replaced, including an empty first-chunk range.
+    #[test]
+    fn neighbour_overlap_check_matches_exhaustive_scan() {
+        for first in [(40u64, 60u64), (50, 50)] {
+            let mut ranges = new_chunk_ranges(first.0, first.1);
+            for (a, e) in [(0u64, 8u64), (100, 124), (124, 148), (10, 30), (70, 90)] {
+                ranges.insert((a, e));
+            }
+            for addr in 0..160u64 {
+                for len in 1..40u64 {
+                    let end = addr + len;
+                    let exhaustive = ranges.iter().any(|&(s, e)| addr < e && s < end);
+                    assert_eq!(
+                        overlaps_tracked_range(&ranges, addr, end),
+                        exhaustive,
+                        "first={first:?} addr={addr} end={end}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn continuation_chunk_index_rejects_overflow() {

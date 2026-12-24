@@ -17,7 +17,7 @@ use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::messages::symbol_table::SymbolTableMessage;
 use crate::io::reader::HdfReader;
 
-use super::chunk::reserve_continuation_range;
+use super::chunk::{reserve_continuation_range, ChunkRanges};
 use super::{
     decode_refcount_message, is_undefined_addr, read_le_uint, MessageLocationCollector, RawMessage,
     MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_BOGUS, MSG_BTREE_K, MSG_DATASPACE, MSG_DATATYPE,
@@ -48,7 +48,7 @@ pub(super) fn read_v1_messages<R: Read + Seek>(
     _num_messages: u16,
     messages: &mut Vec<RawMessage>,
     continuations: &mut Vec<(u64, u64)>,
-    chunk_ranges: &mut Vec<(u64, u64)>,
+    chunk_ranges: &mut ChunkRanges,
     chunk_index: u16,
     collector: &mut MessageLocationCollector,
 ) -> Result<()> {
@@ -171,7 +171,7 @@ pub(super) fn read_v2_messages<R: Read + Seek>(
     has_crt_order: bool,
     messages: &mut Vec<RawMessage>,
     continuations: &mut Vec<(u64, u64)>,
-    chunk_ranges: &mut Vec<(u64, u64)>,
+    chunk_ranges: &mut ChunkRanges,
     chunk_index: u16,
     checksum: (u64, usize),
     collector: &mut MessageLocationCollector,
@@ -1014,7 +1014,7 @@ mod tests {
 
         let mut messages = Vec::new();
         let mut continuations = Vec::new();
-        let mut ranges = vec![(0, 8)];
+        let mut ranges = super::super::chunk::new_chunk_ranges(0, 8);
         let mut v1 = Vec::new();
         v1.extend_from_slice(&1u16.to_le_bytes());
         v1.extend_from_slice(&0u16.to_le_bytes());
@@ -1036,7 +1036,7 @@ mod tests {
 
         let mut messages = Vec::new();
         let mut continuations = Vec::new();
-        let mut ranges = vec![(0, 4)];
+        let mut ranges = super::super::chunk::new_chunk_ranges(0, 4);
         let mut v2 = Vec::new();
         v2.push(1);
         v2.extend_from_slice(&0u16.to_le_bytes());
