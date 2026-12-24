@@ -84,6 +84,7 @@ impl Superblock {
     pub fn read<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<Self> {
         reader.set_base_addr(0);
         reader.set_superblock_extension(None);
+        reader.set_cache_image(None);
         let superblock_offset = Self::find_signature(reader)?;
 
         let version = reader.read_u8()?;
@@ -136,10 +137,59 @@ impl Superblock {
                     "invalid superblock - extension should not be defined for version < 2".into(),
                 ));
             }
-            Self::check_superblock_extension(reader, superblock.ext_addr, superblock.eof_addr)?;
+            let cache_image =
+                Self::check_superblock_extension(reader, superblock.ext_addr, superblock.eof_addr)?;
             reader.set_superblock_extension(Some(superblock.ext_addr));
+            if let Some((addr, len)) = cache_image {
+                Self::load_cache_image(reader, addr, len, superblock.eof_addr)?;
+            }
         }
         Ok(superblock)
+    }
+
+    /// Load the metadata cache image named by the superblock extension's
+    /// MDCI message, as H5C__load_cache_image does on the first protect
+    /// after H5F__super_read calls H5C_load_cache_image_on_next_protect:
+    /// read the block, decode it, and serve its entries ahead of the file.
+    ///
+    /// On a read-write open libhdf5 also removes the MDCI message and frees
+    /// the image block once the entries are in its cache, so that they are
+    /// written to their own addresses on close; this crate's writers patch
+    /// the file in place and cannot do that, so such opens are refused.
+    fn load_cache_image<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+        len: u64,
+        eoa: u64,
+    ) -> Result<()> {
+        if reader.write_intent() {
+            return Err(Error::Unsupported(
+                "opening a file with a metadata cache image for writing is not supported; \
+                 open it read-only (or replay the image with libhdf5 first)"
+                    .into(),
+            ));
+        }
+        // check_superblock_extension has checked the block lies in the file.
+        let len = usize::try_from(len)
+            .map_err(|_| Error::InvalidFormat("metadata cache image length overflows".into()))?;
+        let mut block = vec![0u8; len];
+        reader.seek(addr)?;
+        reader.read_bytes_into(&mut block)?;
+        let image = crate::format::cache_image::decode_cache_image(
+            block,
+            reader.sizeof_addr(),
+            reader.sizeof_size(),
+            eoa,
+        )
+        .map_err(|err| {
+            Error::InvalidFormat(format!(
+                "can't reconstruct cache contents from image block: {err}"
+            ))
+        })?;
+        reader.set_cache_image(Some(crate::format::cache_image::CacheImageOverlay::new(
+            image,
+        )));
+        Ok(())
     }
 
     /// Check the driver info block. Family and multi/split files keep
@@ -167,12 +217,13 @@ impl Superblock {
     /// its driver info (refusing family/multi files, which keep data in
     /// other member files), shared-message table, B-tree K, file-space info
     /// and metadata cache image messages must decode, and a cache image
-    /// must lie inside the file.
+    /// must lie inside the file. Returns the address and length of a
+    /// defined cache image.
     fn check_superblock_extension<R: Read + Seek>(
         reader: &mut HdfReader<R>,
         ext_addr: u64,
         eof_addr: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<(u64, u64)>> {
         use crate::format::object_header::{
             validate_message_body, ObjectHeader, MSG_BTREE_K, MSG_DRIVER_INFO, MSG_FILE_SPACE_INFO,
             MSG_MDCI, MSG_SHARED_MSG_TABLE,
@@ -182,6 +233,7 @@ impl Superblock {
             Error::InvalidFormat(format!("unable to open file's superblock extension: {err}"))
         })?;
         let (sizeof_addr, sizeof_size) = (reader.sizeof_addr(), reader.sizeof_size());
+        let mut cache_image = None;
         for msg in &ext.messages {
             if !matches!(
                 msg.msg_type,
@@ -229,11 +281,16 @@ impl Superblock {
                             "metadata cache image at {addr} ({size} bytes) lies beyond the end of the file"
                         )));
                     }
+                    // An undefined address means "no image" (H5C__load_cache_image
+                    // skips the load silently).
+                    if !undefined {
+                        cache_image = Some((addr, size));
+                    }
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(cache_image)
     }
 
     fn check_driver_name(name: &[u8]) -> Result<()> {

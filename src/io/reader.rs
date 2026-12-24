@@ -1,6 +1,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::error::{Error, Result};
+use crate::format::cache_image::CacheImageOverlay;
 use crate::format::object_header::SharedMessageIndex;
 
 /// Low-level binary reader for HDF5 files.
@@ -20,6 +21,9 @@ pub struct HdfReader<R: Read + Seek> {
     /// The file is opened for writing (H5F_ACC_RDWR); libhdf5 applies
     /// extra checks then.
     write_intent: bool,
+    /// Entry images of the file's metadata cache image, served ahead of the
+    /// file's own bytes (libhdf5's prefetched cache entries).
+    cache_image: Option<CacheImageOverlay>,
 }
 
 impl<R: Read + Seek> HdfReader<R> {
@@ -34,7 +38,34 @@ impl<R: Read + Seek> HdfReader<R> {
             superblock_extension: None,
             shared_message_indexes: None,
             write_intent: false,
+            cache_image: None,
         }
+    }
+
+    /// Install (or with `None`, drop) the metadata cache image whose entry
+    /// images every later read sees in place of the file's bytes.
+    pub(crate) fn set_cache_image(&mut self, overlay: Option<CacheImageOverlay>) {
+        self.cache_image = overlay;
+    }
+
+    /// The installed metadata cache image, if any.
+    pub fn cache_image(&self) -> Option<&CacheImageOverlay> {
+        self.cache_image.as_ref()
+    }
+
+    /// Fill `buf` from the current position, laying the cache image's
+    /// entries over the bytes they cover. Every read goes through here.
+    fn fill(&mut self, buf: &mut [u8]) -> Result<()> {
+        if self.cache_image.is_none() {
+            self.inner.read_exact(buf)?;
+            return Ok(());
+        }
+        let addr = self.position()?;
+        self.inner.read_exact(buf)?;
+        if let Some(overlay) = &self.cache_image {
+            overlay.apply(addr, buf);
+        }
+        Ok(())
     }
 
     /// Mark the file as opened for writing.
@@ -171,7 +202,7 @@ impl<R: Read + Seek> HdfReader<R> {
     /// Read bytes into a provided buffer.
     pub fn read_bytes_into(&mut self, buf: &mut [u8]) -> Result<()> {
         let mut scratch = vec![0; buf.len()];
-        self.inner.read_exact(&mut scratch)?;
+        self.fill(&mut scratch)?;
         buf.copy_from_slice(&scratch);
         Ok(())
     }
@@ -184,35 +215,35 @@ impl<R: Read + Seek> HdfReader<R> {
     /// Read a single byte.
     pub fn read_u8(&mut self) -> Result<u8> {
         let mut buf = [0u8; 1];
-        self.inner.read_exact(&mut buf)?;
+        self.fill(&mut buf)?;
         Ok(buf[0])
     }
 
     /// Read a little-endian u16.
     pub fn read_u16(&mut self) -> Result<u16> {
         let mut buf = [0u8; 2];
-        self.inner.read_exact(&mut buf)?;
+        self.fill(&mut buf)?;
         Ok(u16::from_le_bytes(buf))
     }
 
     /// Read a little-endian u32.
     pub fn read_u32(&mut self) -> Result<u32> {
         let mut buf = [0u8; 4];
-        self.inner.read_exact(&mut buf)?;
+        self.fill(&mut buf)?;
         Ok(u32::from_le_bytes(buf))
     }
 
     /// Read a little-endian u64.
     pub fn read_u64(&mut self) -> Result<u64> {
         let mut buf = [0u8; 8];
-        self.inner.read_exact(&mut buf)?;
+        self.fill(&mut buf)?;
         Ok(u64::from_le_bytes(buf))
     }
 
     /// Read a little-endian i32.
     pub fn read_i32(&mut self) -> Result<i32> {
         let mut buf = [0u8; 4];
-        self.inner.read_exact(&mut buf)?;
+        self.fill(&mut buf)?;
         Ok(i32::from_le_bytes(buf))
     }
 

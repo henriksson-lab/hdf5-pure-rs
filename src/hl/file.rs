@@ -856,11 +856,21 @@ impl File {
         }
     }
 
-    /// Return metadata cache image status.
+    /// Return metadata cache image status: whether the file was opened
+    /// with a metadata cache image and the image block's length
+    /// (H5Fget_mdc_image_info reports the image address and length kept
+    /// by a read-only open).
     pub fn mdc_image_info(&self) -> MetadataCacheImageInfo {
-        MetadataCacheImageInfo {
-            generated: false,
-            size: 0,
+        let guard = self.inner.lock();
+        match guard.reader.cache_image() {
+            Some(image) => MetadataCacheImageInfo {
+                generated: true,
+                size: image.block_len(),
+            },
+            None => MetadataCacheImageInfo {
+                generated: false,
+                size: 0,
+            },
         }
     }
 

@@ -1,5 +1,6 @@
 pub mod btree_v1;
 pub mod btree_v2;
+pub mod cache_image;
 pub mod checksum;
 pub(crate) mod chunk_grid;
 pub mod extensible_array;
