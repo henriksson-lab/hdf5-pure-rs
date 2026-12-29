@@ -82,6 +82,32 @@ impl Default for Superblock {
 impl Superblock {
     /// Read and parse the superblock from the beginning of an HDF5 file.
     pub fn read<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<Self> {
+        let superblock = Self::read_fields(reader)?;
+        superblock.read_extension(reader)?;
+        Ok(superblock)
+    }
+
+    /// Read the superblock of a file which is being opened, and refuse the
+    /// file if its end is missing, as H5F__super_read does.
+    pub(crate) fn read_on_open<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<Self> {
+        let superblock = Self::read_fields(reader)?;
+        let extension = superblock.read_extension(reader);
+        // One part of a file split by a driver isn't truncated, but unsupported
+        if !matches!(extension, Err(Error::Unsupported(_))) {
+            // The stored EOF is an absolute offset, so includes the base address
+            let physical_len = reader.len_physical()?;
+            if physical_len < superblock.eof_addr {
+                return Err(Error::InvalidFormat(format!(
+                    "truncated file: it has {physical_len} bytes rather than {}",
+                    superblock.eof_addr
+                )));
+            }
+        }
+        extension?;
+        Ok(superblock)
+    }
+
+    fn read_fields<R: Read + Seek>(reader: &mut HdfReader<R>) -> Result<Self> {
         reader.set_base_addr(0);
         reader.set_superblock_extension(None);
         reader.set_cache_image(None);
@@ -131,20 +157,25 @@ impl Superblock {
                     .into(),
             ));
         }
-        if superblock.ext_addr != UNDEF_ADDR {
-            if superblock.version < 2 {
+        Ok(superblock)
+    }
+
+    /// Check and use what the superblock extension says.
+    fn read_extension<R: Read + Seek>(&self, reader: &mut HdfReader<R>) -> Result<()> {
+        if self.ext_addr != UNDEF_ADDR {
+            if self.version < 2 {
                 return Err(Error::InvalidFormat(
                     "invalid superblock - extension should not be defined for version < 2".into(),
                 ));
             }
             let cache_image =
-                Self::check_superblock_extension(reader, superblock.ext_addr, superblock.eof_addr)?;
-            reader.set_superblock_extension(Some(superblock.ext_addr));
+                Self::check_superblock_extension(reader, self.ext_addr, self.eof_addr)?;
+            reader.set_superblock_extension(Some(self.ext_addr));
             if let Some((addr, len)) = cache_image {
-                Self::load_cache_image(reader, addr, len, superblock.eof_addr)?;
+                Self::load_cache_image(reader, addr, len, self.eof_addr)?;
             }
         }
-        Ok(superblock)
+        Ok(())
     }
 
     /// Load the metadata cache image named by the superblock extension's

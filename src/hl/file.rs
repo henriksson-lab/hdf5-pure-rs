@@ -476,7 +476,7 @@ impl File {
         let mut reader = HdfReader::new(buf);
         reader.set_write_intent(intent == FileIntent::ReadWrite);
 
-        let superblock = Superblock::read(&mut reader)?;
+        let superblock = Superblock::read_on_open(&mut reader)?;
 
         let inner = Arc::new(Mutex::new(FileInner {
             reader,

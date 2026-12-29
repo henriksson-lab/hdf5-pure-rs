@@ -104,3 +104,18 @@ fn overwritten_link_name_is_an_error() {
     let error = file.group("/").and_then(|root| root.member_names());
     assert!(error.unwrap_err().to_string().contains("empty name"));
 }
+
+#[test]
+fn truncated_file_is_refused() {
+    // libhdf5 refuses these on opening too, whatever is missing at the end
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["chunk_lookup_btree_v1.h5", "chunk_lookup_index_types.h5"] {
+        let bytes = std::fs::read(format!("tests/data/hdf5_ref/{name}")).unwrap();
+        let path = dir.path().join(name);
+        for missing in [1, 20, bytes.len() / 2] {
+            std::fs::write(&path, &bytes[..bytes.len() - missing]).unwrap();
+            let error = File::open(&path).err().expect("truncated file");
+            assert!(error.to_string().contains("truncated file"), "{error}");
+        }
+    }
+}

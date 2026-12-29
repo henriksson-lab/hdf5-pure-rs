@@ -78,7 +78,7 @@ impl MutableFile {
         )?;
         let mut reader = HdfReader::new(BufReader::new(read_file));
         reader.set_write_intent(true);
-        let superblock = Superblock::read(&mut reader)?;
+        let superblock = Superblock::read_on_open(&mut reader)?;
 
         let inner = Arc::new(Mutex::new(FileInner {
             reader,
