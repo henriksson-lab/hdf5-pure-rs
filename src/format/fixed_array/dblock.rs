@@ -795,7 +795,8 @@ fn load_page_image<R: Read + Seek>(
             prefix.raw_element_size,
             page_key,
         )?;
-        let page_offset = dblk_page_offset(prefix.page_elements, prefix.raw_element_size, page_key)?;
+        let page_offset =
+            dblk_page_offset(prefix.page_elements, prefix.raw_element_size, page_key)?;
         let offset = checked_usize_add(
             prefix.prefix_size,
             page_offset,

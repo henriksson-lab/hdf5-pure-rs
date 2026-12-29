@@ -96,3 +96,11 @@ fn a_corrupt_virtual_source_is_not_allocated_at_its_declared_size() {
     expected.extend([-1; 20]);
     assert_eq!(values, expected);
 }
+
+#[test]
+fn overwritten_link_name_is_an_error() {
+    // One of three names is all zeros; the group must not just look smaller.
+    let file = open("v1_group_zeroed_link_name.h5");
+    let error = file.group("/").and_then(|root| root.member_names());
+    assert!(error.unwrap_err().to_string().contains("empty name"));
+}

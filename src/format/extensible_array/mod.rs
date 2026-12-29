@@ -467,7 +467,9 @@ impl ExtensibleArrayLookup {
         }
         let sblock = &self.super_blocks[&sblk_idx];
         let &data_block_addr = sblock.data_block_addrs.get(local_dblk).ok_or_else(|| {
-            Error::InvalidFormat("extensible array super block data block index out of bounds".into())
+            Error::InvalidFormat(
+                "extensible array super block data block index out of bounds".into(),
+            )
         })?;
         if is_undef_addr(data_block_addr) {
             return Ok(None);
@@ -507,7 +509,9 @@ fn dblock_super_block_index(header: &ExtensibleArrayHeader, index: u64) -> Resul
         .ok_or_else(|| Error::InvalidFormat("extensible array has no super blocks".into()))?;
     let relative = index
         .checked_sub(u64::from(header.index_block_elements))
-        .ok_or_else(|| Error::InvalidFormat("extensible array index is in the index block".into()))?;
+        .ok_or_else(|| {
+            Error::InvalidFormat("extensible array index is in the index block".into())
+        })?;
     let scaled = relative / u64_from_usize(min_elements, "extensible array data block size")? + 1;
     Ok((63 - scaled.leading_zeros()) as usize)
 }

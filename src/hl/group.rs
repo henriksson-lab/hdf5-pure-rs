@@ -889,7 +889,11 @@ impl Group {
                     // non-UTF-8 name doesn't make the whole group unreadable.
                     let name = String::from_utf8_lossy(heap.get_bytes(name_offset)?);
                     if name.is_empty() {
-                        continue;
+                        // Links always have a name, so the file is damaged;
+                        // skipping it would silently shrink the group.
+                        return Err(Error::InvalidFormat(
+                            "symbol-table entry has an empty name".into(),
+                        ));
                     }
                     let member = Self::v1_member(heap, entry)?;
                     visitor(&name, member)?;

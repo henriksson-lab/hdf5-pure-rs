@@ -1031,54 +1031,68 @@ impl Dataset {
             return Err(Error::InvalidFormat("chunk dimension is zero".into()));
         }
         let first_chunk = [u64_from_usize(selection_start / chunk_len, "chunk index")?];
-        let last_chunk = [u64_from_usize((selection_end - 1) / chunk_len, "chunk index")?];
-        self.visit_chunk_infos_in_box(info, &first_chunk, &last_chunk, |offset, filter_mask, addr, size| {
-            if offset.len() != 1 || crate::io::reader::is_undef_addr(addr) {
-                return Ok(());
-            }
+        let last_chunk = [u64_from_usize(
+            (selection_end - 1) / chunk_len,
+            "chunk index",
+        )?];
+        self.visit_chunk_infos_in_box(
+            info,
+            &first_chunk,
+            &last_chunk,
+            |offset, filter_mask, addr, size| {
+                if offset.len() != 1 || crate::io::reader::is_undef_addr(addr) {
+                    return Ok(());
+                }
 
-            let chunk_start = usize_from_u64(offset[0], "chunk coordinate")?;
-            let chunk_end = chunk_start
-                .checked_add(chunk_len)
-                .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?
-                .min(data_len);
-            let copy_start = selection_start.max(chunk_start);
-            let copy_end = selection_end.min(chunk_end);
-            if copy_start >= copy_end {
-                return Ok(());
-            }
-            if filter_mask != 0 {
-                can_direct = false;
-                return Ok(());
-            }
+                let chunk_start = usize_from_u64(offset[0], "chunk coordinate")?;
+                let chunk_end = chunk_start
+                    .checked_add(chunk_len)
+                    .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?
+                    .min(data_len);
+                let copy_start = selection_start.max(chunk_start);
+                let copy_end = selection_end.min(chunk_end);
+                if copy_start >= copy_end {
+                    return Ok(());
+                }
+                if filter_mask != 0 {
+                    can_direct = false;
+                    return Ok(());
+                }
 
-            let src_offset = copy_start
-                .checked_sub(chunk_start)
-                .and_then(|elements| elements.checked_mul(elem_size))
-                .ok_or_else(|| Error::InvalidFormat("chunk slice offset overflow".into()))?;
-            let copy_bytes = copy_end
-                .checked_sub(copy_start)
-                .and_then(|elements| elements.checked_mul(elem_size))
-                .ok_or_else(|| Error::InvalidFormat("chunk slice byte count overflow".into()))?;
-            let read_size = usize_from_u64(size, "chunk size")?;
-            let src_end = src_offset
-                .checked_add(copy_bytes)
-                .ok_or_else(|| Error::InvalidFormat("chunk slice range overflow".into()))?;
-            if src_end > read_size {
-                can_direct = false;
-                return Ok(());
-            }
+                let src_offset = copy_start
+                    .checked_sub(chunk_start)
+                    .and_then(|elements| elements.checked_mul(elem_size))
+                    .ok_or_else(|| Error::InvalidFormat("chunk slice offset overflow".into()))?;
+                let copy_bytes = copy_end
+                    .checked_sub(copy_start)
+                    .and_then(|elements| elements.checked_mul(elem_size))
+                    .ok_or_else(|| {
+                        Error::InvalidFormat("chunk slice byte count overflow".into())
+                    })?;
+                let read_size = usize_from_u64(size, "chunk size")?;
+                let src_end = src_offset
+                    .checked_add(copy_bytes)
+                    .ok_or_else(|| Error::InvalidFormat("chunk slice range overflow".into()))?;
+                if src_end > read_size {
+                    can_direct = false;
+                    return Ok(());
+                }
 
-            let dst_offset = copy_start
-                .checked_sub(selection_start)
-                .and_then(|elements| elements.checked_mul(elem_size))
-                .ok_or_else(|| Error::InvalidFormat("selection output offset overflow".into()))?;
-            let read_addr = addr
-                .checked_add(u64_from_usize(src_offset, "chunk slice offset")?)
-                .ok_or_else(|| Error::InvalidFormat("chunk slice read address overflow".into()))?;
-            reads.push((read_addr, dst_offset, copy_bytes));
-            Ok(())
-        })?;
+                let dst_offset = copy_start
+                    .checked_sub(selection_start)
+                    .and_then(|elements| elements.checked_mul(elem_size))
+                    .ok_or_else(|| {
+                        Error::InvalidFormat("selection output offset overflow".into())
+                    })?;
+                let read_addr = addr
+                    .checked_add(u64_from_usize(src_offset, "chunk slice offset")?)
+                    .ok_or_else(|| {
+                        Error::InvalidFormat("chunk slice read address overflow".into())
+                    })?;
+                reads.push((read_addr, dst_offset, copy_bytes));
+                Ok(())
+            },
+        )?;
         if !can_direct {
             return Ok(false);
         }

@@ -637,8 +637,7 @@ impl BTreeV2Finder {
         let mut depth = self.header.depth;
         while depth > 0 {
             if !self.internal_nodes.contains_key(&node.0) {
-                let mut image =
-                    BTreeV2InternalNodeImage::new(usize::from(self.header.record_size));
+                let mut image = BTreeV2InternalNodeImage::new(usize::from(self.header.record_size));
                 decode_internal_node_image_into(
                     reader,
                     &self.header,

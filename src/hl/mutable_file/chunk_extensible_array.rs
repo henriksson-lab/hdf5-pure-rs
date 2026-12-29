@@ -669,7 +669,10 @@ impl MutableFile {
                     elements.try_reserve(1).map_err(|err| {
                         Error::InvalidFormat(format!("chunk list allocation failed: {err}"))
                     })?;
-                    elements.push((Self::u64_to_usize(index, "extensible-array element index")?, element));
+                    elements.push((
+                        Self::u64_to_usize(index, "extensible-array element index")?,
+                        element,
+                    ));
                 }
                 Ok(())
             },

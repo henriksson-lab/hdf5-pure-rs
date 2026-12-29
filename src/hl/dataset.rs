@@ -12,12 +12,12 @@ mod access;
 mod chunk_btree_v1;
 #[path = "dataset/chunk_btree_v2.rs"]
 mod chunk_btree_v2;
-#[path = "dataset/chunk_lookup.rs"]
-mod chunk_lookup;
 #[path = "dataset/chunk_copy.rs"]
 mod chunk_copy;
 #[path = "dataset/chunk_linear_index.rs"]
 mod chunk_linear_index;
+#[path = "dataset/chunk_lookup.rs"]
+mod chunk_lookup;
 #[path = "dataset/chunk_read.rs"]
 mod chunk_read;
 #[path = "dataset/info.rs"]

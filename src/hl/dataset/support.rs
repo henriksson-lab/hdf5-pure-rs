@@ -113,6 +113,58 @@ pub(super) fn read_le_uint_at(bytes: &[u8], pos: &mut usize, size: usize) -> Res
     Ok(value)
 }
 
+/// Run `work` on up to `workers` threads until all of them return. `work` has
+/// to share out the jobs itself. When threads can't be started the ones there
+/// are do all of it, or else the calling thread.
+pub(super) fn run_on_workers<F: Fn() + Sync>(workers: usize, work: F) -> Result<()> {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            match std::thread::Builder::new().spawn_scoped(scope, &work) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        if handles.is_empty() {
+            work();
+        }
+        let mut panicked = false;
+        for handle in handles {
+            panicked |= handle.join().is_err();
+        }
+        if panicked {
+            return Err(Error::InvalidFormat("chunk worker panicked".into()));
+        }
+        Ok(())
+    })
+}
+
+/// Decompress one deflated chunk after the other into the consecutive
+/// `chunk_bytes` long parts of `output`, on up to `workers` threads.
+pub(super) fn inflate_chunks(
+    payloads: &[Vec<u8>],
+    output: &mut [u8],
+    chunk_bytes: usize,
+    workers: usize,
+) -> Result<()> {
+    let jobs = parking_lot::Mutex::new(
+        payloads
+            .iter()
+            .zip(output.chunks_exact_mut(chunk_bytes.max(1))),
+    );
+    let first_error = parking_lot::Mutex::new(None::<Error>);
+    run_on_workers(workers, || loop {
+        let Some((payload, chunk)) = jobs.lock().next() else {
+            break;
+        };
+        if let Err(err) = crate::filters::deflate::decompress_exact_into(payload, chunk) {
+            first_error.lock().get_or_insert(err);
+            break;
+        }
+    })?;
+    first_error.into_inner().map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

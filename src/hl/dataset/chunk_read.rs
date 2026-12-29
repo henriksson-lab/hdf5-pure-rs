@@ -435,22 +435,18 @@ impl Dataset {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let output = parking_lot::Mutex::new(raw_out);
         let first_error = parking_lot::Mutex::new(None::<Error>);
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    let mut chunk = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(read) = reads.get(index) else {
-                            break;
-                        };
-                        if let Err(err) = self.chunk_thread_read(io, read, &mut chunk, &output) {
-                            first_error.lock().get_or_insert(err);
-                        }
-                    }
-                });
+        super::support::run_on_workers(workers, || {
+            let mut chunk = Vec::new();
+            loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(read) = reads.get(index) else {
+                    break;
+                };
+                if let Err(err) = self.chunk_thread_read(io, read, &mut chunk, &output) {
+                    first_error.lock().get_or_insert(err);
+                }
             }
-        });
+        })?;
         match first_error.into_inner() {
             Some(err) => Err(err),
             None => Ok(()),
