@@ -1055,7 +1055,6 @@ impl MutableFile {
                 chunk_size,
                 filtered,
                 chunk_size_len,
-                allocating_extent,
             )
         } else {
             self.append_extensible_array_super_block_element(
@@ -1088,7 +1087,6 @@ impl MutableFile {
         chunk_size: u64,
         filtered: bool,
         chunk_size_len: usize,
-        allocating_extent: bool,
     ) -> Result<()> {
         let next_element_count = Self::checked_u64_add(
             block_offset,
@@ -1134,20 +1132,18 @@ impl MutableFile {
         let data_block_size =
             self.extensible_array_data_block_size(header, super_info.data_block_elements)?;
         if crate::io::reader::is_undef_addr(data_block_addr) {
-            let stored_offset = if allocating_extent {
-                let span = Self::checked_usize_mul(
-                    global_data_block_index,
-                    super_info.data_block_elements,
-                    "extensible array data block span",
-                )?;
-                Self::checked_u64_add(
-                    super_info.start_index,
-                    Self::u64_from_usize(span, "extensible array data block span")?,
-                    "extensible array block offset",
-                )?
-            } else {
-                block_offset
-            };
+            // libhdf5 stores start_idx + dblk_idx * dblk_nelmts with the
+            // global data-block index here (H5EA__lookup_elmt).
+            let span = Self::checked_usize_mul(
+                global_data_block_index,
+                super_info.data_block_elements,
+                "extensible array data block span",
+            )?;
+            let stored_offset = Self::checked_u64_add(
+                super_info.start_index,
+                Self::u64_from_usize(span, "extensible array data block span")?,
+                "extensible array block offset",
+            )?;
             let new_addr = self.create_extensible_array_data_block(
                 header_addr,
                 header,
@@ -1286,11 +1282,9 @@ impl MutableFile {
             super_info.data_block_elements,
             element_in_block,
         );
-        let stored_offset = if allocating_extent || page_index.is_some() {
-            block_offset - u64::from(header.index_block_elements)
-        } else {
-            block_offset
-        };
+        // Super-block data blocks store start_idx + local dblk_idx *
+        // dblk_nelmts, which excludes the inline index-block elements.
+        let stored_offset = block_offset - u64::from(header.index_block_elements);
         if crate::io::reader::is_undef_addr(super_block_addr) {
             let (new_super_addr, new_data_addr) = self.create_extensible_array_super_block(
                 header_addr,
