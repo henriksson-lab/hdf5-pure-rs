@@ -164,3 +164,45 @@ fn reverse_order_writes_grow_the_file_linearly() {
 fn random_order_writes_grow_the_file_linearly() {
     check_compact_growth(shuffled(4000, 0x9e37_79b9_7f4a_7c15));
 }
+
+/// Pad a copy of the 2-byte-address fixture so that `room` bytes of
+/// address space are left after its end. The padding is unused space.
+fn pad_to_room(path: &Path, room: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(0xffff - room).unwrap();
+}
+
+#[test]
+fn first_write_that_runs_out_of_address_space_leaves_the_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy_fixture(&dir, FIXTURE_SA2);
+    // Room for the chunk but not for the new index.
+    pad_to_room(&path, 12);
+    let before = std::fs::read(&path).unwrap();
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    assert!(file.write_chunk("d", &[0], &10i32.to_le_bytes()).is_err());
+    assert!(std::fs::read(&path).unwrap() == before, "file changed");
+}
+
+#[test]
+fn write_that_runs_out_of_address_space_leaves_the_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy_fixture(&dir, FIXTURE_SA2);
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    file.write_chunk("d", &[0], &10i32.to_le_bytes()).unwrap();
+    drop(file);
+    // Room for a 4-byte chunk but not for the data block chunk 50 needs.
+    pad_to_room(&path, 12);
+    let before = std::fs::read(&path).unwrap();
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    assert!(file.write_chunk("d", &[50], &11i32.to_le_bytes()).is_err());
+    assert!(std::fs::read(&path).unwrap() == before, "file changed");
+    // A chunk that needs no new block still fits.
+    file.write_chunk("d", &[3], &12i32.to_le_bytes()).unwrap();
+    drop(file);
+    let mut expected = vec![-1; 100];
+    expected[0] = 10;
+    expected[3] = 12;
+    let file = File::open(&path).unwrap();
+    assert_eq!(file.dataset("d").unwrap().read::<i32>().unwrap(), expected);
+}

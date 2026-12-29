@@ -41,6 +41,14 @@ impl TryFrom<u16> for ChunkWriteFilter {
     }
 }
 
+/// A new chunk index, checked and encoded but not yet written.
+enum PreparedFirstChunkIndex {
+    BTreeV1(super::chunk_btree_v1::NewBTreeV1ChunkIndex),
+    BTreeV2(super::chunk_btree_v2::NewBTreeV2ChunkIndex),
+    ExtensibleArray(super::chunk_extensible_array::NewExtensibleArrayChunkIndex),
+    FixedArray,
+}
+
 impl MutableFile {
     /// Write a full uncompressed chunk and update the dataset's chunk index.
     ///
@@ -191,19 +199,33 @@ impl MutableFile {
             Self::encode_uint_le_into(chunk_size, &mut encoded, size_width, "stored chunk size")?;
         }
 
-        let chunk_addr = self.append_chunk_storage(&chunk_data, fill_heaps, chunk_size)?;
-        self.rewrite_chunk_index(
-            index_kind,
-            index_addr,
-            ds.addr(),
-            &info,
-            chunk_coords,
-            chunk_data_dims,
-            chunk_size,
-            chunk_addr,
-            expected_len,
-            element_size,
-        )?;
+        let old_eof = self.write_handle.seek(SeekFrom::End(0))?;
+        let published = self
+            .append_chunk_storage(&chunk_data, fill_heaps, chunk_size)
+            .and_then(|chunk_addr| {
+                self.rewrite_chunk_index(
+                    index_kind,
+                    index_addr,
+                    ds.addr(),
+                    &info,
+                    chunk_coords,
+                    chunk_data_dims,
+                    chunk_size,
+                    chunk_addr,
+                    expected_len,
+                    element_size,
+                )
+            });
+        if let Err(err) = published {
+            if index_kind == WritableChunkIndexKind::ExtensibleArray {
+                // An extensible-array update allocates every block it needs
+                // (which is where the address range can run out) before it
+                // points existing metadata at any of them, so dropping what
+                // was appended leaves the file as it was.
+                self.write_handle.set_len(old_eof)?;
+            }
+            return Err(err);
+        }
         self.rewrite_superblock_eof()?;
         self.write_handle.flush()?;
         self.reopen_reader()?;
@@ -212,9 +234,9 @@ impl MutableFile {
     }
 
     /// Write the first chunk of a dataset whose index address is undefined,
-    /// creating the index around it. Every check that can fail runs before
-    /// anything is appended, and the layout message is pointed at the new
-    /// index only once it is complete.
+    /// creating the index around it. The layout message is pointed at the
+    /// new index only once it is complete, and a failure before that
+    /// leaves the file as it was.
     #[allow(clippy::too_many_arguments)]
     fn write_first_chunk(
         &mut self,
@@ -230,12 +252,7 @@ impl MutableFile {
         let chunk_size = Self::usize_to_u64(chunk_data.len(), "stored chunk size")?;
         let one = NewIndexChunks::One(chunk_coords);
         let ones = vec![1; chunk_coords.len()];
-        enum Prepared {
-            BTreeV1(super::chunk_btree_v1::NewBTreeV1ChunkIndex),
-            BTreeV2(super::chunk_btree_v2::NewBTreeV2ChunkIndex),
-            ExtensibleArray(super::chunk_extensible_array::NewExtensibleArrayChunkIndex),
-            FixedArray,
-        }
+        use PreparedFirstChunkIndex as Prepared;
         let prepared = match index_kind {
             WritableChunkIndexKind::BTreeV1 => Prepared::BTreeV1(
                 self.prepare_new_btree_v1_chunk_index(dataset_addr, info, chunk_dims, &ones)?,
@@ -259,6 +276,41 @@ impl MutableFile {
             }
             WritableChunkIndexKind::FixedArray => Prepared::FixedArray,
         };
+        // The index is staged after the end of the file and the layout is
+        // pointed at it last, so a failure (such as the address range
+        // running out) is undone by dropping what was appended.
+        let old_eof = self.write_handle.seek(SeekFrom::End(0))?;
+        let published = self.publish_first_chunk(
+            prepared,
+            info,
+            dataset_addr,
+            one,
+            chunk_dims,
+            chunk_data,
+            fill_heaps,
+            chunk_size,
+            unfiltered_chunk_bytes,
+        );
+        if published.is_err() {
+            self.write_handle.set_len(old_eof)?;
+        }
+        published
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_first_chunk(
+        &mut self,
+        prepared: PreparedFirstChunkIndex,
+        info: &crate::hl::dataset::DatasetInfo,
+        dataset_addr: u64,
+        one: NewIndexChunks<'_>,
+        chunk_dims: &[u64],
+        chunk_data: &[u8],
+        fill_heaps: &[u8],
+        chunk_size: u64,
+        unfiltered_chunk_bytes: usize,
+    ) -> Result<()> {
+        use PreparedFirstChunkIndex as Prepared;
         let chunk_addr = self.append_chunk_storage(chunk_data, fill_heaps, chunk_size)?;
         let use_chunk = |_: &mut Self, _: &[u64], size_width: usize| {
             if size_width != 0 {
