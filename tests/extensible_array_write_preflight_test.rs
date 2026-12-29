@@ -48,7 +48,7 @@ with h5py.File(sys.argv[1], 'w', libver=('v110', 'v110')) as f:
     let bytes: Vec<_> = [31, 32].into_iter().flat_map(i32::to_le_bytes).collect();
     {
         let mut file = MutableFile::open_rw(&path).unwrap();
-        // Sparse writes the in-place update cannot place (rebuilt), then
+        // Sparse writes, which create their blocks in place, then
         // one outside the extent, which is refused without a change.
         for (name, offset) in [("inline", 4), ("spillover", 40), ("spillover", 618)] {
             assert_eq!(

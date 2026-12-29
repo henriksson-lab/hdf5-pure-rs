@@ -296,7 +296,7 @@ impl MutableFile {
             } else if info.layout.chunk_index_type == Some(ChunkIndexType::ExtensibleArray) {
                 visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
                     self.validate_extensible_array_chunk_write(
-                        index_addr, info, offset, chunk_dims, chunk_len, true,
+                        index_addr, info, offset, chunk_dims, chunk_len,
                     )
                 })?;
             } else {

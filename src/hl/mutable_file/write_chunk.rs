@@ -104,11 +104,6 @@ impl MutableFile {
         }
 
         let chunk_data_dims = Self::chunk_data_dims(&info)?;
-        let allocating_extent = storage_dims.is_some()
-            && chunk_coords
-                .iter()
-                .zip(&info.dataspace.dims)
-                .any(|(start, extent)| start >= extent);
         Self::validate_chunk_coords(
             chunk_coords,
             storage_dims.unwrap_or(&info.dataspace.dims),
@@ -164,36 +159,13 @@ impl MutableFile {
                 chunk_data_dims,
                 expected_len,
             )?,
-            WritableChunkIndexKind::ExtensibleArray => {
-                match self.validate_extensible_array_chunk_write(
-                    index_addr,
-                    &info,
-                    chunk_coords,
-                    chunk_data_dims,
-                    expected_len,
-                    allocating_extent,
-                ) {
-                    Ok(()) => {}
-                    // A sparse region the in-place update cannot extend:
-                    // write the whole array anew with this chunk in it.
-                    Err(Error::Unsupported(_)) => {
-                        self.rebuild_extensible_array_with_chunk(
-                            ds.addr(),
-                            index_addr,
-                            &info,
-                            chunk_coords,
-                            chunk_data_dims,
-                            &chunk_data,
-                            fill_heaps,
-                        )?;
-                        self.rewrite_superblock_eof()?;
-                        self.write_handle.flush()?;
-                        self.reopen_reader()?;
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+            WritableChunkIndexKind::ExtensibleArray => self.validate_extensible_array_chunk_write(
+                index_addr,
+                &info,
+                chunk_coords,
+                chunk_data_dims,
+                expected_len,
+            )?,
             WritableChunkIndexKind::BTreeV2 => self.validate_btree_v2_chunk_index(
                 index_addr,
                 &info,
@@ -231,7 +203,6 @@ impl MutableFile {
             chunk_addr,
             expected_len,
             element_size,
-            allocating_extent,
         )?;
         self.rewrite_superblock_eof()?;
         self.write_handle.flush()?;
@@ -576,7 +547,6 @@ impl MutableFile {
         chunk_addr: u64,
         expected_len: usize,
         element_size: usize,
-        allocating_extent: bool,
     ) -> Result<()> {
         match index_kind {
             WritableChunkIndexKind::FixedArray => self.rewrite_fixed_array_chunk(
@@ -597,7 +567,6 @@ impl MutableFile {
                 filtered_len,
                 chunk_addr,
                 expected_len,
-                allocating_extent,
             ),
             WritableChunkIndexKind::BTreeV2 => self.rewrite_btree_v2_chunk(
                 index_addr,

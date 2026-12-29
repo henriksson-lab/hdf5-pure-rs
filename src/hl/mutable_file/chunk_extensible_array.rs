@@ -71,196 +71,7 @@ struct ExtensibleArrayDataBlockElement {
     page_index: Option<usize>,
 }
 
-/// Allocates chunk-index blocks after the current end of the file being
-/// modified and writes them in place.
-struct AppendIndexSink<'a> {
-    file: &'a mut MutableFile,
-    /// Physical position of the next allocation.
-    next: u64,
-}
-
-impl crate::engine::writer::ChunkIndexSink for AppendIndexSink<'_> {
-    fn allocate(&mut self, size: u64, align: u64) -> Result<u64> {
-        let align = align.max(1);
-        let start = self
-            .next
-            .checked_add((align - self.next % align) % align)
-            .ok_or_else(|| Error::InvalidFormat("chunk index allocation overflows".into()))?;
-        self.next = start
-            .checked_add(size)
-            .ok_or_else(|| Error::InvalidFormat("chunk index allocation overflows".into()))?;
-        self.file
-            .logical_addr_from_physical(start, "extensible-array block address")
-    }
-
-    fn write_at(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        let physical = self.file.physical_addr(addr, "extensible-array block")?;
-        self.file.write_handle.seek(SeekFrom::Start(physical))?;
-        self.file.write_handle.write_all(data).map_err(Into::into)
-    }
-}
-
 impl MutableFile {
-    /// Write a chunk the in-place extensible-array update cannot place
-    /// (sparse regions whose blocks or pages were never created): read
-    /// every element, add this one, and write a complete new array after
-    /// the end of the file with the block layout libhdf5 would have built
-    /// (H5EA__lookup_elmt), then point the layout message at it. The old
-    /// array's blocks are left as unreachable space. Only arrays with
-    /// libhdf5's fixed chunk-index parameters (H5D__chunk_construct) are
-    /// rebuilt, since the encoder writes exactly those.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn rebuild_extensible_array_with_chunk(
-        &mut self,
-        dataset_addr: u64,
-        index_addr: u64,
-        info: &crate::hl::dataset::DatasetInfo,
-        chunk_coords: &[u64],
-        chunk_dims: &[u64],
-        chunk_data: &[u8],
-        fill_heaps: &[u8],
-    ) -> Result<()> {
-        let (filtered, chunk_size_len) = self.array_chunk_entry_format(info, chunk_dims)?;
-        let slot = Self::array_chunk_index(info, chunk_coords, chunk_dims)?;
-        let mut elements = Vec::new();
-        {
-            let mut guard = self.inner.lock();
-            let parsed = read_extensible_array_header_core(&mut guard.reader, index_addr)?;
-            if parsed.index_block_elements != 4
-                || parsed.data_block_min_elements != 16
-                || parsed.data_block_page_elements != 1024
-                || parsed.index_block_super_blocks != 4
-                || parsed.derived_super_block_count != 29
-            {
-                return Err(Error::Unsupported(
-                    "write_chunk can rebuild only extensible arrays with libhdf5's chunk-index \
-                     parameters"
-                        .into(),
-                ));
-            }
-            crate::format::extensible_array::read_extensible_array_chunks_into(
-                &mut guard.reader,
-                index_addr,
-                filtered,
-                chunk_size_len,
-                &mut elements,
-            )?;
-        }
-        if Self::usize_to_u64(slot, "extensible-array element index")? >> 32 != 0 {
-            return Err(Error::Unsupported(
-                "extensible-array insert exceeds array geometry".into(),
-            ));
-        }
-        let chunk_size = Self::usize_to_u64(chunk_data.len(), "stored chunk size")?;
-        let chunk_size_u32 = u32::try_from(chunk_size)
-            .map_err(|_| Error::InvalidFormat("chunk size must fit in 4 GiB".into()))?;
-        if filtered {
-            Self::encode_uint_le_into(
-                chunk_size,
-                &mut [0; 8],
-                chunk_size_len,
-                "stored chunk size",
-            )?;
-        }
-        let entry = |child_addr, chunk_size, filter_mask| crate::engine::writer::ChunkBTreeEntry {
-            coords: Vec::new(),
-            chunk_size,
-            filter_mask,
-            child_addr,
-        };
-        let mut slots = Vec::new();
-        for (index, element) in elements.iter().enumerate() {
-            if index == slot || is_undef_addr(element.addr) {
-                continue;
-            }
-            let size = u32::try_from(element.nbytes.unwrap_or(0)).map_err(|_| {
-                Error::InvalidFormat("extensible-array chunk size exceeds 4 GiB".into())
-            })?;
-            slots.push((index, entry(element.addr, size, element.filter_mask)));
-        }
-
-        // Everything that can fail has been checked; now append.
-        let chunk_addr = self.append_chunk_storage(chunk_data, fill_heaps, chunk_size)?;
-        let at = slots.partition_point(|(index, _)| *index < slot);
-        slots.insert(at, (slot, entry(chunk_addr, chunk_size_u32, 0)));
-        let len = slots.last().map_or(0, |(index, _)| index + 1);
-        let entries = crate::engine::writer::ChunkIndexEntries::SparseSlots { slots: &slots, len };
-        let eof = self.write_handle.seek(SeekFrom::End(0))?;
-        let (sizeof_addr, sizeof_size) = (self.superblock.sizeof_addr, self.superblock.sizeof_size);
-        let mut sink = AppendIndexSink {
-            file: self,
-            next: eof,
-        };
-        let header_addr = crate::engine::writer::encode_extensible_array_chunk_index(
-            &mut sink,
-            sizeof_addr,
-            sizeof_size,
-            &entries,
-            filtered,
-            chunk_size_len,
-        )?;
-        let end = sink.next;
-        if self.write_handle.metadata()?.len() < end {
-            // Pages never written still belong to their data blocks.
-            self.write_handle.set_len(end)?;
-        }
-        self.rewrite_extensible_array_layout_index_addr(dataset_addr, index_addr, header_addr)
-    }
-
-    /// Point a v4 extensible-array layout message at a new index header.
-    fn rewrite_extensible_array_layout_index_addr(
-        &mut self,
-        dataset_addr: u64,
-        old_index_addr: u64,
-        new_index_addr: u64,
-    ) -> Result<()> {
-        let location = self.find_message_in_oh(dataset_addr, MSG_LAYOUT)?;
-        let layout_pos = self.physical_addr(location.msg_data_offset, "data layout message")?;
-        let mut layout = vec![0; location.msg_data_len];
-        self.read_fresh_bytes_into(layout_pos, &mut layout)?;
-        let [4, 2, _, rank, width, ..] = layout.as_slice() else {
-            return Err(Error::InvalidFormat(
-                "invalid extensible-array chunk layout".into(),
-            ));
-        };
-        let index_type_at = 5 + usize::from(*rank) * usize::from(*width);
-        if layout.get(index_type_at) != Some(&4) {
-            return Err(Error::InvalidFormat(
-                "invalid extensible-array chunk index type".into(),
-            ));
-        }
-        let addr_offset = index_type_at + 6;
-        let sa = usize::from(self.superblock.sizeof_addr);
-        let mut encoded = [0; 8];
-        let old = Self::encode_uint_le_into(
-            old_index_addr,
-            &mut encoded,
-            sa,
-            "extensible-array layout address",
-        )?
-        .to_vec();
-        if layout.get(addr_offset..addr_offset + sa) != Some(old.as_slice()) {
-            return Err(Error::InvalidFormat(
-                "extensible-array layout address does not match the index".into(),
-            ));
-        }
-        let address = Self::encode_uint_le_into(
-            new_index_addr,
-            &mut encoded,
-            sa,
-            "extensible-array layout address",
-        )?;
-        let position = layout_pos
-            .checked_add(Self::usize_to_u64(addr_offset, "layout address offset")?)
-            .ok_or_else(|| Error::InvalidFormat("layout address position overflow".into()))?;
-        self.write_handle.seek(SeekFrom::Start(position))?;
-        self.write_handle.write_all(address)?;
-        if let Some((oh_start, oh_check_len)) = location.v2_checksum {
-            self.rewrite_oh_checksum(oh_start, oh_check_len)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn prepare_new_extensible_array_chunk_index(
         &self,
         dataset_addr: u64,
@@ -442,7 +253,6 @@ impl MutableFile {
                 size,
                 addr,
                 unfiltered_chunk_bytes,
-                true,
             )?;
             self.reopen_reader()
         })?;
@@ -463,6 +273,9 @@ impl MutableFile {
         Ok(())
     }
 
+    /// Check that a chunk can be stored in place, for any element order:
+    /// like H5EA__lookup_elmt, the update creates whatever data block,
+    /// super block or page the element needs.
     pub(super) fn validate_extensible_array_chunk_write(
         &self,
         index_addr: u64,
@@ -470,7 +283,6 @@ impl MutableFile {
         chunk_coords: &[u64],
         chunk_dims: &[u64],
         unfiltered_chunk_bytes: usize,
-        allocating_extent: bool,
     ) -> Result<()> {
         if is_undef_addr(index_addr) {
             return Err(Error::Unsupported(
@@ -496,15 +308,7 @@ impl MutableFile {
                 "write_chunk cannot create a missing extensible-array index block yet".into(),
             ));
         }
-        let element_count =
-            Self::u64_to_usize(header.max_index_set, "extensible array element count")?;
-        let direct_count = usize::from(header.index_block_elements);
-        if write.element_index < direct_count {
-            if write.element_index > element_count && !allocating_extent {
-                return Err(Error::Unsupported(
-                    "write_chunk cannot allocate sparse extensible-array direct elements".into(),
-                ));
-            }
+        if write.element_index < usize::from(header.index_block_elements) {
             Self::locate_extensible_array_element(
                 reader,
                 index_addr,
@@ -513,73 +317,14 @@ impl MutableFile {
             )?;
             return Ok(());
         }
-
-        Self::ensure_mutable_extensible_array_super_block_info(&mut header)?;
-        if allocating_extent {
-            Self::validate_extensible_array_growth(&mut header, write.element_index)?;
-            Self::locate_existing_extensible_array_data_block_element(
-                reader,
-                index_addr,
-                &header,
-                write.element_index,
-                true,
-            )?;
-            return Ok(());
-        }
-        if write.element_index < element_count {
-            Self::locate_existing_extensible_array_data_block_element(
-                reader,
-                index_addr,
-                &header,
-                write.element_index,
-                false,
-            )?;
-            return Ok(());
-        }
-
-        Self::verify_extensible_array_index_block(reader, index_addr, &header)?;
-        let spillover_index = write.element_index - direct_count;
-        let (super_block_index, super_info) =
-            Self::extensible_array_spillover_region(&header, spillover_index).ok_or_else(|| {
-                Error::Unsupported(
-                    "extensible-array append index exceeds supported array geometry".into(),
-                )
-            })?;
-        if super_block_index < header.index_block_super_blocks {
-            if super_info.data_block_elements > header.max_data_block_page_elements {
-                return Err(Error::Unsupported(
-                    "extensible-array index-block data pages require a super-block bitmap".into(),
-                ));
-            }
-            return Ok(());
-        }
-
-        let super_start = Self::u64_to_usize(
-            super_info.start_index,
-            "extensible array super block start index",
+        Self::validate_extensible_array_growth(&mut header, write.element_index)?;
+        Self::locate_existing_extensible_array_data_block_element(
+            reader,
+            index_addr,
+            &header,
+            write.element_index,
+            true,
         )?;
-        let element_in_super = spillover_index - super_start;
-        if element_in_super % super_info.data_block_elements == 0 {
-            return Ok(());
-        }
-        let sizeof_addr = usize::from(reader.sizeof_addr());
-        let super_block_addr_index = super_block_index - header.index_block_super_blocks;
-        let super_block_addr =
-            Self::read_extensible_array_super_block_addr(reader, &header, super_block_addr_index)?;
-        if !is_undef_addr(super_block_addr) {
-            let data_block_addr = Self::read_extensible_array_super_block_data_addr_from(
-                reader,
-                sizeof_addr,
-                super_block_addr,
-                &header,
-                super_info,
-                element_in_super / super_info.data_block_elements,
-            )?;
-            Self::validate_extensible_array_super_block_data_append(
-                data_block_addr,
-                element_in_super % super_info.data_block_elements,
-            )?;
-        }
         Ok(())
     }
 
@@ -735,6 +480,8 @@ impl MutableFile {
         self.clear_array_chunk_slots(regions, header.raw_element_size)
     }
 
+    /// Store a chunk address in the array, creating the blocks it needs
+    /// in place (H5EA__lookup_elmt with H5EA__LOOKUP_CREATE).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rewrite_extensible_array_chunk(
         &mut self,
@@ -745,7 +492,6 @@ impl MutableFile {
         chunk_size: u64,
         chunk_addr: u64,
         unfiltered_chunk_bytes: usize,
-        allocating_extent: bool,
     ) -> Result<()> {
         let write = self.plan_extensible_array_chunk_write(
             info,
@@ -765,34 +511,45 @@ impl MutableFile {
             Error::InvalidFormat("extensible array element count does not fit usize".into())
         })?;
         let direct_count = usize::from(header.index_block_elements);
-        if write.element_index < element_count {
-            let direct_count = usize::from(header.index_block_elements);
-            if write.element_index < direct_count {
-                let element_pos = Self::locate_extensible_array_element(
-                    &mut guard.reader,
-                    index_addr,
-                    &header,
-                    write.element_index,
-                )?;
-                drop(guard);
-                self.rewrite_existing_extensible_array_index_element(
+        if write.element_index < direct_count {
+            let element_pos = Self::locate_extensible_array_element(
+                &mut guard.reader,
+                index_addr,
+                &header,
+                write.element_index,
+            )?;
+            drop(guard);
+            if write.element_index < element_count {
+                return self.rewrite_existing_extensible_array_index_element(
                     &header,
                     element_pos,
                     chunk_addr,
                     chunk_size,
                     write.filtered,
                     write.chunk_size_len,
-                )?;
-                return Ok(());
+                );
             }
+            return self.append_direct_extensible_array_element(
+                index_addr,
+                &header,
+                write.element_index,
+                element_pos,
+                chunk_addr,
+                chunk_size,
+                write.filtered,
+                write.chunk_size_len,
+            );
+        }
 
-            Self::ensure_mutable_extensible_array_super_block_info(&mut header)?;
+        Self::ensure_mutable_extensible_array_super_block_info(&mut header)?;
+        Self::ensure_extensible_array_index_data_block_geometry(&header, write.element_index)?;
+        if write.element_index < element_count {
             let element = Self::locate_existing_extensible_array_data_block_element(
                 &mut guard.reader,
                 index_addr,
                 &header,
                 write.element_index,
-                allocating_extent,
+                true,
             )?;
             if let Some(element) = element {
                 drop(guard);
@@ -809,54 +566,16 @@ impl MutableFile {
                 );
             }
         }
-        if write.element_index > element_count {
-            if write.element_index < direct_count {
-                if !allocating_extent {
-                    return Err(Error::Unsupported(
-                        "write_chunk cannot allocate sparse extensible-array direct elements"
-                            .into(),
-                    ));
-                }
-            } else {
-                Self::ensure_mutable_extensible_array_super_block_info(&mut header)?;
-                Self::ensure_extensible_array_index_data_block_geometry(
-                    &header,
-                    write.element_index,
-                )?;
-            }
-        }
-        if write.element_index < direct_count {
-            let element_pos = Self::locate_extensible_array_element(
-                &mut guard.reader,
-                index_addr,
-                &header,
-                write.element_index,
-            )?;
-            drop(guard);
-            self.append_direct_extensible_array_element(
-                index_addr,
-                &header,
-                write.element_index,
-                element_pos,
-                chunk_addr,
-                chunk_size,
-                write.filtered,
-                write.chunk_size_len,
-            )
-        } else {
-            Self::ensure_mutable_extensible_array_super_block_info(&mut header)?;
-            drop(guard);
-            self.append_extensible_array_spillover_element(
-                index_addr,
-                &header,
-                write.element_index,
-                chunk_addr,
-                chunk_size,
-                write.filtered,
-                write.chunk_size_len,
-                allocating_extent,
-            )
-        }
+        drop(guard);
+        self.append_extensible_array_spillover_element(
+            index_addr,
+            &header,
+            write.element_index,
+            chunk_addr,
+            chunk_size,
+            write.filtered,
+            write.chunk_size_len,
+        )
     }
 
     fn ensure_extensible_array_index_data_block_geometry(
@@ -992,7 +711,6 @@ impl MutableFile {
         chunk_size: u64,
         filtered: bool,
         chunk_size_len: usize,
-        allocating_extent: bool,
     ) -> Result<()> {
         if crate::io::reader::is_undef_addr(header.index_block_addr) {
             return Err(Error::Unsupported(
@@ -1069,7 +787,6 @@ impl MutableFile {
                 chunk_size,
                 filtered,
                 chunk_size_len,
-                allocating_extent,
             )
         }
     }
@@ -1242,7 +959,6 @@ impl MutableFile {
         chunk_size: u64,
         filtered: bool,
         chunk_size_len: usize,
-        allocating_extent: bool,
     ) -> Result<()> {
         let next_element_count = Self::checked_u64_add(
             block_offset,
@@ -1370,12 +1086,6 @@ impl MutableFile {
             local_data_block_index,
         )?;
         if crate::io::reader::is_undef_addr(data_block_addr) {
-            if !allocating_extent {
-                Self::validate_extensible_array_super_block_data_append(
-                    data_block_addr,
-                    element_in_block,
-                )?;
-            }
             let new_data_addr = self.create_extensible_array_data_block(
                 header_addr,
                 header,
@@ -1484,19 +1194,6 @@ impl MutableFile {
             None,
             None,
         )
-    }
-
-    fn validate_extensible_array_super_block_data_append(
-        data_block_addr: u64,
-        element_in_block: usize,
-    ) -> Result<()> {
-        if is_undef_addr(data_block_addr) && element_in_block != 0 {
-            return Err(Error::Unsupported(
-                "write_chunk cannot allocate a sparse extensible-array super-block data block"
-                    .into(),
-            ));
-        }
-        Ok(())
     }
 
     fn read_extensible_array_super_block_addr<R: Read + Seek>(
