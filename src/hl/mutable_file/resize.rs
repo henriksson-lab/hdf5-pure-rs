@@ -321,6 +321,61 @@ impl MutableFile {
             }
             heap_fill => heap_fill,
         };
+        if let Some(index_addr) = index_addr.filter(|_| {
+            info.layout.version > 3
+                && info.layout.chunk_index_type == Some(ChunkIndexType::ExtensibleArray)
+        }) {
+            // The chunks go into the existing array one by one, so check up
+            // front that all of them and the blocks they need fit.
+            let mut growth = self.extensible_array_growth(index_addr, info, chunk_dims)?;
+            let mut probe = chunk.clone();
+            let empty_chunk = vec![0; chunk_shape.len()];
+            // Per variant (filtered or not): fill-heap bytes without their
+            // alignment padding, if any, and the stored chunk size.
+            let mut sizes = [None; 2];
+            visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
+                let skips_filters =
+                    chunk_skips_filters(info.layout.chunk_flags, new_dims, chunk_dims, offset);
+                let (heap_bytes, chunk_bytes) = match sizes[usize::from(skips_filters)] {
+                    Some(sizes) => sizes,
+                    None => {
+                        let eof = self.write_handle.seek(SeekFrom::End(0))?;
+                        let heaps = match heap_fill.as_ref() {
+                            Some(fill) => self.stage_resize_chunk_fill(
+                                &mut probe,
+                                &chunk_shape,
+                                &empty_chunk,
+                                fill,
+                            )?,
+                            None => Vec::new(),
+                        };
+                        let heap_bytes = (!heaps.is_empty())
+                            .then(|| Self::usize_to_u64(heaps.len(), "fill heap size"))
+                            .transpose()?
+                            .map(|len| len - (8 - eof % 8) % 8);
+                        let encoded = if skips_filters {
+                            probe.len()
+                        } else {
+                            Self::encode_chunk_write_data(info, &probe, element_size)?.len()
+                        };
+                        let variant = (heap_bytes, Self::usize_to_u64(encoded, "chunk size")?);
+                        sizes[usize::from(skips_filters)] = Some(variant);
+                        variant
+                    }
+                };
+                let overflow = || Error::InvalidFormat("early allocation size overflow".into());
+                if let Some(heap_bytes) = heap_bytes {
+                    growth.end = growth
+                        .end
+                        .checked_add((8 - growth.end % 8) % 8 + heap_bytes)
+                        .ok_or_else(overflow)?;
+                }
+                growth.end = growth.end.checked_add(chunk_bytes).ok_or_else(overflow)?;
+                let element = Self::array_chunk_index(info, offset, chunk_dims)?;
+                self.add_extensible_array_growth_element(&mut growth, element)
+            })?;
+            self.ensure_address_fits(growth.end, "early-allocated chunk storage end address")?;
+        }
         Ok(Some(EarlyChunkAllocation {
             old_counts,
             new_counts,
@@ -371,17 +426,21 @@ impl MutableFile {
             let addr = file.append_chunk_storage(&encoded, &heaps, len)?;
             Ok((addr, len))
         };
+        // A new index (or a replacement fixed array) is staged after the end
+        // of the file and published last, so dropping what was appended
+        // undoes a failure part-way, such as the address range running out.
+        let old_eof = self.write_handle.seek(SeekFrom::End(0))?;
         if let Some(index) = new_index {
             let grown = NewIndexChunks::Grown {
                 old: &old_counts,
                 new: &new_counts,
             };
-            match index {
+            let staged = match index {
                 NewChunkIndex::BTreeV1(index) => {
-                    self.allocate_new_btree_v1_chunk_index(index, grown, chunk_dims, append_chunk)?
+                    self.allocate_new_btree_v1_chunk_index(index, grown, chunk_dims, append_chunk)
                 }
                 NewChunkIndex::BTreeV2(index) => {
-                    self.allocate_new_btree_v2_chunk_index(index, grown, chunk_dims, append_chunk)?
+                    self.allocate_new_btree_v2_chunk_index(index, grown, chunk_dims, append_chunk)
                 }
                 NewChunkIndex::ExtensibleArray(index) => self
                     .allocate_new_extensible_array_chunk_index(
@@ -391,13 +450,13 @@ impl MutableFile {
                         chunk_dims,
                         unfiltered_chunk_bytes,
                         append_chunk,
-                    )?,
-            }
-            return self.finish_chunk_resize();
+                    ),
+            };
+            return self.finish_staged_chunk_allocation(old_eof, staged);
         }
         if info.layout.chunk_index_type == Some(ChunkIndexType::FixedArray) {
             let grid = Self::array_chunk_grid(info, chunk_dims)?;
-            self.allocate_fixed_array_for_resize(
+            let staged = self.allocate_fixed_array_for_resize(
                 dataset_addr,
                 info,
                 chunk_dims,
@@ -417,8 +476,8 @@ impl MutableFile {
                         Ok(())
                     })
                 },
-            )?;
-            return self.finish_chunk_resize();
+            );
+            return self.finish_staged_chunk_allocation(old_eof, staged);
         }
         visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
             let heaps = fill_heaps(self, &mut chunk)?;
@@ -478,6 +537,31 @@ impl MutableFile {
         }
 
         self.finish_chunk_resize()
+    }
+
+    fn finish_staged_chunk_allocation(&mut self, old_eof: u64, staged: Result<()>) -> Result<()> {
+        if let Err(err) = staged {
+            self.write_handle.set_len(old_eof)?;
+            return Err(err);
+        }
+        self.finish_chunk_resize()
+    }
+
+    /// Fail unless a file can end at physical address `end`.
+    fn ensure_address_fits(&self, end: u64, context: &str) -> Result<()> {
+        let mut encoded = [0; 8];
+        let encoded = Self::encode_uint_le_into(
+            end,
+            &mut encoded,
+            usize::from(self.superblock.sizeof_addr),
+            context,
+        )?;
+        if encoded.iter().all(|&byte| byte == u8::MAX) {
+            return Err(Error::InvalidFormat(format!(
+                "{context} exceeds file address range"
+            )));
+        }
+        Ok(())
     }
 
     fn finish_chunk_resize(&mut self) -> Result<()> {

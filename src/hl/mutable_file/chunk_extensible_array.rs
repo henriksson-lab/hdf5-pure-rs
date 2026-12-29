@@ -64,6 +64,16 @@ pub(super) struct NewExtensibleArrayChunkIndex {
     chunk_size_width: usize,
 }
 
+/// Where the end of the file lands as chunks are appended to an existing
+/// array and the update creates the blocks they need.
+pub(super) struct ExtensibleArrayGrowth {
+    header: MutableExtensibleArrayHeader,
+    data_blocks: std::collections::BTreeSet<(usize, usize)>,
+    super_blocks: std::collections::BTreeSet<usize>,
+    /// The physical end of the file so far.
+    pub(super) end: u64,
+}
+
 struct ExtensibleArrayDataBlockElement {
     data_block_addr: u64,
     data_block_elements: usize,
@@ -269,6 +279,132 @@ impl MutableFile {
         self.write_handle.write_all(address)?;
         if let Some((oh_start, oh_check_len)) = index.layout_checksum {
             self.rewrite_oh_checksum(oh_start, oh_check_len)?;
+        }
+        Ok(())
+    }
+
+    /// Start following the end of the file while new elements are stored
+    /// in an existing array.
+    pub(super) fn extensible_array_growth(
+        &mut self,
+        index_addr: u64,
+        info: &crate::hl::dataset::DatasetInfo,
+        chunk_dims: &[u64],
+    ) -> Result<ExtensibleArrayGrowth> {
+        let (filtered, chunk_size_len) = self.array_chunk_entry_format(info, chunk_dims)?;
+        let end = self.write_handle.seek(SeekFrom::End(0))?;
+        let mut guard = self.inner.lock();
+        let mut header = Self::read_extensible_array_header(
+            &mut guard.reader,
+            index_addr,
+            filtered,
+            chunk_size_len,
+        )?;
+        Self::ensure_mutable_extensible_array_super_block_info(&mut header)?;
+        Ok(ExtensibleArrayGrowth {
+            header,
+            data_blocks: Default::default(),
+            super_blocks: Default::default(),
+            end,
+        })
+    }
+
+    /// Advance the end of the file past the blocks element `element_index`
+    /// needs that the array does not have yet, in the order and with the
+    /// alignment the in-place update creates them: a data block, then its
+    /// super block.
+    pub(super) fn add_extensible_array_growth_element(
+        &self,
+        growth: &mut ExtensibleArrayGrowth,
+        element_index: usize,
+    ) -> Result<()> {
+        let header = &growth.header;
+        let Some(spillover_index) =
+            element_index.checked_sub(usize::from(header.index_block_elements))
+        else {
+            return Ok(());
+        };
+        let (super_block_index, super_info) =
+            Self::extensible_array_spillover_region(header, spillover_index).ok_or_else(|| {
+                Error::Unsupported("extensible-array insert exceeds array geometry".into())
+            })?;
+        let super_start = Self::u64_to_usize(
+            super_info.start_index,
+            "extensible array super block start index",
+        )?;
+        let local_data_block_index =
+            (spillover_index - super_start) / super_info.data_block_elements;
+        if !growth
+            .data_blocks
+            .insert((super_block_index, local_data_block_index))
+        {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock();
+        let reader = &mut guard.reader;
+        let sizeof_addr = usize::from(reader.sizeof_addr());
+        let (new_data_block, new_super_block) =
+            if super_block_index < header.index_block_super_blocks {
+                let global_data_block_index = Self::checked_usize_add(
+                    Self::u64_to_usize(
+                        super_info.start_data_block,
+                        "extensible-array data-block start index",
+                    )?,
+                    local_data_block_index,
+                    "extensible-array index data-block address index",
+                )?;
+                if global_data_block_index >= header.index_block_data_block_addrs {
+                    return Err(Error::InvalidFormat(
+                        "extensible-array index data-block address is out of bounds".into(),
+                    ));
+                }
+                reader.seek(Self::extensible_array_index_data_block_addr_pos(
+                    header.index_block_addr,
+                    usize::from(header.index_block_elements),
+                    header.raw_element_size,
+                    sizeof_addr,
+                    global_data_block_index,
+                )?)?;
+                (is_undef_addr(reader.read_addr()?), false)
+            } else {
+                let super_block_addr = Self::read_extensible_array_super_block_addr(
+                    reader,
+                    header,
+                    super_block_index - header.index_block_super_blocks,
+                )?;
+                if is_undef_addr(super_block_addr) {
+                    (true, growth.super_blocks.insert(super_block_index))
+                } else {
+                    let data_block_addr = Self::read_extensible_array_super_block_data_addr_from(
+                        reader,
+                        sizeof_addr,
+                        super_block_addr,
+                        header,
+                        super_info,
+                        local_data_block_index,
+                    )?;
+                    (is_undef_addr(data_block_addr), false)
+                }
+            };
+        drop(guard);
+        let mut append = |size: usize| {
+            let start = Self::checked_u64_add(
+                growth.end,
+                (8 - growth.end % 8) % 8,
+                "extensible-array alignment",
+            )?;
+            growth.end = Self::checked_u64_add(
+                start,
+                Self::u64_from_usize(size, "extensible-array metadata size")?,
+                "extensible-array end address",
+            )?;
+            Ok::<_, Error>(())
+        };
+        if new_data_block {
+            append(self.extensible_array_data_block_size(header, super_info.data_block_elements)?)?;
+        }
+        if new_super_block {
+            append(self.extensible_array_super_block_size(header, super_info)?)?;
         }
         Ok(())
     }

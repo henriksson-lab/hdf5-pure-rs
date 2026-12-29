@@ -5,8 +5,9 @@
 //! addresses: `ref` holds all 300 one-element chunks, written by libhdf5
 //! in order; `fwd`, `rev` (300 chunks) and `big` (4000 chunks) are
 //! empty, with fill value -1. `audit4_ea_write_sa2.h5` has 2-byte
-//! addresses: `d` (100 one-element chunks, empty) and `early`, a
-//! 4-element early-allocated dataset with 4-element chunks.
+//! addresses: `d` (100 one-element chunks, empty), and `early` (4
+//! elements) and `early0` (0 elements), early-allocated datasets with
+//! 4-element chunks.
 
 use std::path::Path;
 
@@ -205,4 +206,43 @@ fn write_that_runs_out_of_address_space_leaves_the_file_unchanged() {
     expected[3] = 12;
     let file = File::open(&path).unwrap();
     assert_eq!(file.dataset("d").unwrap().read::<i32>().unwrap(), expected);
+}
+
+/// Resizing an early-allocated dataset allocates every new chunk. When
+/// they cannot all fit in the address range, the resize must fail before
+/// it writes anything.
+fn check_early_resize_overflow(name: &str, old_len: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy_fixture(&dir, FIXTURE_SA2);
+    let before = std::fs::read(&path).unwrap();
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    assert!(file.resize_dataset(name, &[20_000]).is_err());
+    assert!(std::fs::read(&path).unwrap() == before, "file changed");
+    drop(file);
+    let file = File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset(name).unwrap().read::<i32>().unwrap(),
+        vec![0; old_len]
+    );
+    drop(file);
+
+    // A resize that fits still works.
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    file.resize_dataset(name, &[2_000]).unwrap();
+    drop(file);
+    let file = File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset(name).unwrap().read::<i32>().unwrap(),
+        vec![0; 2_000]
+    );
+}
+
+#[test]
+fn early_resize_of_an_existing_array_that_cannot_fit_leaves_the_file_unchanged() {
+    check_early_resize_overflow("early", 4);
+}
+
+#[test]
+fn early_resize_creating_an_array_that_cannot_fit_leaves_the_file_unchanged() {
+    check_early_resize_overflow("early0", 0);
 }
