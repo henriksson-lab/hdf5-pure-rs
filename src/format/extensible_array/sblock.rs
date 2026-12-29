@@ -27,7 +27,8 @@ pub(super) struct ExtArraySuperBlock {
     pub(super) page_init: Vec<u8>,
     /// Bytes of page-init data per data block (0 if unpaginated).
     pub(super) page_init_size: usize,
-    page_bit_stride: usize,
+    /// Bit offset between consecutive data blocks' page-init bits.
+    pub(super) page_bit_stride: usize,
     /// Addresses of the data blocks owned by this super-block.
     pub(super) data_block_addrs: Vec<u64>,
 }
@@ -358,6 +359,62 @@ pub(super) fn read_super_block_with_scratch<R: Read + Seek>(
         )?;
     }
 
+    Ok(())
+}
+
+/// Stream the stored elements under one super block with their array
+/// indices. Data blocks never allocated, and pages never written, are
+/// skipped unread.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn visit_stored_super_block<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header_addr: u64,
+    header: &ExtensibleArrayHeader,
+    filtered: bool,
+    chunk_size_len: usize,
+    super_block_addr: u64,
+    info: &SuperBlockInfo,
+    scratch: &mut Vec<u8>,
+    visitor: &mut dyn FnMut(u64, FixedArrayElement) -> Result<()>,
+) -> Result<()> {
+    if is_undef_addr(super_block_addr) {
+        return Ok(());
+    }
+    let sblock = decode_super_block(reader, header_addr, header, super_block_addr, info)?;
+    for (data_block_index, &data_block_addr) in sblock.data_block_addrs.iter().enumerate() {
+        let first_index = super::data_block_first_index(header, info, data_block_index)?;
+        if first_index >= header.max_index_set {
+            break;
+        }
+        let count = info.data_block_elements.min(super::usize_from_u64(
+            header.max_index_set - first_index,
+            "extensible array remaining element count",
+        )?);
+        let page_init_for_block = if sblock.page_init_size > 0 {
+            let first_bit = super::checked_usize_mul(
+                data_block_index,
+                sblock.page_bit_stride,
+                "extensible array super block page-init offset",
+            )?;
+            Some((sblock.page_init.as_slice(), first_bit))
+        } else {
+            None
+        };
+        super::dblock::visit_stored_data_block_elements(
+            reader,
+            header_addr,
+            header,
+            filtered,
+            chunk_size_len,
+            data_block_addr,
+            info.data_block_elements,
+            page_init_for_block,
+            first_index,
+            count,
+            scratch,
+            visitor,
+        )?;
+    }
     Ok(())
 }
 

@@ -656,13 +656,23 @@ impl MutableFile {
         let (filtered, chunk_size_len) = self.array_chunk_entry_format(info, chunk_dims)?;
         let grid = Self::array_chunk_grid(info, chunk_dims)?;
         let mut guard = self.inner.lock();
+        // Only stored elements matter here, so a sparse array is walked
+        // for what it stores rather than one entry per index.
         let mut elements = Vec::new();
-        crate::format::extensible_array::read_extensible_array_chunks_into(
+        crate::format::extensible_array::visit_extensible_array_stored_chunks(
             &mut guard.reader,
             index_addr,
             filtered,
             chunk_size_len,
-            &mut elements,
+            |index, element| {
+                if !is_undef_addr(element.addr) {
+                    elements.try_reserve(1).map_err(|err| {
+                        Error::InvalidFormat(format!("chunk list allocation failed: {err}"))
+                    })?;
+                    elements.push((Self::u64_to_usize(index, "extensible-array element index")?, element));
+                }
+                Ok(())
+            },
         )?;
         if elements.is_empty() {
             return Ok(());
@@ -678,10 +688,7 @@ impl MutableFile {
         let inline_checksum_len = Self::extensible_array_index_checksum_len(&header, sa)?;
         let mut regions = BTreeMap::<_, Vec<_>>::new();
         let mut coords = Vec::new();
-        for (index, element) in elements.into_iter().enumerate() {
-            if is_undef_addr(element.addr) {
-                continue;
-            }
+        for (index, _) in elements {
             grid.coords_into(index, &mut coords)?;
             if coords
                 .iter()

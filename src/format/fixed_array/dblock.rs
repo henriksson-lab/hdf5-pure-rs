@@ -717,6 +717,131 @@ where
     visit_stored_data_block_elements(reader, header, &prefix, filtered, chunk_size_len, visitor)
 }
 
+/// Element payload of one fixed-array page (or of the whole unpaginated data
+/// block), checksum-verified, kept between lookups the way libhdf5's
+/// metadata cache keeps a protected `H5FA_dblk_page_t` / `H5FA_dblock_t`.
+#[derive(Default)]
+pub(super) struct FixedArrayPageImage {
+    /// Page index of the cached payload (`usize::MAX` for an unpaginated block).
+    page: Option<usize>,
+    /// Verified image; the element payload starts at `payload_start`.
+    image: Vec<u8>,
+    payload_start: usize,
+}
+
+/// Look up one element of a fixed-array data block: the read side of
+/// `H5FA_get`. Returns `None` when the element's page was never written
+/// (libhdf5 hands back the class fill value, an undefined address).
+pub(super) fn lookup_data_block_element<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header: &FixedArrayHeader,
+    prefix: &FixedArrayDataBlockPrefix,
+    filtered: bool,
+    chunk_size_len: usize,
+    element_index: usize,
+    cache: &mut FixedArrayPageImage,
+) -> Result<Option<FixedArrayElement>> {
+    if element_index >= prefix.element_count {
+        return Err(Error::InvalidFormat(format!(
+            "fixed array element index {element_index} out of bounds for {} elements",
+            prefix.element_count
+        )));
+    }
+    let (page_key, within) = if prefix.paginated {
+        let page_index = element_index / prefix.page_elements;
+        if !bit_is_set(&prefix.page_init, page_index) {
+            return Ok(None);
+        }
+        (page_index, element_index % prefix.page_elements)
+    } else {
+        (usize::MAX, element_index)
+    };
+    if cache.page != Some(page_key) {
+        cache.page = None;
+        load_page_image(reader, header, prefix, page_key, cache)?;
+        cache.page = Some(page_key);
+    }
+    let start = checked_usize_add(
+        cache.payload_start,
+        checked_usize_mul(
+            within,
+            prefix.raw_element_size,
+            "fixed array element offset",
+        )?,
+        "fixed array element offset",
+    )?;
+    let bytes = cache
+        .image
+        .get(start..)
+        .and_then(|bytes| bytes.get(..prefix.raw_element_size))
+        .ok_or_else(|| Error::InvalidFormat("fixed array element is truncated".into()))?;
+    let mut element_reader = image_reader(bytes, reader);
+    read_element(&mut element_reader, filtered, chunk_size_len).map(Some)
+}
+
+/// Read and checksum-verify the image holding `page_key` (a page index, or
+/// `usize::MAX` for the whole unpaginated block) into `cache`.
+fn load_page_image<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header: &FixedArrayHeader,
+    prefix: &FixedArrayDataBlockPrefix,
+    page_key: usize,
+    cache: &mut FixedArrayPageImage,
+) -> Result<()> {
+    let (addr, image_size, payload_start) = if prefix.paginated {
+        let page_payload = dblk_page_payload_len(
+            prefix.element_count,
+            prefix.page_elements,
+            prefix.raw_element_size,
+            page_key,
+        )?;
+        let page_offset = dblk_page_offset(prefix.page_elements, prefix.raw_element_size, page_key)?;
+        let offset = checked_usize_add(
+            prefix.prefix_size,
+            page_offset,
+            "fixed array data block page offset",
+        )?;
+        let page_addr = checked_u64_add(
+            header.data_block_addr,
+            u64_from_usize(offset, "fixed array data block page offset")?,
+            "fixed array data block page address",
+        )?;
+        (page_addr, cache_dblk_page_image_len(page_payload)?, 0)
+    } else {
+        let prefix_payload_size =
+            fixed_array_prefix_payload_size(usize::from(reader.sizeof_addr()), 0)?;
+        let payload_size = checked_usize_mul(
+            prefix.element_count,
+            prefix.raw_element_size,
+            "fixed array data block payload size",
+        )?;
+        let image_size = checked_usize_add(
+            checked_usize_add(
+                prefix_payload_size,
+                payload_size,
+                "fixed array data block image size",
+            )?,
+            4,
+            "fixed array data block image size",
+        )?;
+        (header.data_block_addr, image_size, prefix_payload_size)
+    };
+    cache.image.clear();
+    cache.image.try_reserve_exact(image_size).map_err(|err| {
+        Error::InvalidFormat(format!("fixed array page image allocation failed: {err}"))
+    })?;
+    cache.image.resize(image_size, 0);
+    reader.seek(addr)?;
+    reader.read_bytes_into(&mut cache.image)?;
+    if prefix.paginated {
+        cache_dblk_page_verify_chksum(&cache.image)?;
+    } else {
+        verify_trailing_checksum(&cache.image, "fixed array data block")?;
+    }
+    cache.payload_start = payload_start;
+    Ok(())
+}
+
 /// Read a single chunk element (address, optional filtered size and mask) from the reader.
 pub(super) fn read_element<R: Read + Seek>(
     reader: &mut HdfReader<R>,

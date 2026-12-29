@@ -414,6 +414,98 @@ fn read_spillover_blocks<R: Read + Seek>(
     Ok(())
 }
 
+/// Stream every stored element of the array with its index: the index
+/// block's own elements, then the elements of each allocated data block,
+/// directly owned or under an allocated super block. Unallocated blocks and
+/// never-written pages are skipped unread, so a sparse array costs what it
+/// stores, not its highest index.
+pub(super) fn visit_stored_index_block<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header_addr: u64,
+    header: &ExtensibleArrayHeader,
+    filtered: bool,
+    chunk_size_len: usize,
+    visitor: &mut dyn FnMut(u64, FixedArrayElement) -> Result<()>,
+) -> Result<()> {
+    let iblock = decode_index_block(reader, header_addr, header, filtered, chunk_size_len)?;
+    for (index, element) in iblock.elements.into_iter().enumerate() {
+        visitor(
+            super::u64_from_usize(index, "extensible array element index")?,
+            element,
+        )?;
+    }
+    let mut scratch = Vec::new();
+    for (super_block_index, info) in header.super_block_info.iter().enumerate() {
+        let first = super::data_block_first_index(header, info, 0)?;
+        if first >= header.max_index_set {
+            break;
+        }
+        if super_block_index < header.index_block_super_blocks {
+            for local_data_block in 0..info.data_blocks {
+                let first_index = super::data_block_first_index(header, info, local_data_block)?;
+                if first_index >= header.max_index_set {
+                    break;
+                }
+                let data_block_index = super::usize_from_u64(
+                    info.start_data_block,
+                    "extensible array data block start index",
+                )
+                .and_then(|start| {
+                    super::checked_usize_add(
+                        start,
+                        local_data_block,
+                        "extensible array data block address index",
+                    )
+                })?;
+                let Some(&data_block_addr) = iblock.data_block_addrs.get(data_block_index) else {
+                    return Err(Error::InvalidFormat(
+                        "extensible array data block address index out of bounds".into(),
+                    ));
+                };
+                let count = info.data_block_elements.min(super::usize_from_u64(
+                    header.max_index_set - first_index,
+                    "extensible array remaining element count",
+                )?);
+                super::dblock::visit_stored_data_block_elements(
+                    reader,
+                    header_addr,
+                    header,
+                    filtered,
+                    chunk_size_len,
+                    data_block_addr,
+                    info.data_block_elements,
+                    None,
+                    first_index,
+                    count,
+                    &mut scratch,
+                    visitor,
+                )?;
+            }
+        } else {
+            let Some(&super_block_addr) = iblock
+                .super_block_addrs
+                .get(super_block_index - header.index_block_super_blocks)
+            else {
+                return Err(Error::InvalidFormat(
+                    "extensible array super block address index out of bounds".into(),
+                ));
+            };
+            super::sblock::visit_stored_super_block(
+                reader,
+                header_addr,
+                header,
+                filtered,
+                chunk_size_len,
+                super_block_addr,
+                info,
+                &mut scratch,
+                visitor,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

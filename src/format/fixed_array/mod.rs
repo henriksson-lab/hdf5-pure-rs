@@ -386,6 +386,81 @@ where
     dblock::visit_stored_data_block(reader, addr, &header, filtered, chunk_size_len, visitor)
 }
 
+/// A fixed array opened for repeated single-element reads: the header and
+/// data-block prefix are decoded once and the last page read is kept, as
+/// libhdf5's metadata cache keeps them across `H5FA_get` calls.
+pub struct FixedArrayLookup {
+    header: hdr::FixedArrayHeader,
+    prefix: Option<dblock::FixedArrayDataBlockPrefix>,
+    filtered: bool,
+    chunk_size_len: usize,
+    page: dblock::FixedArrayPageImage,
+}
+
+impl FixedArrayLookup {
+    /// Open the fixed array whose header is at `addr` (`H5FA_open`).
+    pub fn open<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+        filtered: bool,
+        chunk_size_len: usize,
+    ) -> Result<Self> {
+        let header = read_header(reader, addr)?;
+        let expected_class = if filtered { 1 } else { 0 };
+        if header.class_id != expected_class {
+            return Err(Error::InvalidFormat(format!(
+                "fixed array class {} does not match filtered={filtered}",
+                header.class_id
+            )));
+        }
+        let prefix = if is_undef_addr(header.data_block_addr) {
+            None
+        } else {
+            Some(dblock::decode_data_block_prefix(
+                reader,
+                addr,
+                &header,
+                filtered,
+                chunk_size_len,
+            )?)
+        };
+        Ok(Self {
+            header,
+            prefix,
+            filtered,
+            chunk_size_len,
+            page: dblock::FixedArrayPageImage::default(),
+        })
+    }
+
+    /// Read element `index` (`H5FA_get`). `None` means it was never
+    /// written: no data block yet, or its page is not initialized.
+    pub fn get<R: Read + Seek>(
+        &mut self,
+        reader: &mut HdfReader<R>,
+        index: usize,
+    ) -> Result<Option<FixedArrayElement>> {
+        let Some(prefix) = self.prefix.as_ref() else {
+            let count = usize_from_u64(self.header.elements, "fixed array element count")?;
+            if index >= count {
+                return Err(Error::InvalidFormat(format!(
+                    "fixed array element index {index} out of bounds for {count} elements"
+                )));
+            }
+            return Ok(None);
+        };
+        dblock::lookup_data_block_element(
+            reader,
+            &self.header,
+            prefix,
+            self.filtered,
+            self.chunk_size_len,
+            index,
+            &mut self.page,
+        )
+    }
+}
+
 /// Locate the file offset of an existing fixed-array element.
 ///
 /// The returned offset points at the element address field. For filtered chunk
