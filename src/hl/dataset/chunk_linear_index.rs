@@ -225,14 +225,54 @@ impl Dataset {
             0
         };
 
-        let mut elements = Vec::new();
-        crate::format::extensible_array::read_extensible_array_chunks_into(
+        // Only stored elements are visited; a sparse array whose highest
+        // index dwarfs what it stores is read chunk by chunk instead of
+        // through a dense element table.
+        let mut stored = Vec::new();
+        crate::format::extensible_array::visit_extensible_array_stored_chunks(
             reader,
             chunk_ctx.idx_addr,
             filtered,
             chunk_size_len,
-            &mut elements,
+            |chunk_index, element| {
+                if !crate::io::reader::is_undef_addr(element.addr) {
+                    stored.try_reserve(1).map_err(|err| {
+                        Error::InvalidFormat(format!("chunk list allocation failed: {err}"))
+                    })?;
+                    stored.push((
+                        usize_from_u64(chunk_index, "extensible-array chunk index")?,
+                        element,
+                    ));
+                }
+                Ok(())
+            },
         )?;
+        let dense_len = stored.last().map_or(0, |&(index, _)| index + 1);
+        if dense_len > stored.len().saturating_mul(2) {
+            return Self::read_sparse_linear_index_chunks_into(
+                reader,
+                info,
+                chunk_ctx,
+                &stored,
+                "extensible-array",
+                output,
+            );
+        }
+        let mut elements = Vec::new();
+        elements.try_reserve_exact(dense_len).map_err(|err| {
+            Error::InvalidFormat(format!("extensible-array element allocation failed: {err}"))
+        })?;
+        elements.resize(
+            dense_len,
+            FixedArrayElement {
+                addr: crate::io::reader::UNDEF_ADDR,
+                nbytes: None,
+                filter_mask: 0,
+            },
+        );
+        for (index, element) in stored {
+            elements[index] = element;
+        }
         let stored_grid = Self::stored_chunk_grid(info, chunk_ctx.chunk_dims)?;
         if !Self::has_full_linear_chunk_coverage_1d(elements.iter(), chunk_ctx)? {
             Self::filled_data_into(
@@ -359,6 +399,76 @@ impl Dataset {
             )?;
         }
 
+        Ok(())
+    }
+
+    /// Read the whole dataset from a sparse list of stored linear-index
+    /// chunks (`(chunk index, element)` in index order): fill everything,
+    /// then decode each stored chunk into place.
+    fn read_sparse_linear_index_chunks_into<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        info: &DatasetInfo,
+        chunk_ctx: &ChunkReadContext<'_>,
+        stored: &[(usize, FixedArrayElement)],
+        index_name: &'static str,
+        output: &mut [u8],
+    ) -> Result<()> {
+        Self::filled_data_into(
+            chunk_ctx.total_bytes / chunk_ctx.element_size,
+            chunk_ctx.element_size,
+            info,
+            output,
+        )?;
+        let stored_grid = Self::stored_chunk_grid(info, chunk_ctx.chunk_dims)?;
+        let default_size = u64_from_usize(chunk_ctx.chunk_bytes, "linear chunk size")?;
+        let mut coords = Vec::with_capacity(chunk_ctx.data_dims.len());
+        let mut raw_scratch = Vec::new();
+        for &(chunk_index, ref element) in stored {
+            stored_grid.coords_into(chunk_index, &mut coords)?;
+            if coords
+                .iter()
+                .zip(chunk_ctx.data_dims)
+                .any(|(start, dim)| start >= dim)
+            {
+                continue;
+            }
+            let read_size =
+                usize_from_u64(element.nbytes.unwrap_or(default_size), "linear chunk size")?;
+            Self::read_linear_chunk_payload_into_scratch(
+                reader,
+                element.addr,
+                read_size,
+                index_name,
+                chunk_index,
+                &mut raw_scratch,
+            )?;
+            if let Some(pipeline) = Self::chunk_filter_pipeline(info, chunk_ctx, &coords) {
+                let decoded = filters::apply_pipeline_reverse_with_mask_expected(
+                    &raw_scratch,
+                    pipeline,
+                    chunk_ctx.element_size,
+                    element.filter_mask,
+                    chunk_ctx.chunk_bytes,
+                )?;
+                Self::copy_chunk_to_output(
+                    &decoded,
+                    &coords,
+                    chunk_ctx.data_dims,
+                    chunk_ctx.chunk_dims,
+                    chunk_ctx.element_size,
+                    output,
+                )?;
+            } else {
+                Self::copy_chunk_to_output(
+                    &raw_scratch,
+                    &coords,
+                    chunk_ctx.data_dims,
+                    chunk_ctx.chunk_dims,
+                    chunk_ctx.element_size,
+                    output,
+                )?;
+            }
+        }
         Ok(())
     }
 

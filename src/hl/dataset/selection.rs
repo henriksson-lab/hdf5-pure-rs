@@ -936,7 +936,15 @@ impl Dataset {
 
         let mut reads = Vec::new();
         let mut can_direct = true;
-        self.visit_chunk_infos(|offset, filter_mask, addr, size| {
+        if selection_start >= selection_end {
+            return Ok(true);
+        }
+        if chunk_len == 0 {
+            return Err(Error::InvalidFormat("chunk dimension is zero".into()));
+        }
+        let first_chunk = [u64_from_usize(selection_start / chunk_len, "chunk index")?];
+        let last_chunk = [u64_from_usize((selection_end - 1) / chunk_len, "chunk index")?];
+        self.visit_chunk_infos_in_box(info, &first_chunk, &last_chunk, |offset, filter_mask, addr, size| {
             if offset.len() != 1 || crate::io::reader::is_undef_addr(addr) {
                 return Ok(());
             }

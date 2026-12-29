@@ -777,21 +777,41 @@ impl Dataset {
                 } else {
                     0
                 };
-                let mut elements = Vec::new();
-                crate::format::extensible_array::read_extensible_array_chunks_into(
+                // Streamed with unallocated blocks and never-written pages
+                // skipped, so a huge, sparse array costs only what it
+                // stores. The reader lock is released before the visitor
+                // runs, as for fixed arrays.
+                let mut stored = Vec::new();
+                crate::format::extensible_array::visit_extensible_array_stored_chunks(
                     &mut self.inner.lock().reader,
                     idx_addr,
                     filtered,
                     chunk_size_len,
-                    &mut elements,
+                    |chunk_index, element| {
+                        if !crate::io::reader::is_undef_addr(element.addr) {
+                            stored.try_reserve(1).map_err(|err| {
+                                Error::InvalidFormat(format!("chunk list allocation failed: {err}"))
+                            })?;
+                            stored.push((chunk_index, element));
+                        }
+                        Ok(())
+                    },
                 )?;
-                self.visit_linear_index_chunk_infos(
-                    elements,
-                    &info,
-                    chunk_dims,
-                    chunk_bytes,
-                    &mut f,
-                )?;
+                let stored_grid = Self::stored_chunk_grid(&info, chunk_dims)?;
+                let default_size = u64_from_usize(chunk_bytes, "linear chunk size")?;
+                let mut offset = Vec::new();
+                for (chunk_index, element) in stored {
+                    stored_grid.coords_into(
+                        usize_from_u64(chunk_index, "extensible-array chunk index")?,
+                        &mut offset,
+                    )?;
+                    f(
+                        &offset,
+                        element.filter_mask,
+                        element.addr,
+                        element.nbytes.unwrap_or(default_size),
+                    )?;
+                }
             }
             Some(ChunkIndexType::BTreeV2) => {
                 let chunk_size_len = if filtered {
@@ -869,36 +889,6 @@ impl Dataset {
             let stored_index = stored_grid.index(&offset)?;
             let addr = Self::implicit_chunk_offset(idx_addr, stored_index, chunk_bytes)?;
             f(&offset, 0, addr, chunk_bytes)?;
-        }
-        Ok(())
-    }
-
-    fn visit_linear_index_chunk_infos<F>(
-        &self,
-        elements: Vec<crate::format::fixed_array::FixedArrayElement>,
-        info: &DatasetInfo,
-        chunk_dims: &[u64],
-        chunk_bytes: usize,
-        mut f: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&[u64], u32, u64, u64) -> Result<()>,
-    {
-        let stored_grid = Self::stored_chunk_grid(info, chunk_dims)?;
-        let mut offset = Vec::new();
-        for (chunk_index, element) in elements.into_iter().enumerate() {
-            if crate::io::reader::is_undef_addr(element.addr) {
-                continue;
-            }
-            stored_grid.coords_into(chunk_index, &mut offset)?;
-            f(
-                &offset,
-                element.filter_mask,
-                element.addr,
-                element
-                    .nbytes
-                    .unwrap_or(u64_from_usize(chunk_bytes, "linear chunk size")?),
-            )?;
         }
         Ok(())
     }

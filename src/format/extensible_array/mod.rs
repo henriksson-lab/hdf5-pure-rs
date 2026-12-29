@@ -273,7 +273,263 @@ pub fn read_extensible_array_chunks_into<R: Read + Seek>(
     if is_undef_addr(header.index_block_addr) {
         return Ok(());
     }
+    // This builds one entry per index up to `max_idx_set`, stored or not,
+    // so bound it by what the file could plausibly hold: at least
+    // MAX_EXTENSIBLE_ARRAY_ELEMENTS, or one element of `raw_element_size`
+    // bytes per byte of file, whichever is larger. Readers that must accept
+    // a sparse array of any extent use `visit_extensible_array_stored_chunks`
+    // or `ExtensibleArrayLookup`, which cost only what is stored.
+    let max_index_count = usize_from_u64(header.max_index_set, "extensible array max index")?;
+    let file_len = reader.len()?;
+    let file_bound =
+        usize::try_from(file_len / header.raw_element_size as u64).unwrap_or(usize::MAX);
+    if max_index_count > hdr::MAX_EXTENSIBLE_ARRAY_ELEMENTS.max(file_bound) {
+        return Err(Error::InvalidFormat(format!(
+            "extensible array max index {max_index_count} exceeds what a {file_len}-byte file can hold"
+        )));
+    }
     read_index_block_into(reader, addr, &header, filtered, chunk_size_len, elements)
+}
+
+/// Visit each stored chunk record of an extensible array with its element
+/// index, in index order. Data blocks never allocated and pages never
+/// written are skipped unread, so a huge, sparse array costs time and memory
+/// for what it stores only (cf. `visit_fixed_array_stored_chunks`).
+pub fn visit_extensible_array_stored_chunks<R, F>(
+    reader: &mut HdfReader<R>,
+    addr: u64,
+    filtered: bool,
+    chunk_size_len: usize,
+    mut visitor: F,
+) -> Result<()>
+where
+    R: Read + Seek,
+    F: FnMut(u64, FixedArrayElement) -> Result<()>,
+{
+    let header = read_header(reader, addr)?;
+    let expected_class = if filtered { 1 } else { 0 };
+    if header.class_id != expected_class {
+        return Err(Error::InvalidFormat(format!(
+            "extensible array class {} does not match filtered={filtered}",
+            header.class_id
+        )));
+    }
+    if is_undef_addr(header.index_block_addr) {
+        return Ok(());
+    }
+    iblock::visit_stored_index_block(
+        reader,
+        addr,
+        &header,
+        filtered,
+        chunk_size_len,
+        &mut visitor,
+    )
+}
+
+/// An extensible array opened for repeated single-element reads. The header
+/// and index block are decoded once, and super blocks and the last data
+/// block (or page) read are kept, as libhdf5's metadata cache keeps them
+/// across `H5EA_get` calls.
+pub struct ExtensibleArrayLookup {
+    header_addr: u64,
+    header: ExtensibleArrayHeader,
+    index_block: Option<iblock::ExtArrayIndexBlock>,
+    super_blocks: std::collections::HashMap<usize, sblock::ExtArraySuperBlock>,
+    filtered: bool,
+    chunk_size_len: usize,
+    block: dblock::ExtArrayBlockImage,
+}
+
+impl ExtensibleArrayLookup {
+    /// Open the extensible array whose header is at `addr` (`H5EA_open`).
+    pub fn open<R: Read + Seek>(
+        reader: &mut HdfReader<R>,
+        addr: u64,
+        filtered: bool,
+        chunk_size_len: usize,
+    ) -> Result<Self> {
+        let header = read_header(reader, addr)?;
+        let expected_class = if filtered { 1 } else { 0 };
+        if header.class_id != expected_class {
+            return Err(Error::InvalidFormat(format!(
+                "extensible array class {} does not match filtered={filtered}",
+                header.class_id
+            )));
+        }
+        let index_block = if is_undef_addr(header.index_block_addr) {
+            None
+        } else {
+            Some(iblock::decode_index_block(
+                reader,
+                addr,
+                &header,
+                filtered,
+                chunk_size_len,
+            )?)
+        };
+        Ok(Self {
+            header_addr: addr,
+            header,
+            index_block,
+            super_blocks: std::collections::HashMap::new(),
+            filtered,
+            chunk_size_len,
+            block: dblock::ExtArrayBlockImage::default(),
+        })
+    }
+
+    /// Read element `index` (`H5EA_get` via `H5EA__lookup_elmt`). `None`
+    /// means it was never written: past `max_idx_set`, or in a block or
+    /// page that was never allocated.
+    pub fn get<R: Read + Seek>(
+        &mut self,
+        reader: &mut HdfReader<R>,
+        index: u64,
+    ) -> Result<Option<FixedArrayElement>> {
+        let header = &self.header;
+        if index >= header.max_index_set {
+            return Ok(None);
+        }
+        let Some(index_block) = self.index_block.as_ref() else {
+            return Ok(None);
+        };
+        let inline = u64::from(header.index_block_elements);
+        if index < inline {
+            let slot = usize_from_u64(index, "extensible array element index")?;
+            return Ok(index_block.elements.get(slot).cloned());
+        }
+        let sblk_idx = dblock_super_block_index(header, index)?;
+        let info = header.super_block_info.get(sblk_idx).ok_or_else(|| {
+            Error::InvalidFormat(format!(
+                "extensible array index {index} is beyond the array's super blocks"
+            ))
+        })?;
+        let elmt_idx = index
+            .checked_sub(inline)
+            .and_then(|value| value.checked_sub(info.start_index))
+            .ok_or_else(|| {
+                Error::InvalidFormat("extensible array super block start is inconsistent".into())
+            })?;
+        let dblk_nelmts = u64_from_usize(
+            info.data_block_elements,
+            "extensible array data block elements",
+        )?;
+        let local_dblk = usize_from_u64(elmt_idx / dblk_nelmts, "extensible array data block")?;
+        let within = usize_from_u64(elmt_idx % dblk_nelmts, "extensible array element offset")?;
+
+        if sblk_idx < header.index_block_super_blocks {
+            let dblk_idx = usize_from_u64(
+                info.start_data_block,
+                "extensible array data block start index",
+            )
+            .and_then(|start| {
+                checked_usize_add(start, local_dblk, "extensible array data block index")
+            })?;
+            let &data_block_addr = index_block.data_block_addrs.get(dblk_idx).ok_or_else(|| {
+                Error::InvalidFormat(
+                    "extensible array data block address index out of bounds".into(),
+                )
+            })?;
+            if is_undef_addr(data_block_addr) {
+                return Ok(None);
+            }
+            return dblock::lookup_data_block_element(
+                reader,
+                self.header_addr,
+                header,
+                self.filtered,
+                self.chunk_size_len,
+                data_block_addr,
+                info.data_block_elements,
+                None,
+                within,
+                &mut self.block,
+            );
+        }
+
+        let sblk_off = sblk_idx - header.index_block_super_blocks;
+        let &super_block_addr = index_block.super_block_addrs.get(sblk_off).ok_or_else(|| {
+            Error::InvalidFormat("extensible array super block address index out of bounds".into())
+        })?;
+        if is_undef_addr(super_block_addr) {
+            return Ok(None);
+        }
+        if !self.super_blocks.contains_key(&sblk_idx) {
+            let decoded = sblock::decode_super_block(
+                reader,
+                self.header_addr,
+                header,
+                super_block_addr,
+                info,
+            )?;
+            self.super_blocks.insert(sblk_idx, decoded);
+        }
+        let sblock = &self.super_blocks[&sblk_idx];
+        let &data_block_addr = sblock.data_block_addrs.get(local_dblk).ok_or_else(|| {
+            Error::InvalidFormat("extensible array super block data block index out of bounds".into())
+        })?;
+        if is_undef_addr(data_block_addr) {
+            return Ok(None);
+        }
+        let page_init = if sblock.page_init_size > 0 {
+            let first_bit = checked_usize_mul(
+                local_dblk,
+                sblock.page_bit_stride,
+                "extensible array super block page-init offset",
+            )?;
+            Some((sblock.page_init.as_slice(), first_bit))
+        } else {
+            None
+        };
+        dblock::lookup_data_block_element(
+            reader,
+            self.header_addr,
+            header,
+            self.filtered,
+            self.chunk_size_len,
+            data_block_addr,
+            info.data_block_elements,
+            page_init,
+            within,
+            &mut self.block,
+        )
+    }
+}
+
+/// Index of the super block holding element `index` (which must lie past
+/// the index block's own elements). Mirrors `H5EA__dblock_sblk_idx`.
+fn dblock_super_block_index(header: &ExtensibleArrayHeader, index: u64) -> Result<usize> {
+    let min_elements = header
+        .super_block_info
+        .first()
+        .map(|info| info.data_block_elements)
+        .ok_or_else(|| Error::InvalidFormat("extensible array has no super blocks".into()))?;
+    let relative = index
+        .checked_sub(u64::from(header.index_block_elements))
+        .ok_or_else(|| Error::InvalidFormat("extensible array index is in the index block".into()))?;
+    let scaled = relative / u64_from_usize(min_elements, "extensible array data block size")? + 1;
+    Ok((63 - scaled.leading_zeros()) as usize)
+}
+
+/// Array index of the first element of data block `local_data_block` of the
+/// super block described by `info`.
+#[allow(private_interfaces)]
+pub(super) fn data_block_first_index(
+    header: &ExtensibleArrayHeader,
+    info: &hdr::SuperBlockInfo,
+    local_data_block: usize,
+) -> Result<u64> {
+    let offset = u64_from_usize(local_data_block, "extensible array data block index")?
+        .checked_mul(u64_from_usize(
+            info.data_block_elements,
+            "extensible array data block elements",
+        )?)
+        .ok_or_else(|| Error::InvalidFormat("extensible array element index overflow".into()))?;
+    u64::from(header.index_block_elements)
+        .checked_add(info.start_index)
+        .and_then(|value| value.checked_add(offset))
+        .ok_or_else(|| Error::InvalidFormat("extensible array element index overflow".into()))
 }
 
 /// Visit each decoded chunk record in an extensible array.

@@ -478,6 +478,291 @@ pub(super) fn append_data_block_elements_with_scratch<R: Read + Seek>(
     Ok(())
 }
 
+/// Checksum-verified image of one extensible-array data block (or one of its
+/// pages), kept between lookups as libhdf5's metadata cache keeps a protected
+/// `H5EA_dblock_t` / `H5EA_dblk_page_t`.
+#[derive(Default)]
+pub(super) struct ExtArrayBlockImage {
+    /// File address of the cached image.
+    addr: Option<u64>,
+    /// Data block whose prefix was last validated.
+    validated_block: Option<u64>,
+    image: Vec<u8>,
+    payload_start: usize,
+}
+
+/// Look up element `within` of the data block at `data_block_addr`: the
+/// data-block end of `H5EA__lookup_elmt`. `page_init` is the owning super
+/// block's page bitmap and this block's first bit, `None` when the block's
+/// pages are all initialized (blocks owned by the index block). Returns
+/// `None` when the element's page was never written.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lookup_data_block_element<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header_addr: u64,
+    header: &ExtensibleArrayHeader,
+    filtered: bool,
+    chunk_size_len: usize,
+    data_block_addr: u64,
+    data_block_elements: usize,
+    page_init: Option<(&[u8], usize)>,
+    within: usize,
+    cache: &mut ExtArrayBlockImage,
+) -> Result<Option<FixedArrayElement>> {
+    if within >= data_block_elements {
+        return Err(Error::InvalidFormat(
+            "extensible array element offset exceeds data block elements".into(),
+        ));
+    }
+    let pages = super::data_block_pages(header, data_block_elements);
+    let (page_index, element_in_image) = if pages > 0 {
+        let page_index = within / header.data_block_page_elements;
+        if let Some((bits, first_bit)) = page_init {
+            let bit = super::checked_usize_add(
+                first_bit,
+                page_index,
+                "extensible-array page bitmap position",
+            )?;
+            if !super::bit_is_set(bits, bit) {
+                return Ok(None);
+            }
+        }
+        (Some(page_index), within % header.data_block_page_elements)
+    } else {
+        (None, within)
+    };
+
+    if cache.validated_block != Some(data_block_addr) {
+        cache.validated_block = None;
+        let prefix = decode_data_block_prefix(
+            reader,
+            header_addr,
+            header,
+            data_block_addr,
+            data_block_elements,
+        )?;
+        if prefix.pages != pages {
+            return Err(Error::InvalidFormat(
+                "extensible array data block page count is inconsistent".into(),
+            ));
+        }
+        cache.validated_block = Some(data_block_addr);
+        cache.addr = None;
+    }
+    let prefix_payload_size =
+        extensible_array_prefix_payload_size(usize::from(reader.sizeof_addr()), header)?;
+    let (image_addr, image_size, payload_start) = if let Some(page_index) = page_index {
+        let page_payload = super::checked_usize_mul(
+            header.data_block_page_elements,
+            header.raw_element_size,
+            "extensible array data block page size",
+        )?;
+        let page_size =
+            super::checked_usize_add(page_payload, 4, "extensible array data block page size")?;
+        let prefix_size = super::checked_usize_add(
+            prefix_payload_size,
+            4,
+            "extensible array data block prefix size",
+        )?;
+        let offset = super::checked_usize_add(
+            prefix_size,
+            super::checked_usize_mul(
+                page_index,
+                page_size,
+                "extensible array data block page offset",
+            )?,
+            "extensible array data block page offset",
+        )?;
+        let addr = super::checked_u64_add(
+            data_block_addr,
+            super::u64_from_usize(offset, "extensible array data block page offset")?,
+            "extensible array data block page address",
+        )?;
+        (addr, page_size, 0)
+    } else {
+        let payload_size = super::checked_usize_mul(
+            data_block_elements,
+            header.raw_element_size,
+            "extensible array data block payload size",
+        )?;
+        let image_size = super::checked_usize_add(
+            super::checked_usize_add(
+                prefix_payload_size,
+                payload_size,
+                "extensible array data block image size",
+            )?,
+            4,
+            "extensible array data block image size",
+        )?;
+        (data_block_addr, image_size, prefix_payload_size)
+    };
+    if cache.addr != Some(image_addr) {
+        cache.addr = None;
+        cache.image.clear();
+        cache.image.try_reserve_exact(image_size).map_err(|err| {
+            Error::InvalidFormat(format!(
+                "extensible array data block image allocation failed: {err}"
+            ))
+        })?;
+        cache.image.resize(image_size, 0);
+        reader.seek(image_addr)?;
+        reader.read_bytes_into(&mut cache.image)?;
+        if page_index.is_some() {
+            cache_dblk_page_verify_chksum(&cache.image)?;
+        } else {
+            verify_trailing_checksum(&cache.image, "extensible array data block")?;
+        }
+        cache.payload_start = payload_start;
+        cache.addr = Some(image_addr);
+    }
+    let start = super::checked_usize_add(
+        cache.payload_start,
+        super::checked_usize_mul(
+            element_in_image,
+            header.raw_element_size,
+            "extensible array element offset",
+        )?,
+        "extensible array element offset",
+    )?;
+    let bytes = cache
+        .image
+        .get(start..)
+        .and_then(|bytes| bytes.get(..header.raw_element_size))
+        .ok_or_else(|| Error::InvalidFormat("extensible array element is truncated".into()))?;
+    let mut element_reader = image_reader(bytes, reader);
+    read_element(&mut element_reader, filtered, chunk_size_len).map(Some)
+}
+
+/// Stream the stored elements of one data block to `visitor` with their
+/// array indices (`first_index` is the block's first). Pages never written
+/// are skipped unread. `count` caps the elements visited (the array's
+/// `max_idx_set`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn visit_stored_data_block_elements<R: Read + Seek>(
+    reader: &mut HdfReader<R>,
+    header_addr: u64,
+    header: &ExtensibleArrayHeader,
+    filtered: bool,
+    chunk_size_len: usize,
+    data_block_addr: u64,
+    data_block_elements: usize,
+    page_init: Option<(&[u8], usize)>,
+    first_index: u64,
+    count: usize,
+    scratch: &mut Vec<u8>,
+    visitor: &mut dyn FnMut(u64, FixedArrayElement) -> Result<()>,
+) -> Result<()> {
+    if count == 0 || is_undef_addr(data_block_addr) {
+        return Ok(());
+    }
+    if count > data_block_elements {
+        return Err(Error::InvalidFormat(
+            "extensible array data block read count exceeds data block elements".into(),
+        ));
+    }
+    let prefix = decode_data_block_prefix(
+        reader,
+        header_addr,
+        header,
+        data_block_addr,
+        data_block_elements,
+    )?;
+    let mut emit = |reader: &mut HdfReader<Cursor<&[u8]>>, index: u64| -> Result<()> {
+        visitor(index, read_element(reader, filtered, chunk_size_len)?)
+    };
+    if prefix.pages == 0 {
+        let prefix_payload_size =
+            extensible_array_prefix_payload_size(usize::from(reader.sizeof_addr()), header)?;
+        let payload_size = super::checked_usize_mul(
+            data_block_elements,
+            header.raw_element_size,
+            "extensible array data block payload size",
+        )?;
+        let image_size = super::checked_usize_add(
+            super::checked_usize_add(
+                prefix_payload_size,
+                payload_size,
+                "extensible array data block image size",
+            )?,
+            4,
+            "extensible array data block image size",
+        )?;
+        scratch.clear();
+        scratch.resize(image_size, 0);
+        reader.seek(data_block_addr)?;
+        reader.read_bytes_into(scratch)?;
+        verify_trailing_checksum(scratch, "extensible array data block")?;
+        let payload = &scratch[prefix_payload_size..prefix_payload_size + payload_size];
+        let mut image_reader = image_reader(payload, reader);
+        for offset in 0..count {
+            let index = super::checked_u64_add(
+                first_index,
+                super::u64_from_usize(offset, "extensible array element offset")?,
+                "extensible array element index",
+            )?;
+            emit(&mut image_reader, index)?;
+        }
+        return Ok(());
+    }
+    let page_payload = super::checked_usize_mul(
+        header.data_block_page_elements,
+        header.raw_element_size,
+        "extensible array data block page size",
+    )?;
+    let page_size =
+        super::checked_usize_add(page_payload, 4, "extensible array data block page size")?;
+    let mut done = 0usize;
+    for page_index in 0..prefix.pages {
+        if done >= count {
+            break;
+        }
+        let page_elements = header.data_block_page_elements.min(count - done);
+        let page_initialized = match page_init {
+            Some((bits, first_bit)) => super::bit_is_set(
+                bits,
+                super::checked_usize_add(
+                    first_bit,
+                    page_index,
+                    "extensible-array page bitmap position",
+                )?,
+            ),
+            None => true,
+        };
+        if page_initialized {
+            let offset = super::checked_usize_add(
+                prefix.prefix_size,
+                super::checked_usize_mul(
+                    page_index,
+                    page_size,
+                    "extensible array data block page offset",
+                )?,
+                "extensible array data block page offset",
+            )?;
+            let page_addr = super::checked_u64_add(
+                data_block_addr,
+                super::u64_from_usize(offset, "extensible array data block page offset")?,
+                "extensible array data block page address",
+            )?;
+            scratch.clear();
+            scratch.resize(page_size, 0);
+            reader.seek(page_addr)?;
+            reader.read_bytes_into(scratch)?;
+            cache_dblk_page_verify_chksum(scratch)?;
+            let mut page_reader = image_reader(&scratch[..page_payload], reader);
+            for offset in 0..page_elements {
+                let index = super::checked_u64_add(
+                    first_index,
+                    super::u64_from_usize(done + offset, "extensible array element offset")?,
+                    "extensible array element index",
+                )?;
+                emit(&mut page_reader, index)?;
+            }
+        }
+        done += page_elements;
+    }
+    Ok(())
+}
+
 /// Read and validate the trailing checksum of the span starting at `start`.
 fn verify_reader_checksum<R: Read + Seek>(
     reader: &mut HdfReader<R>,

@@ -153,48 +153,32 @@ impl Dataset {
             return Ok(output);
         }
 
-        let index_type = info
-            .layout
-            .chunk_index_type
-            .or_else(|| (info.layout.version <= 3).then_some(ChunkIndexType::BTreeV1));
-        match index_type {
-            Some(ChunkIndexType::BTreeV1) => {
-                let mut guard = self.inner.lock();
-                let mut cache = super::chunk_btree_v1::ChunkBTreeLookupCache::default();
-                for (origin, chunk) in &mut chunks {
-                    chunk.storage = Self::lookup_btree_v1_chunk(
-                        &mut guard.reader,
-                        idx_addr,
-                        shape.len(),
-                        chunk_dims,
-                        element_size,
-                        origin,
-                        &mut cache,
-                    )?
-                    .map(|record| (record.chunk_addr, record.chunk_size, record.filter_mask));
+        // Look up only the chunks the points fall in (H5D__chunk_lookup per
+        // selected chunk) unless they cover enough of the dataset that one
+        // walk over the whole index is cheaper.
+        let logical = Self::logical_chunk_count_for(info)?;
+        let walk_index = {
+            let mut guard = self.inner.lock();
+            match Self::open_chunk_index_lookup(&mut guard.reader, info)? {
+                None => return Ok(output),
+                Some(mut lookup) if lookup.prefers_lookup(chunks.len(), logical) => {
+                    for (origin, chunk) in &mut chunks {
+                        chunk.storage = lookup
+                            .lookup(&mut guard.reader, origin)?
+                            .map(|found| (found.addr, found.size, found.filter_mask));
+                    }
+                    false
                 }
+                Some(_) => true,
             }
-            Some(ChunkIndexType::Implicit) => {
-                Self::validate_implicit_chunk_filters(info)?;
-                let grid = Self::stored_chunk_grid(info, chunk_dims)?;
-                let size = u64_from_usize(chunk_bytes, "implicit chunk size")?;
-                for (origin, chunk) in &mut chunks {
-                    let slot = u64_from_usize(grid.index(origin)?, "implicit chunk index")?;
-                    let addr = slot
-                        .checked_mul(size)
-                        .and_then(|offset| idx_addr.checked_add(offset))
-                        .ok_or_else(|| {
-                            Error::InvalidFormat("implicit chunk address overflow".into())
-                        })?;
-                    chunk.storage = Some((addr, size, 0));
-                }
-            }
-            _ => self.visit_chunk_infos(|offset, mask, addr, size| {
+        };
+        if walk_index {
+            self.visit_chunk_infos(|offset, mask, addr, size| {
                 if let Some(chunk) = chunks.get_mut(offset) {
                     chunk.storage = Some((addr, size, mask));
                 }
                 Ok(())
-            })?,
+            })?;
         }
 
         let ctx = ChunkReadContext {
@@ -302,44 +286,35 @@ impl Dataset {
         Self::filled_data_into(raw_out.len() / elem_size, elem_size, info, raw_out)?;
 
         let mut reads = Vec::new();
-        let is_v1_btree = matches!(info.layout.chunk_index_type, Some(ChunkIndexType::BTreeV1))
-            || (info.layout.chunk_index_type.is_none() && info.layout.version <= 3);
-        if is_v1_btree {
-            let Some(idx_addr) = info.layout.chunk_index_addr else {
-                return Ok(true);
-            };
-            if crate::io::reader::is_undef_addr(idx_addr) {
+        // Only the chunks the selection touches are looked up (libhdf5
+        // H5D__chunk_lookup per selected chunk); large selections walk the
+        // index once instead.
+        let mut first_chunk = Vec::with_capacity(dims.len());
+        let mut last_chunk = Vec::with_capacity(dims.len());
+        for ((&chunk_dim, &start), &end) in chunk_dims.iter().zip(&sel_start).zip(&sel_end) {
+            if start == end {
                 return Ok(true);
             }
-            let mut guard = self.inner.lock();
-            Self::collect_selected_btree_v1_chunk_reads(
-                &mut guard.reader,
-                idx_addr,
-                shape,
-                chunk_dims,
-                elem_size,
-                &sel_start,
-                &sel_end,
-                &mut reads,
-            )?;
-        } else {
-            self.visit_chunk_infos(|offset, filter_mask, addr, size| {
-                if offset.len() != shape.len() || crate::io::reader::is_undef_addr(addr) {
-                    return Ok(());
-                }
-                if Self::chunk_intersects_hyperslab(
-                    offset, chunk_dims, shape, &sel_start, &sel_end,
-                )? {
-                    reads.push(ChunkRead {
-                        coords: offset.to_vec(),
-                        filter_mask,
-                        addr,
-                        size: usize_from_u64(size, "chunk size")?,
-                    });
-                }
-                Ok(())
-            })?;
+            if chunk_dim == 0 {
+                return Err(Error::InvalidFormat("chunk dimension is zero".into()));
+            }
+            first_chunk.push(u64_from_usize(start, "hyperslab start")? / chunk_dim);
+            last_chunk.push(u64_from_usize(end - 1, "hyperslab end")? / chunk_dim);
         }
+        self.visit_chunk_infos_in_box(
+            info,
+            &first_chunk,
+            &last_chunk,
+            |offset, filter_mask, addr, size| {
+                reads.push(ChunkRead {
+                    coords: offset.to_vec(),
+                    filter_mask,
+                    addr,
+                    size: usize_from_u64(size, "chunk size")?,
+                });
+                Ok(())
+            },
+        )?;
         if reads.is_empty() {
             return Ok(true);
         }
@@ -539,68 +514,6 @@ impl Dataset {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_selected_btree_v1_chunk_reads<R: Read + Seek>(
-        reader: &mut HdfReader<R>,
-        idx_addr: u64,
-        shape: &[u64],
-        chunk_dims: &[u64],
-        elem_size: usize,
-        sel_start: &[usize],
-        sel_end: &[usize],
-        reads: &mut Vec<ChunkRead>,
-    ) -> Result<()> {
-        let mut range_starts = Vec::with_capacity(shape.len());
-        let mut range_ends = Vec::with_capacity(shape.len());
-        for ((&chunk_dim, &start), &end) in chunk_dims.iter().zip(sel_start).zip(sel_end) {
-            if start == end {
-                return Ok(());
-            }
-            let chunk_dim = usize_from_u64(chunk_dim, "chunk dimension")?;
-            if chunk_dim == 0 {
-                return Err(Error::InvalidFormat("chunk dimension is zero".into()));
-            }
-            range_starts.push(start / chunk_dim);
-            range_ends.push((end - 1) / chunk_dim);
-        }
-
-        let mut chunk_index = range_starts.clone();
-        let mut chunk_origin = vec![0u64; shape.len()];
-        let mut cache = super::chunk_btree_v1::ChunkBTreeLookupCache::default();
-        loop {
-            for (dim, origin) in chunk_origin.iter_mut().enumerate() {
-                let chunk_dim = usize_from_u64(chunk_dims[dim], "chunk dimension")?;
-                let origin_usize = chunk_index[dim]
-                    .checked_mul(chunk_dim)
-                    .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?;
-                *origin = u64_from_usize(origin_usize, "chunk coordinate")?;
-            }
-
-            if let Some(record) = Self::lookup_btree_v1_chunk(
-                reader,
-                idx_addr,
-                shape.len(),
-                chunk_dims,
-                elem_size,
-                &chunk_origin,
-                &mut cache,
-            )? {
-                reads.push(ChunkRead {
-                    coords: record.coords,
-                    filter_mask: record.filter_mask,
-                    addr: record.chunk_addr,
-                    size: usize_from_u64(record.chunk_size, "chunk size")?,
-                });
-            }
-
-            if !increment_chunk_index(&mut chunk_index, &range_starts, &range_ends) {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
     pub(super) fn read_chunked_into<R: Read + Seek>(
         reader: &mut HdfReader<R>,
         info: &DatasetInfo,
@@ -668,31 +581,6 @@ impl Dataset {
                 Ok(())
             }
         }
-    }
-
-    fn chunk_intersects_hyperslab(
-        coords: &[u64],
-        chunk_dims: &[u64],
-        shape: &[u64],
-        sel_start: &[usize],
-        sel_end: &[usize],
-    ) -> Result<bool> {
-        for (((&coord, &chunk_dim), &extent), (&start, &end)) in coords
-            .iter()
-            .zip(chunk_dims)
-            .zip(shape)
-            .zip(sel_start.iter().zip(sel_end))
-        {
-            let chunk_start = usize_from_u64(coord, "chunk coordinate")?;
-            let chunk_end = chunk_start
-                .checked_add(usize_from_u64(chunk_dim, "chunk dimension")?)
-                .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?
-                .min(usize_from_u64(extent, "dataset dimension")?);
-            if chunk_start >= end || chunk_end <= start {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1140,7 +1028,7 @@ impl Dataset {
         Ok(())
     }
 
-    fn validate_implicit_chunk_filters(info: &DatasetInfo) -> Result<()> {
+    pub(super) fn validate_implicit_chunk_filters(info: &DatasetInfo) -> Result<()> {
         if info
             .filter_pipeline
             .as_ref()
@@ -1761,17 +1649,6 @@ fn increment_row_major_index(idx: &mut [usize], limits: &[usize]) -> bool {
             return true;
         }
         idx[dim] = 0;
-    }
-    false
-}
-
-fn increment_chunk_index(idx: &mut [usize], starts: &[usize], ends: &[usize]) -> bool {
-    for dim in (0..idx.len()).rev() {
-        if idx[dim] < ends[dim] {
-            idx[dim] += 1;
-            return true;
-        }
-        idx[dim] = starts[dim];
     }
     false
 }

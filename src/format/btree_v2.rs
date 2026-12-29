@@ -592,6 +592,118 @@ where
     )
 }
 
+/// A v2 B-tree opened for repeated single-record lookups (`H5B2_find`).
+/// The header is read once and decoded nodes are kept, as libhdf5's
+/// metadata cache keeps them, so looking up many nearby records reads each
+/// node once.
+pub struct BTreeV2Finder {
+    header: BTreeV2Header,
+    node_info: Vec<NodeInfo>,
+    internal_nodes: std::collections::HashMap<u64, BTreeV2InternalNodeImage>,
+    /// Leaf address -> its records, concatenated.
+    leaves: std::collections::HashMap<u64, Vec<u8>>,
+}
+
+impl BTreeV2Finder {
+    /// Open the v2 B-tree whose header is at `header_addr`.
+    pub fn open<R: Read + Seek>(reader: &mut HdfReader<R>, header_addr: u64) -> Result<Self> {
+        let header = BTreeV2Header::read_at(reader, header_addr)?;
+        let node_info = compute_node_info(&header, usize::from(reader.sizeof_addr()))?;
+        Ok(Self {
+            header,
+            node_info,
+            internal_nodes: std::collections::HashMap::new(),
+            leaves: std::collections::HashMap::new(),
+        })
+    }
+
+    /// Find the record for which `compare` returns `Equal` and copy it into
+    /// `out`. `compare(record)` orders `record` against the sought key, as
+    /// the tree's record order does. Returns whether a record was found.
+    pub fn find<R, C>(
+        &mut self,
+        reader: &mut HdfReader<R>,
+        mut compare: C,
+        out: &mut Vec<u8>,
+    ) -> Result<bool>
+    where
+        R: Read + Seek,
+        C: FnMut(&[u8]) -> Ordering,
+    {
+        if self.header.total_records == 0 {
+            return Ok(false);
+        }
+        let mut node = (self.header.root_addr, self.header.root_nrecords);
+        let mut depth = self.header.depth;
+        while depth > 0 {
+            if !self.internal_nodes.contains_key(&node.0) {
+                let mut image =
+                    BTreeV2InternalNodeImage::new(usize::from(self.header.record_size));
+                decode_internal_node_image_into(
+                    reader,
+                    &self.header,
+                    &self.node_info,
+                    node.0,
+                    node.1,
+                    depth,
+                    &mut image,
+                )?;
+                self.internal_nodes.insert(node.0, image);
+            }
+            let image = &self.internal_nodes[&node.0];
+            let mut child = image.len();
+            for idx in 0..image.len() {
+                match compare(image.record(idx)) {
+                    Ordering::Less => {}
+                    Ordering::Equal => {
+                        out.clear();
+                        out.extend_from_slice(image.record(idx));
+                        return Ok(true);
+                    }
+                    Ordering::Greater => {
+                        child = idx;
+                        break;
+                    }
+                }
+            }
+            node = *image.children.get(child).ok_or_else(|| {
+                Error::InvalidFormat("v2 B-tree internal node child is missing".into())
+            })?;
+            depth -= 1;
+        }
+        if !self.leaves.contains_key(&node.0) {
+            let mut records = Vec::new();
+            let mut scratch = Vec::new();
+            visit_leaf_records_with_buffer(
+                reader,
+                &self.header,
+                &self.node_info,
+                node.0,
+                node.1,
+                &mut scratch,
+                &mut |record| {
+                    records.extend_from_slice(record);
+                    Ok(())
+                },
+            )?;
+            self.leaves.insert(node.0, records);
+        }
+        let record_size = usize::from(self.header.record_size);
+        for record in self.leaves[&node.0].chunks_exact(record_size) {
+            match compare(record) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    out.clear();
+                    out.extend_from_slice(record);
+                    return Ok(true);
+                }
+                Ordering::Greater => break,
+            }
+        }
+        Ok(false)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct NodeInfo {
     max_nrec: usize,
