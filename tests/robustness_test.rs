@@ -2965,18 +2965,21 @@ fn test_btree_v2_rejects_nonempty_tree_with_undefined_root() {
     let err = BTreeV2Header::read_at(&mut reader, 0)
         .expect_err("non-empty v2 B-tree with undefined root should fail");
     assert!(
-        format!("{err}").contains("root address"),
-        "expected root-address error, got: {err}"
+        format!("{err}").contains("empty v2 B-tree has a non-zero record count"),
+        "expected empty-tree record count error, got: {err}"
     );
 }
 
 #[test]
-fn test_btree_v2_accepts_equal_nonzero_percents() {
-    let bytes = btree_v2_header_bytes(60, 60);
-    let mut reader = HdfReader::new(Cursor::new(bytes));
-    let hdr = BTreeV2Header::read_at(&mut reader, 0).expect("equal nonzero percents must parse");
-    assert_eq!(hdr.split_pct, 60);
-    assert_eq!(hdr.merge_pct, 60);
+fn test_btree_v2_rejects_merge_percent_not_below_half_split() {
+    // libhdf5 (6ce44690985) requires merge_percent < split_percent / 2.
+    for (split, merge) in [(60, 60), (100, 50)] {
+        let bytes = btree_v2_header_bytes(split, merge);
+        let mut reader = HdfReader::new(Cursor::new(bytes));
+        let err = BTreeV2Header::read_at(&mut reader, 0)
+            .expect_err("merge percent at or above half the split percent must fail");
+        assert!(format!("{err}").contains("merge percent"), "got: {err}");
+    }
 }
 
 #[test]

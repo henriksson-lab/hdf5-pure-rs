@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use hdf5_pure_rust::format::checksum::checksum_metadata;
 use hdf5_pure_rust::File;
 
 /// Run an h5py script with `path` as `sys.argv[1]`; false if h5py is missing.
@@ -181,4 +182,221 @@ fn filtered_dense_links_with_indirect_root_read() {
     assert!(group
         .group("link_02999_padding_to_make_names_long_enough")
         .is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Upstream sync e31c05781f → 0419178bd24
+// ---------------------------------------------------------------------------
+
+fn find_magic(image: &[u8], magic: &[u8; 4]) -> Vec<usize> {
+    image
+        .windows(4)
+        .enumerate()
+        .filter(|(_, window)| window == magic)
+        .map(|(pos, _)| pos)
+        .collect()
+}
+
+/// Write `patch` at `offset` in the metadata block of `len` bytes at
+/// `block`, then store the checksum of the block's first `len - 4` bytes.
+fn patch_metadata_block(image: &mut [u8], block: usize, len: usize, offset: usize, patch: &[u8]) {
+    image[block + offset..block + offset + patch.len()].copy_from_slice(patch);
+    let chk = checksum_metadata(&image[block..block + len - 4]);
+    image[block + len - 4..block + len].copy_from_slice(&chk.to_le_bytes());
+}
+
+fn le_u16(image: &[u8], pos: usize) -> u16 {
+    u16::from_le_bytes(image[pos..pos + 2].try_into().unwrap())
+}
+
+fn le_u32(image: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes(image[pos..pos + 4].try_into().unwrap())
+}
+
+fn le_u64(image: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes(image[pos..pos + 8].try_into().unwrap())
+}
+
+// v2 B-tree header fields (file format specification); 8-byte addresses
+// and lengths.
+const BT2_NODE_SIZE: usize = 6;
+const BT2_RREC_SIZE: usize = 10;
+const BT2_DEPTH: usize = 12;
+const BT2_MERGE: usize = 15;
+const BT2_ROOT_ADDR: usize = 16;
+const BT2_ROOT_NREC: usize = 24;
+const BT2_ALL_NREC: usize = 26;
+const BT2_HDR_SIZE: usize = 38;
+
+/// A depth-1 v2 B-tree chunk index (300 chunks of one element) written by
+/// h5py; returns the file image and the header position.
+fn depth1_btree_v2_chunk_index(path: &Path) -> Option<(Vec<u8>, usize)> {
+    if !h5py_write(
+        path,
+        "with h5py.File(path, 'w', libver='latest') as f:\n\
+         \x20   d = f.create_dataset('d', shape=(1, 300), maxshape=(None, None), chunks=(1, 1), dtype='<i4')\n\
+         \x20   d[...] = np.arange(300, dtype='<i4').reshape(1, 300)",
+    ) {
+        return None;
+    }
+    let image = std::fs::read(path).unwrap();
+    let headers = find_magic(&image, b"BTHD");
+    assert_eq!(headers.len(), 1);
+    let hdr = headers[0];
+    assert_eq!(
+        le_u16(&image, hdr + BT2_DEPTH),
+        1,
+        "fixture must have depth 1"
+    );
+    Some((image, hdr))
+}
+
+fn read_d(path: &Path) -> hdf5_pure_rust::Result<Vec<i32>> {
+    File::open(path)?.dataset("d")?.read::<i32>()
+}
+
+/// Upstream 6ce44690985 (test_corrupt_header): counts and sizes decoded
+/// from a corrupt v2 B-tree header are refused instead of reaching
+/// division, allocation or buffer arithmetic.
+#[test]
+fn corrupt_btree_v2_header_counts_and_sizes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bt2_hdr.h5");
+    let Some((pristine, hdr)) = depth1_btree_v2_chunk_index(&path) else {
+        return;
+    };
+    let expected: Vec<i32> = (0..300).collect();
+    let total = le_u64(&pristine, hdr + BT2_ALL_NREC);
+    let cases: &[(&str, usize, Vec<u8>, Option<&str>)] = &[
+        // An unmodified header (with a recomputed checksum) still works.
+        ("pristine", BT2_DEPTH, vec![1, 0], None),
+        ("zero record size", BT2_RREC_SIZE, vec![0, 0], Some("")),
+        (
+            "node smaller than its prefix",
+            BT2_NODE_SIZE,
+            vec![5, 0, 0, 0],
+            Some(""),
+        ),
+        (
+            "zero merge percent",
+            BT2_MERGE,
+            vec![0],
+            Some("merge percent"),
+        ),
+        // Merge percent must stay below half the split percent (100).
+        (
+            "merge percent 50",
+            BT2_MERGE,
+            vec![50],
+            Some("merge percent"),
+        ),
+        ("huge depth", BT2_DEPTH, vec![0xff, 0xff], Some("")),
+        (
+            "root record count above node capacity",
+            BT2_ROOT_NREC,
+            vec![0xff, 0xff],
+            Some("root node record count"),
+        ),
+        (
+            "total record count disagrees with the root node",
+            BT2_ALL_NREC,
+            (total + 5).to_le_bytes().to_vec(),
+            Some("do not match its parent"),
+        ),
+    ];
+    for (what, offset, patch, refusal) in cases {
+        let mut image = pristine.clone();
+        patch_metadata_block(&mut image, hdr, BT2_HDR_SIZE, *offset, patch);
+        std::fs::write(&path, &image).unwrap();
+        match (read_d(&path), refusal) {
+            (Ok(values), None) => assert_eq!(values, expected, "{what}"),
+            (Err(err), Some(needle)) => {
+                assert!(err.to_string().contains(needle), "{what}: {err}")
+            }
+            (result, _) => panic!("{what}: unexpected {result:?}"),
+        }
+    }
+}
+
+/// Upstream 6ce44690985 (test_corrupt_child_nrec): a child pointer in the
+/// root internal node that claims more records than a leaf can hold is
+/// refused when the internal node is loaded.
+#[test]
+fn btree_v2_child_record_count_above_capacity_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bt2_child.h5");
+    let Some((mut image, hdr)) = depth1_btree_v2_chunk_index(&path) else {
+        return;
+    };
+    let node_size = le_u32(&image, hdr + BT2_NODE_SIZE) as usize;
+    let rrec = usize::from(le_u16(&image, hdr + BT2_RREC_SIZE));
+    let root = le_u64(&image, hdr + BT2_ROOT_ADDR) as usize;
+    let root_nrec = usize::from(le_u16(&image, hdr + BT2_ROOT_NREC));
+    assert_eq!(&image[root..root + 4], b"BTIN");
+    let leaf_max = (node_size - 10) / rrec;
+    assert!(leaf_max < 255, "one-byte record counts expected");
+    // Depth 1: a child pointer is an address and a one-byte record count.
+    let int_len = 6 + root_nrec * rrec + (root_nrec + 1) * 9 + 4;
+    let child_nrec_off = 6 + root_nrec * rrec + 8;
+    patch_metadata_block(
+        &mut image,
+        root,
+        int_len,
+        child_nrec_off,
+        &[(leaf_max + 1) as u8],
+    );
+    std::fs::write(&path, &image).unwrap();
+    let err = read_d(&path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("child node record count exceeds the node capacity"),
+        "{err}"
+    );
+}
+
+/// Upstream 6ce44690985 (test_corrupt_attr_index): the root record count of
+/// a dense attribute name index is checked against the node capacity, so
+/// listing the attributes fails instead of overrunning.
+#[test]
+fn corrupt_dense_attribute_name_index_root_count_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense_attr.h5");
+    if !h5py_write(
+        &path,
+        "with h5py.File(path, 'w', libver='latest') as f:\n\
+         \x20   dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)\n\
+         \x20   dcpl.set_attr_phase_change(0, 0)\n\
+         \x20   space = h5py.h5s.create(h5py.h5s.SCALAR)\n\
+         \x20   d = h5py.Dataset(h5py.h5d.create(f.id, b'd', h5py.h5t.STD_I32LE, space, dcpl=dcpl))\n\
+         \x20   for u in range(20):\n\
+         \x20       d.attrs['a%02d' % u] = np.int32(u)",
+    ) {
+        return;
+    }
+    let names = File::open(&path)
+        .unwrap()
+        .dataset("d")
+        .unwrap()
+        .attr_names()
+        .unwrap();
+    assert_eq!(names.len(), 20);
+
+    let mut image = std::fs::read(&path).unwrap();
+    let headers = find_magic(&image, b"BTHD");
+    assert_eq!(headers.len(), 1);
+    patch_metadata_block(
+        &mut image,
+        headers[0],
+        BT2_HDR_SIZE,
+        BT2_ROOT_NREC,
+        &[0xff, 0xff],
+    );
+    std::fs::write(&path, &image).unwrap();
+    let err = File::open(&path)
+        .unwrap()
+        .dataset("d")
+        .unwrap()
+        .attr_names()
+        .unwrap_err();
+    assert!(err.to_string().contains("root node record count"), "{err}");
 }
