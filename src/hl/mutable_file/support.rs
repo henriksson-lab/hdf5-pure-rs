@@ -102,6 +102,32 @@ impl MutableFile {
         Ok(())
     }
 
+    /// Run a multi-step mutation so that, if it fails, the file and this
+    /// handle are left as they were before it began. Nested calls join the
+    /// outer scope.
+    pub(super) fn with_rollback<T>(
+        &mut self,
+        steps: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.write_handle.journaling() {
+            return steps(self);
+        }
+        let superblock = self.superblock.clone();
+        self.write_handle.begin()?;
+        match steps(self) {
+            Ok(value) => {
+                self.write_handle.commit();
+                Ok(value)
+            }
+            Err(err) => {
+                self.write_handle.rollback()?;
+                self.superblock = superblock;
+                self.reopen_reader()?;
+                Err(err)
+            }
+        }
+    }
+
     /// Reopen the read handle to pick up file changes.
     pub(super) fn reopen_reader(&mut self) -> Result<()> {
         let read_file = fs::File::open(&self.path)?;

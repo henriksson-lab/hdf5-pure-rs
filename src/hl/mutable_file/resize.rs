@@ -52,7 +52,15 @@ impl MutableFile {
     /// The new dimensions must not exceed the dataset's maximum dimensions.
     /// Shrinking discards data outside the new extent. The dataset's fill
     /// policy applies to newly visible regions without stored chunk values.
+    ///
+    /// A resize that fails part-way, for instance because the file's address
+    /// range runs out while allocating chunks early, leaves the file as it
+    /// was. (libhdf5 keeps whatever it had written.)
     pub fn resize_dataset(&mut self, path: &str, new_dims: &[u64]) -> Result<()> {
+        self.with_rollback(|file| file.resize_dataset_steps(path, new_dims))
+    }
+
+    fn resize_dataset_steps(&mut self, path: &str, new_dims: &[u64]) -> Result<()> {
         let ds = self.local_dataset(path)?;
         let info = ds.info()?;
 

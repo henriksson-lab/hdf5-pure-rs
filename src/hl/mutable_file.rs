@@ -31,6 +31,8 @@ mod chunk_implicit;
 mod chunk_single;
 #[path = "mutable_file/group_mutation.rs"]
 mod group_mutation;
+#[path = "mutable_file/journal.rs"]
+mod journal;
 #[path = "mutable_file/resize.rs"]
 mod resize;
 #[path = "mutable_file/support.rs"]
@@ -45,7 +47,7 @@ pub struct MutableFile {
     /// Read path (for parsing)
     inner: Arc<Mutex<FileInner<BufReader<fs::File>>>>,
     /// Write path (for modifying)
-    write_handle: fs::File,
+    write_handle: journal::JournaledFile,
     superblock: Superblock,
     path: PathBuf,
 }
@@ -94,7 +96,9 @@ impl MutableFile {
         }));
 
         // Open separately for writing
-        let write_handle = fs::OpenOptions::new().write(true).open(&path)?;
+        // Readable too, so a rollback scope can save what it overwrites.
+        let write_handle =
+            journal::JournaledFile::new(fs::OpenOptions::new().read(true).write(true).open(&path)?);
 
         Ok(Self {
             inner,
