@@ -12,6 +12,8 @@ const FILTER_BLOSC: u16 = 32_001;
 // original HDF5 library filter set and should be preserved during audits.
 const FILTER_LZ4: u16 = 32_004;
 const FILTER_ZSTD: u16 = 32_015;
+// Third-party Bitshuffle HDF5 filter; intentional extension.
+const FILTER_BITSHUFFLE: u16 = 32_008;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredFilter {
@@ -103,6 +105,7 @@ impl FilterRegistry {
             RegisteredFilter::builtin(FILTER_LZF, "lzf"),
             RegisteredFilter::builtin(FILTER_LZ4, "lz4"),
             RegisteredFilter::builtin(FILTER_ZSTD, "zstd"),
+            RegisteredFilter::builtin(FILTER_BITSHUFFLE, "bitshuffle"),
             #[cfg(feature = "blosc")]
             RegisteredFilter::builtin(FILTER_BLOSC, "blosc"),
         ] {
@@ -166,6 +169,10 @@ impl FilterRegistry {
         }
         #[cfg(not(feature = "zstd"))]
         if filter_id == FILTER_ZSTD {
+            return false;
+        }
+        #[cfg(not(feature = "bitshuffle"))]
+        if filter_id == FILTER_BITSHUFFLE {
             return false;
         }
         true

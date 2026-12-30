@@ -38,6 +38,9 @@ default = ["derive"]
 derive = ["dep:hdf5-pure-rust-derive"]
 blosc = ["dep:blosc2-pure-rs"]
 lz4 = ["dep:lz4_flex"]
+# Third-party Bitshuffle HDF5 filter (id 32008); LZ4 blocks via lz4_flex,
+# Zstd blocks only together with the `zstd` feature.
+bitshuffle = ["dep:lz4_flex"]
 zstd = ["dep:zstd-pure-rs"]
 tracehash = ["dep:tracehash"]
 plugin-signatures = ["dep:rsa", "dep:sha2"]
