@@ -1754,23 +1754,33 @@ struct DenseAttributeHeapRef {
     creation_order: Option<u64>,
 }
 
+/// Heap reference of a dense attribute index record. Both index classes
+/// (`H5A__dense_btree2_name_decode` and `_corder_decode`) start with heap
+/// ID, flags and creation order; a record too short for them is an error,
+/// as libhdf5's bounded record decode makes it.
 fn dense_attribute_heap_ref_from_record(
     record: &[u8],
     heap_id_len: usize,
-) -> Result<Option<DenseAttributeHeapRef>> {
-    let Some(&flags) = record.get(heap_id_len) else {
-        return Ok(None);
-    };
+) -> Result<DenseAttributeHeapRef> {
+    let min_len = heap_id_len
+        .checked_add(1 + 4)
+        .ok_or_else(|| Error::InvalidFormat("dense attribute heap ID length overflow".into()))?;
+    if record.len() < min_len {
+        return Err(Error::InvalidFormat(
+            "ran off end of buffer while decoding dense attribute record".into(),
+        ));
+    }
+    let flags = record[heap_id_len];
     let mut heap_id = Vec::new();
     heap_id.try_reserve_exact(heap_id_len).map_err(|err| {
         Error::InvalidFormat(format!("dense attribute heap-id allocation failed: {err}"))
     })?;
     heap_id.extend_from_slice(&record[..heap_id_len]);
-    Ok(Some(DenseAttributeHeapRef {
+    Ok(DenseAttributeHeapRef {
         heap_id,
         shared: flags & MSG_FLAG_SHARED != 0,
         creation_order: dense_attribute_record_creation_order(record, heap_id_len),
-    }))
+    })
 }
 
 fn collect_dense_attribute_heap_refs<R>(
@@ -1784,14 +1794,13 @@ where
 {
     let mut next = Vec::new();
     btree_v2::visit_all_records(reader, btree_addr, |record| {
-        if let Some(heap_ref) = dense_attribute_heap_ref_from_record(record, heap_id_len)? {
-            next.try_reserve_exact(1).map_err(|err| {
-                Error::InvalidFormat(format!(
-                    "dense attribute heap-ref output allocation failed: {err}"
-                ))
-            })?;
-            next.push(heap_ref);
-        }
+        let heap_ref = dense_attribute_heap_ref_from_record(record, heap_id_len)?;
+        next.try_reserve_exact(1).map_err(|err| {
+            Error::InvalidFormat(format!(
+                "dense attribute heap-ref output allocation failed: {err}"
+            ))
+        })?;
+        next.push(heap_ref);
         Ok(())
     })?;
     *out = next;
@@ -1809,25 +1818,36 @@ where
     R: std::io::Read + std::io::Seek,
 {
     let mut next = Vec::new();
+    // libhdf5 decodes every record of a node it loads, so a name record too
+    // short for its class (heap ID, flags, creation order, hash) fails the
+    // lookup even when it does not match.
+    let short_record = std::cell::Cell::new(false);
     btree_v2::visit_matching_records(
         reader,
         btree_addr,
         |record| match dense_attribute_record_name_hash(record, heap_id_len) {
             Some(hash) => hash.cmp(&target_hash),
-            None => Ordering::Less,
+            None => {
+                short_record.set(true);
+                Ordering::Less
+            }
         },
         |record| {
-            if let Some(heap_ref) = dense_attribute_heap_ref_from_record(record, heap_id_len)? {
-                next.try_reserve_exact(1).map_err(|err| {
-                    Error::InvalidFormat(format!(
-                        "dense attribute heap-ref output allocation failed: {err}"
-                    ))
-                })?;
-                next.push(heap_ref);
-            }
+            let heap_ref = dense_attribute_heap_ref_from_record(record, heap_id_len)?;
+            next.try_reserve_exact(1).map_err(|err| {
+                Error::InvalidFormat(format!(
+                    "dense attribute heap-ref output allocation failed: {err}"
+                ))
+            })?;
+            next.push(heap_ref);
             Ok(())
         },
     )?;
+    if short_record.get() {
+        return Err(Error::InvalidFormat(
+            "ran off end of buffer while decoding dense attribute record".into(),
+        ));
+    }
     *out = next;
     Ok(())
 }
@@ -2051,14 +2071,27 @@ pub(crate) fn get_attr(
 mod tests {
     use super::{
         checked_window, decode_fixed_string_with_padding, decode_vlen_string_ref,
-        default_attribute_message, Attribute, AttributeTable, H5A__compact_visit_table,
-        H5A__copy_into, H5A__create, H5A__create_by_name, H5A__dense_btree2_corder_fmt,
-        H5A__get_type_ref, H5A__iter_names, H5A__open_by_idx_ref, H5A__open_common_ref,
-        H5A__read_bytes, H5A__read_into, H5A__write, H5A_get_space_ref, H5Aget_name_by_idx_ref,
+        default_attribute_message, dense_attribute_heap_ref_from_record, Attribute, AttributeTable,
+        H5A__compact_visit_table, H5A__copy_into, H5A__create, H5A__create_by_name,
+        H5A__dense_btree2_corder_fmt, H5A__get_type_ref, H5A__iter_names, H5A__open_by_idx_ref,
+        H5A__open_common_ref, H5A__read_bytes, H5A__read_into, H5A__write, H5A_get_space_ref,
+        H5Aget_name_by_idx_ref,
     };
     use crate::format::messages::dataspace::{DataspaceMessage, DataspaceType};
     use crate::format::messages::datatype::{DatatypeClass, DatatypeMessage};
     use std::borrow::Cow;
+
+    #[test]
+    fn dense_attribute_heap_ref_rejects_short_record() {
+        // Upstream 82232f282bd bounds each record decode to the record size:
+        // heap ID (8) + flags + creation order needs 13 bytes.
+        let err = match dense_attribute_heap_ref_from_record(&[0; 12], 8) {
+            Err(err) => err,
+            Ok(_) => panic!("short record accepted"),
+        };
+        assert!(err.to_string().contains("ran off end of buffer"), "{err}");
+        assert!(dense_attribute_heap_ref_from_record(&[0; 13], 8).is_ok());
+    }
 
     #[test]
     fn decode_vlen_string_ref_rejects_truncated_descriptor() {

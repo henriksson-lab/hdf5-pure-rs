@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use hdf5_pure_rust::format::checksum::checksum_metadata;
-use hdf5_pure_rust::File;
+use hdf5_pure_rust::{DatasetAccess, File, VdsView};
 
 /// Run an h5py script with `path` as `sys.argv[1]`; false if h5py is missing.
 fn h5py_write(path: &Path, script: &str) -> bool {
@@ -399,4 +399,205 @@ fn corrupt_dense_attribute_name_index_root_count_is_refused() {
         .attr_names()
         .unwrap_err();
     assert!(err.to_string().contains("root node record count"), "{err}");
+}
+
+/// Upstream 82232f282bd (H5D__bt2_filt_decode): a filtered v2 B-tree chunk
+/// record with an undefined address or a zero size is an error (it was an
+/// assertion before).
+#[test]
+fn filtered_btree_v2_chunk_record_needs_address_and_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bt2_filtered.h5");
+    if !h5py_write(
+        &path,
+        "with h5py.File(path, 'w', libver='latest') as f:\n\
+         \x20   d = f.create_dataset('d', shape=(4, 4), maxshape=(None, None), chunks=(2, 2), dtype='<i4', compression='gzip')\n\
+         \x20   d[...] = np.arange(16, dtype='<i4').reshape(4, 4)",
+    ) {
+        return;
+    }
+    let pristine = std::fs::read(&path).unwrap();
+    assert_eq!(read_d(&path).unwrap(), (0..16).collect::<Vec<i32>>());
+    let hdr = find_magic(&pristine, b"BTHD")[0];
+    assert_eq!(le_u16(&pristine, hdr + BT2_DEPTH), 0);
+    let rrec = usize::from(le_u16(&pristine, hdr + BT2_RREC_SIZE));
+    let nrec = usize::from(le_u16(&pristine, hdr + BT2_ROOT_NREC));
+    let leaf = le_u64(&pristine, hdr + BT2_ROOT_ADDR) as usize;
+    assert_eq!(&pristine[leaf..leaf + 4], b"BTLF");
+    // Record: address, chunk size, filter mask, two scaled offsets.
+    let size_len = rrec - 8 - 4 - 2 * 8;
+    let leaf_len = 6 + nrec * rrec + 4;
+    for (what, offset, patch, needle) in [
+        ("zero size", 6 + 8, vec![0; size_len], "invalid chunk size"),
+        (
+            "undefined address",
+            6,
+            vec![0xff; 8],
+            "invalid chunk address",
+        ),
+    ] {
+        let mut image = pristine.clone();
+        patch_metadata_block(&mut image, leaf, leaf_len, offset, &patch);
+        std::fs::write(&path, &image).unwrap();
+        let err = read_d(&path).unwrap_err();
+        assert!(err.to_string().contains(needle), "{what}: {err}");
+    }
+}
+
+/// Upstream d6fb2308da8: a chunked dataset whose layout encodes a zero-sized
+/// chunk dimension is refused with an error, with no division by zero. A
+/// 1-D dataset with an unlimited maximum dimension was the case libhdf5
+/// crashed on.
+#[test]
+fn zero_sized_chunk_dimension_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zero_chunk_dim.h5");
+    if !h5py_write(
+        &path,
+        "with h5py.File(path, 'w') as f:\n\
+         \x20   d = f.create_dataset('d', shape=(20,), maxshape=(None,), chunks=(7,), dtype='<i4')\n\
+         \x20   d[...] = np.arange(20, dtype='<i4')",
+    ) {
+        return;
+    }
+    assert_eq!(read_d(&path).unwrap(), (0..20).collect::<Vec<i32>>());
+    // Layout message v3, chunked: version, class, ndims (rank + 1), the
+    // B-tree address, then the chunk dimensions and the element size.
+    let mut image = std::fs::read(&path).unwrap();
+    let layout = image
+        .windows(19)
+        .position(|w| w[..3] == [3, 2, 2] && w[11..] == [7, 0, 0, 0, 4, 0, 0, 0])
+        .expect("layout message");
+    image[layout + 11] = 0;
+    std::fs::write(&path, &image).unwrap();
+    let result = File::open(&path).and_then(|file| file.dataset("d")?.read::<i32>());
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("must be positive"), "{err}");
+}
+
+/// Upstream 8d9af973166: refreshing a virtual dataset keeps its printf gap
+/// and view. Rust datasets hold no access property list; the settings are
+/// passed with each call, so a refresh cannot lose them.
+#[test]
+fn vds_refresh_keeps_printf_gap_and_view() {
+    let file = File::open("tests/data/hdf5_ref/audit3_vgap/vds_printf.h5").unwrap();
+    let v = file.dataset("v").unwrap();
+    let gap = DatasetAccess::new().with_virtual_printf_gap(1);
+    let first_missing = DatasetAccess::new().with_virtual_view(VdsView::FirstMissing);
+    for _ in 0..2 {
+        assert_eq!(v.shape_with_access(&gap).unwrap(), [20]);
+        assert_eq!(v.shape_with_access(&first_missing).unwrap(), [10]);
+        v.refresh().unwrap();
+    }
+}
+
+/// Upstream 82232f282bd (H5SM__cache_table_deserialize): a shared-message
+/// index whose list cutoff exceeds H5O_SHMESG_MAX_LIST_SIZE (5000) is
+/// refused when the master table is loaded.
+#[test]
+fn shared_message_list_max_above_limit_is_refused() {
+    use hdf5_pure_rust::engine::writer::{
+        DatasetSpec, DtypeSpec, HdfFileWriter, SharedMessageIndexConfig,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sohm_list_max.h5");
+    let mut writer = HdfFileWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .set_shared_message_info(
+            &[SharedMessageIndexConfig {
+                message_type_flags: 1 << 3,
+                minimum_message_size: 1,
+            }],
+            (50, 40),
+        )
+        .unwrap();
+    writer.begin().unwrap();
+    writer.create_root_group().unwrap();
+    writer
+        .create_dataset(
+            "/",
+            &DatasetSpec {
+                name: "d",
+                shape: &[3],
+                max_shape: None,
+                dtype: DtypeSpec::U8,
+                data: &[1, 2, 3],
+            },
+        )
+        .unwrap();
+    writer.finalize().unwrap();
+    drop(writer);
+    File::open(&path).unwrap().info().unwrap();
+
+    let mut image = std::fs::read(&path).unwrap();
+    let table = find_magic(&image, b"SMTB")[0];
+    // Signature, one index (14 bytes plus two addresses), checksum.
+    let table_len = 4 + 14 + 2 * 8 + 4;
+    let list_max = 4 + 8;
+    patch_metadata_block(
+        &mut image,
+        table,
+        table_len,
+        list_max,
+        &5001u16.to_le_bytes(),
+    );
+    std::fs::write(&path, &image).unwrap();
+    let err = File::open(&path).unwrap().info().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("SOHM list max value greater than H5O_SHMESG_MAX_LIST_SIZE"),
+        "{err}"
+    );
+}
+
+/// Upstream 82232f282bd (H5HG__cache_heap_deserialize): a global heap
+/// free-space object smaller than the object header just read is refused
+/// ("decoding pointer advanced too far") instead of stepping back into the
+/// header (or looping forever on size 0, which libhdf5 did before).
+#[test]
+fn global_heap_free_object_smaller_than_its_header_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gheap_free.h5");
+    if !h5py_write(
+        &path,
+        "with h5py.File(path, 'w') as f:\n\
+         \x20   f.create_dataset('s', data=['alpha', 'beta', 'gamma'], dtype=h5py.string_dtype())",
+    ) {
+        return;
+    }
+    let strings = File::open(&path)
+        .unwrap()
+        .dataset("s")
+        .unwrap()
+        .read_strings()
+        .unwrap();
+    assert_eq!(strings, ["alpha", "beta", "gamma"]);
+    let mut image = std::fs::read(&path).unwrap();
+    let collection = find_magic(&image, b"GCOL")[0];
+    let collection_size = le_u64(&image, collection + 8) as usize;
+    // Walk to the free-space object (index 0).
+    let mut pos = collection + 16;
+    loop {
+        assert!(pos + 16 <= collection + collection_size, "no free object");
+        let size = le_u64(&image, pos + 8) as usize;
+        if le_u16(&image, pos) == 0 {
+            break;
+        }
+        pos += 16 + size.div_ceil(8) * 8;
+    }
+    for size in [0u64, 8] {
+        image[pos + 8..pos + 16].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, &image).unwrap();
+        let err = File::open(&path)
+            .unwrap()
+            .dataset("s")
+            .unwrap()
+            .read_strings()
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("decoding pointer advanced too far"),
+            "size {size}: {err}"
+        );
+    }
 }

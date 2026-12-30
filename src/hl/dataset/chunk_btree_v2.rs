@@ -503,6 +503,19 @@ impl Dataset {
                     err
                 }
             })?;
+            // H5D__bt2_filt_decode: a filtered chunk record always has an
+            // address and a non-zero size.
+            let undef_addr = if sizeof_addr >= 8 {
+                u64::MAX
+            } else {
+                (1u64 << (sizeof_addr * 8)) - 1
+            };
+            if addr == undef_addr {
+                return Err(Error::InvalidFormat("invalid chunk address".into()));
+            }
+            if nbytes == 0 {
+                return Err(Error::InvalidFormat("invalid chunk size".into()));
+            }
             (nbytes, filter_mask)
         } else {
             (

@@ -376,8 +376,14 @@ impl GlobalHeapCollection {
             let obj_size = reader.read_length()?;
 
             if index == 0 {
-                if obj_size == 0 {
-                    break;
+                // The free-space object's size includes the header just
+                // read; a smaller size would step back into it
+                // (H5HG__cache_heap_deserialize).
+                if obj_size < 8 + u64::from(reader.sizeof_size()) {
+                    return Err(Error::InvalidFormat(
+                        "global heap free object is smaller than its header: decoding pointer advanced too far"
+                            .into(),
+                    ));
                 }
                 let next_pos = pos.checked_add(obj_size).ok_or_else(|| {
                     Error::InvalidFormat("global heap free object offset overflow".into())
@@ -767,8 +773,12 @@ impl CachedGlobalHeapCollection {
             let obj_size = read_heap_size_at(&image, size_pos, sizeof_size)?;
 
             if index == 0 {
-                if obj_size == 0 {
-                    break;
+                // See walk_objects: the size includes the header just read.
+                if obj_size < 8 + sizeof_size {
+                    return Err(Error::InvalidFormat(
+                        "global heap free object is smaller than its header: decoding pointer advanced too far"
+                            .into(),
+                    ));
                 }
                 let next_pos = pos.checked_add(obj_size).ok_or_else(|| {
                     Error::InvalidFormat("global heap free object offset overflow".into())
@@ -927,8 +937,12 @@ fn read_global_heap_object_from_decoded_header_into<R: Read + Seek>(
         let obj_size = reader.read_length()?;
 
         if index == 0 {
-            if obj_size == 0 {
-                break;
+            // See walk_objects: the size includes the header just read.
+            if obj_size < 8 + u64::from(reader.sizeof_size()) {
+                return Err(Error::InvalidFormat(
+                    "global heap free object is smaller than its header: decoding pointer advanced too far"
+                        .into(),
+                ));
             }
             let next_pos = pos.checked_add(obj_size).ok_or_else(|| {
                 Error::InvalidFormat("global heap free object offset overflow".into())
