@@ -452,7 +452,16 @@ fn apply_filter_reverse<'a>(
             scaleoffset::decompress_into(bytes, &filter.client_data, &mut out)?;
             Ok(Cow::Owned(out))
         }
-        FILTER_SZIP => szip::decompress(bytes).map(Cow::Owned),
+        FILTER_SZIP => {
+            let mut out = Vec::new();
+            szip::decompress_into(
+                bytes,
+                &filter.client_data,
+                expected_len.map(filter_output_limit),
+                &mut out,
+            )?;
+            Ok(Cow::Owned(out))
+        }
         32001 => blosc::decompress(bytes).map(Cow::Owned), // HDF5 Blosc filter ID
         // Third-party HDF5 LZ4 plugin filter. Intentional extension beyond the
         // original HDF5 library filter set.
@@ -539,7 +548,12 @@ fn apply_filter_reverse_into(
             scaleoffset::decompress_into(data, &filter.client_data, out)?;
         }
         FILTER_SZIP => {
-            *out = szip::decompress(data)?;
+            szip::decompress_into(
+                data,
+                &filter.client_data,
+                expected_len.map(filter_output_limit),
+                out,
+            )?;
         }
         32001 => {
             *out = blosc::decompress(data)?;

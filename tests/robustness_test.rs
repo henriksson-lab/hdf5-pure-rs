@@ -2239,6 +2239,7 @@ fn test_enum_rejects_empty_member_name() {
 
 #[test]
 fn test_unsupported_filters_fail_explicitly() {
+    // SZip is supported; a pipeline entry without its parameters is malformed.
     let szip_pipeline = FilterPipelineMessage {
         version: 2,
         filters: vec![FilterDesc {
@@ -2249,10 +2250,10 @@ fn test_unsupported_filters_fail_explicitly() {
         }],
     };
     let err = hdf5_pure_rust::filters::apply_pipeline_reverse(&[1, 2, 3, 4], &szip_pipeline, 4)
-        .expect_err("SZip should return an unsupported error");
-    assert_eq!(
-        err.to_string(),
-        "Unsupported: SZip decompression not available in pure-Rust mode. Re-save the dataset with deflate compression, or use the C HDF5 library."
+        .expect_err("SZip without parameters should fail");
+    assert!(
+        matches!(err, hdf5_pure_rust::Error::InvalidFormat(_)),
+        "unexpected error: {err}"
     );
 
     let unknown_pipeline = FilterPipelineMessage {

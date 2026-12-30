@@ -99,6 +99,7 @@ impl FilterRegistry {
             RegisteredFilter::builtin(FILTER_FLETCHER32, "fletcher32"),
             RegisteredFilter::builtin(FILTER_NBIT, "nbit"),
             RegisteredFilter::builtin(FILTER_SCALEOFFSET, "scaleoffset"),
+            RegisteredFilter::builtin(FILTER_SZIP, "szip"),
             RegisteredFilter::builtin(FILTER_LZF, "lzf"),
             RegisteredFilter::builtin(FILTER_LZ4, "lz4"),
             RegisteredFilter::builtin(FILTER_ZSTD, "zstd"),
@@ -155,9 +156,6 @@ impl FilterRegistry {
     }
 
     fn filter_is_implemented(filter_id: u16) -> bool {
-        if filter_id == FILTER_SZIP {
-            return false;
-        }
         #[cfg(not(feature = "blosc"))]
         if filter_id == FILTER_BLOSC {
             return false;
@@ -581,7 +579,7 @@ mod tests {
         let registry = FilterRegistry::init_package();
         assert!(registry.filter_avail(FILTER_DEFLATE));
         assert!(registry.filter_avail(FILTER_SHUFFLE));
-        assert!(!registry.filter_avail(FILTER_SZIP));
+        assert!(registry.filter_avail(FILTER_SZIP));
         #[cfg(not(feature = "blosc"))]
         assert!(!registry.filter_avail(FILTER_BLOSC));
         #[cfg(feature = "blosc")]
@@ -596,6 +594,9 @@ mod tests {
         assert!(registry.all_filters_avail(&pipeline));
 
         pipeline.filters[0].id = FILTER_SZIP;
+        assert!(registry.all_filters_avail(&pipeline));
+
+        pipeline.filters[0].id = 32_099;
         assert!(!registry.all_filters_avail(&pipeline));
 
         pipeline.filters[0].id = FILTER_BLOSC;
