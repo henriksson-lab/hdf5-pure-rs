@@ -83,7 +83,7 @@ remain for compatibility with public `hdf5-metno`-style entry points.
 | File format core | Superblock v0-v3; object header v1/v2 with checksums; structured cache-image decode/encode for the metadata images used by this crate | Full libhdf5 metadata-cache runtime behavior, SWMR runtime behavior, file mounting, and broad low-level C API parity |
 | Dataset storage | Compact, contiguous including external raw data files, chunked v1 B-tree, v4 single-chunk, unfiltered v4 implicit, v4 fixed-array, v4 extensible-array including data/super-block spillover, v4 v2-B-tree including internal nodes, sparse chunk fill fallback, and undefined-storage fill handling | Filtered implicit chunk indexes; full libhdf5 chunk-index selection, growth, and mutation parity |
 | Virtual datasets | All-selection, point, regular hyperslab, and irregular hyperslab mappings; same-file and relative sources; view/prefix handling through `DatasetAccess`; fixed-shape missing-source fill behavior; unlimited-dimension view sizing; numeric source-to-destination conversion through the crate conversion path | Full libhdf5 VDS mapping-cache internals and full libhdf5 datatype conversion path selection |
-| Filters | Deflate, shuffle, Fletcher32, LZF, NBit, ScaleOffset, and optional Blosc | SZip; required unknown filters; full NBit/ScaleOffset parameter-space parity |
+| Filters | Deflate, shuffle, Fletcher32, LZF, NBit, ScaleOffset, SZip (read), and optional Blosc | SZip writing; required unknown filters; full NBit/ScaleOffset parameter-space parity |
 | Datatypes and conversion | Primitive numeric types including 128-bit integers, endian swapping, shared numeric conversion for reads, enum metadata and reads, fixed/vlen strings, opaque/time/reference metadata and raw payloads, compound metadata, primitive compound fields, raw compound members, and recursive compound values for nested compound/array/vlen/reference members | Full libhdf5 `H5T__conv_*` conversion engine, packing helpers, and conversion-path selection behavior |
 | Groups, links, attributes, heaps | v1 symbol tables, v2 link messages, dense link/attribute reads, public attribute listing and creation-order iteration, soft/external links, global heap, filtered direct fractal heap reads, and filtered/unfiltered huge fractal heap reads | Every HDF5 index/storage variant; deeper path-normalization edge cases; broad dense mutation for indirect/filtered heaps or creation-order indexes |
 | Writing and mutation | v2 superblock; compact/contiguous/chunked primitive numeric datasets including 128-bit integers; writer-created single-chunk, fixed-array, extensible-array, and v2-B-tree chunk indexes; compact fixed-string, compound, enum, opaque, array, and contiguous vlen UTF-8 string datasets; explicit fill values; compact and dense attributes for supported writer layouts; deflate/shuffle/Fletcher32 chunk filters; hard/soft/external links; limited resize; compact attribute delete/rename; writer-created dense attribute delete/same-size rename; v1 chunk B-tree append/replace/rebuild; selected v4 extensible-array and v2-B-tree chunk updates; existing v4 fixed-array chunk replacement | General-purpose writer parity with libhdf5, variable-length writer allocation beyond contiguous strings, full modern chunk-index selection/growth/mutation parity, dense attribute mutation outside the supported writer-created layout, and free-space reuse |
@@ -95,7 +95,7 @@ remain for compatibility with public `hdf5-metno`-style entry points.
 - All storage layouts: compact, contiguous including external raw storage, chunked
 - Chunk indices: v1 B-tree, single chunk, unfiltered v4 implicit, v4 fixed array, v4 extensible array including data/super-block spillover, and v4 v2-B-tree including internal nodes.
 - Virtual datasets with serialized all-selection, point, regular hyperslab, or irregular hyperslab source and destination selections.
-- Filters: deflate, shuffle, Fletcher32, LZF, NBit, ScaleOffset, and optional Blosc. SZip and required unknown filters return `Unsupported` for reads.
+- Filters: deflate, shuffle, Fletcher32, LZF, NBit, ScaleOffset, SZip, and optional Blosc. Required unknown filters return `Unsupported` for reads.
 - All primitive types (i8-i128, u8-u128, f32, f64) with automatic big-endian byte-swap
 - Compound and enum datatypes, including enum reads and compound member index/offset/class/type queries
 - Raw compound field extraction and recursive compound field values for non-primitive member payloads
@@ -322,3 +322,7 @@ In addition, we appreciate if you cite the paper below describing the translatio
 
 This is [derived work](https://github.com/HDFGroup/hdf5) and the license follows from the original HDF5 (BSD-3-Clause).
 See the LICENSE file
+
+The SZip decoder (`src/filters/szip/`) is ported from [libaec](https://github.com/MathisRosenhauer/libaec) v1.1.8,
+Copyright Mathis Rosenhauer, Moritz Hanke, Joerg Behrens, Luis Kornblueh, under the BSD-2-Clause license;
+the full notice is in `src/filters/szip/aec_decode.rs`.
