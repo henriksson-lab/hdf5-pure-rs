@@ -302,11 +302,18 @@ impl MutableFile {
                     .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?;
                 self.validate_btree_v1_chunk_mutation(index_addr, &first_chunk)?;
             } else if info.layout.chunk_index_type == Some(ChunkIndexType::ExtensibleArray) {
-                visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
-                    self.validate_extensible_array_chunk_write(
-                        index_addr, info, offset, chunk_dims, chunk_len,
-                    )
-                })?;
+                // Each element's geometry is checked with the growth below.
+                let mut first_chunk = vec![0; chunk_dims.len()];
+                first_chunk[growing_axis] = old_counts[growing_axis]
+                    .checked_mul(chunk_dims[growing_axis])
+                    .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?;
+                self.validate_extensible_array_chunk_write(
+                    index_addr,
+                    info,
+                    &first_chunk,
+                    chunk_dims,
+                    chunk_len,
+                )?;
             } else {
                 self.validate_btree_v2_chunk_index(index_addr, info, chunk_dims.len(), chunk_len)?;
             }
@@ -380,6 +387,7 @@ impl MutableFile {
                 }
                 growth.end = growth.end.checked_add(chunk_bytes).ok_or_else(overflow)?;
                 let element = Self::array_chunk_index(info, offset, chunk_dims)?;
+                Self::validate_extensible_array_growth(&mut growth.header, element)?;
                 self.add_extensible_array_growth_element(&mut growth, element)
             })?;
             self.ensure_address_fits(growth.end, "early-allocated chunk storage end address")?;
@@ -500,10 +508,31 @@ impl MutableFile {
             );
             return self.finish_staged_chunk_allocation(old_eof, staged);
         }
-        visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
-            let heaps = fill_heaps(self, &mut chunk)?;
-            self.write_chunk_for_storage_extent(path, offset, &chunk, new_dims, &heaps)
-        })
+        // An existing index: open it once and insert every new chunk.
+        match info.layout.chunk_index_type {
+            Some(ChunkIndexType::ExtensibleArray) => {
+                let index_addr = info.layout.chunk_index_addr.ok_or_else(|| {
+                    Error::InvalidFormat("chunked dataset missing chunk index address".into())
+                })?;
+                let mut editor = self.open_extensible_array_chunk_editor(
+                    index_addr,
+                    info,
+                    chunk_dims,
+                    unfiltered_chunk_bytes,
+                )?;
+                let size_width = editor.chunk_size_width();
+                visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
+                    let (addr, len) = append_chunk(self, offset, size_width)?;
+                    self.set_extensible_array_chunk(&mut editor, offset, addr, len)
+                })?;
+                self.finish_extensible_array_chunk_editor(editor)?;
+                self.finish_chunk_resize()
+            }
+            _ => visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
+                let heaps = fill_heaps(self, &mut chunk)?;
+                self.write_chunk_for_storage_extent(path, offset, &chunk, new_dims, &heaps)
+            }),
+        }
     }
 
     fn discard_chunks_outside_extent(

@@ -611,7 +611,7 @@ impl MutableFile {
                 chunk_addr,
                 expected_len,
             ),
-            WritableChunkIndexKind::ExtensibleArray => self.rewrite_extensible_array_chunk(
+            WritableChunkIndexKind::ExtensibleArray => self.store_extensible_array_chunk(
                 index_addr,
                 info,
                 chunk_coords,

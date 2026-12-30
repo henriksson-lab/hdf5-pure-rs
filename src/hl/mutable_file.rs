@@ -21,6 +21,8 @@ mod chunk_btree_v1;
 mod chunk_btree_v2;
 #[path = "mutable_file/chunk_extensible_array.rs"]
 mod chunk_extensible_array;
+#[path = "mutable_file/chunk_extensible_array_edit.rs"]
+mod chunk_extensible_array_edit;
 #[path = "mutable_file/chunk_fill.rs"]
 mod chunk_fill;
 #[path = "mutable_file/chunk_fixed_array.rs"]
