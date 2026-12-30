@@ -40,7 +40,7 @@ fn check_failed_resize_is_undone(fixture: &str, name: &str, too_big: &[u64], fit
 
 #[test]
 fn failed_early_resize_into_a_v1_btree_is_undone() {
-    check_failed_resize_is_undone("audit4_resize_rollback_sa2.h5", "v1", &[40_000], &[56]);
+    check_failed_resize_is_undone("audit4_resize_rollback_sa2.h5", "v1", &[40_000], &[400]);
 }
 
 #[test]
@@ -49,6 +49,6 @@ fn failed_early_resize_into_a_v2_btree_is_undone() {
         "audit4_resize_rollback_bt2_sa2.h5",
         "bt2",
         &[400, 400],
-        &[12, 12],
+        &[40, 40],
     );
 }
