@@ -12,6 +12,9 @@ pub mod registry;
 pub mod scaleoffset;
 pub mod shuffle;
 pub mod szip;
+// Third-party HDF5 Zstandard plugin filter (id 32015); intentional extension.
+#[cfg(feature = "zstd")]
+pub mod zstd;
 
 use std::borrow::Cow;
 
@@ -464,6 +467,14 @@ fn apply_filter_reverse<'a>(
             lzf::decompress_filter_into(bytes, &filter.client_data, &mut out)?;
             Ok(Cow::Owned(out))
         }
+        // Third-party HDF5 Zstandard plugin filter. Intentional extension
+        // beyond the original HDF5 library filter set.
+        #[cfg(feature = "zstd")]
+        32015 => {
+            let mut out = Vec::new();
+            zstd::decompress_into(bytes, expected_len.map(filter_output_limit), &mut out)?;
+            Ok(Cow::Owned(out))
+        }
         _ => Err(Error::Unsupported(format!(
             "filter {} not implemented",
             filter.id
@@ -541,6 +552,12 @@ fn apply_filter_reverse_into(
         }
         32000 => {
             lzf::decompress_filter_into(data, &filter.client_data, out)?;
+        }
+        // Third-party HDF5 Zstandard plugin filter. Intentional extension
+        // beyond the original HDF5 library filter set.
+        #[cfg(feature = "zstd")]
+        32015 => {
+            zstd::decompress_into(data, expected_len.map(filter_output_limit), out)?;
         }
         _ => {
             return Err(Error::Unsupported(format!(

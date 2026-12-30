@@ -11,6 +11,7 @@ const FILTER_BLOSC: u16 = 32_001;
 // Third-party HDF5 LZ4 plugin filter. This is intentionally beyond the
 // original HDF5 library filter set and should be preserved during audits.
 const FILTER_LZ4: u16 = 32_004;
+const FILTER_ZSTD: u16 = 32_015;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredFilter {
@@ -100,6 +101,7 @@ impl FilterRegistry {
             RegisteredFilter::builtin(FILTER_SCALEOFFSET, "scaleoffset"),
             RegisteredFilter::builtin(FILTER_LZF, "lzf"),
             RegisteredFilter::builtin(FILTER_LZ4, "lz4"),
+            RegisteredFilter::builtin(FILTER_ZSTD, "zstd"),
             #[cfg(feature = "blosc")]
             RegisteredFilter::builtin(FILTER_BLOSC, "blosc"),
         ] {
@@ -162,6 +164,10 @@ impl FilterRegistry {
         }
         #[cfg(not(feature = "lz4"))]
         if filter_id == FILTER_LZ4 {
+            return false;
+        }
+        #[cfg(not(feature = "zstd"))]
+        if filter_id == FILTER_ZSTD {
             return false;
         }
         true
