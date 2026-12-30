@@ -1,8 +1,10 @@
 # Upstream sync plan: 62701c4 → HDFGroup/hdf5 `develop`
 
 Status: done (2026-12-21). All 291 commits in range are accounted for in
-`analysis/upstream_sync.md` (27 ported, 3 already present, 261 N/A); the crate
-tracks `e31c05781f`. Results per phase are below.
+`analysis/upstream_sync.md` (27 ported, 3 already present, 261 N/A). Results
+per phase are below. A follow-up sync `e31c05781f → 0419178bd24` (2026-12-30,
+13 commits: 2 ported, 2 already present, 9 N/A) is at the end; the crate tracks
+`0419178bd24`.
 
 ## Scope
 
@@ -288,3 +290,20 @@ B9/B10 → Phase 2.
    base avg 305/310/314 ms, synced avg 304/304/310 ms (best 278/285/280 vs
    275/273/279). Deflate: 161 ms avg / 144 ms best vs 167.5 / 147.5 at Phase 0.
    No regression.
+
+## Follow-up sync: e31c05781f → 0419178bd24 (2026-12-30)
+
+13 commits, 5 touching `src/`, same procedure (rows appended to
+`upstream_sync.md` with `scripts/upstream-sync-table.py --range ... --append`).
+
+| Batch | Upstream | Outcome |
+|---|---|---|
+| S1 | 6ce44690985 v2 B-tree validation | ported: `merge_percent < split_percent / 2` and the u16 node capacity in the header parameters; root record counts checked against node capacities when the header is read; child total-record range and the sum of child totals against the parent's total in every internal node decode (reader and chunk B-tree editor). Error texts follow libhdf5. |
+| S2 | 8d9af973166, 6ec514e9300 H5Drefresh | already present / N/A: Rust datasets keep no access property list and refresh is a no-op |
+| S3 | d6fb2308da8 zero chunk dimension | already present (layout decode refuses it); regression test added |
+| S4 | 82232f282bd byte cursor | the cursor itself is N/A. Five behaviour changes ported: filtered v2 B-tree chunk record with undefined address or zero size; dense link/attribute name index records shorter than their class; global heap free-space object smaller than its header (was a `break` on size 0); SOHM index list max above 5000; fractal heap direct block smaller than its prefix (unchecksummed read path). Everything else is already refused (Rust bounds a message decode by its declared size; the superblock refuses `sizeof_size > 8`) or has no Rust decoder (on-disk free-space sections, SOHM lists, revised references). |
+
+Read benchmarks (release, best of 15, A/B against the pre-sync commit): a
+filtered 2-D dataset with 62,500 chunks in a v2 B-tree index read in 379-411 ms
+vs 397-427 ms before, and 200,000 variable-length strings in 58-64 ms vs 58-66
+ms: no change beyond noise.

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Generate analysis/upstream_sync.md: one row per upstream commit in BASE..TARGET.
 
-Run once to create the table; after that, edit status/rust-commit columns by hand
-(re-running overwrites the file unless --print is given).
+usage: scripts/upstream-sync-table.py [--range BASE..TARGET] [--append | --print]
+
+Without --range, regenerates the first sync (62701c4..e31c05781f) and
+overwrites the file. With --append, the rows of the given range are appended
+to the file as a new section, for each later sync. After that, set the
+status/note columns with upstream-sync-mark.py.
 """
 import os
 import subprocess
@@ -11,6 +15,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.join(ROOT, "hdf5")
 BASE, TARGET = "62701c4c7977", "e31c05781f"
+for _i, _arg in enumerate(sys.argv):
+    if _arg == "--range":
+        BASE, TARGET = sys.argv[_i + 1].split("..")
 
 B = {
     "B1": "3fa6ed6e9d a3892b08aa 20f0b9564b 6f70e3d276 abbb48b9cb 1da455e53a b7b85e7abf 10f1af5528 "
@@ -26,6 +33,11 @@ B = {
           "643def42d1 a73e26f9a9 77c856b333",
     "B9": "86bdc78365",
     "B10": "55d179733c 1325d30b21 9dc6cd2f1f f8f0379c7c 530da2cef6 31c25215b1 869c149fd2",
+    # Sync e31c05781f..0419178bd24
+    "S1": "6ce4469098",
+    "S2": "8d9af97316 6ec514e930",
+    "S3": "d6fb2308da",
+    "S4": "82232f282b",
 }
 NA_SRC = {
     "53ef614d9e": "build config header", "e4c16e9fca": "Fortran/build config", "4891139ebd": "public header docs",
@@ -34,6 +46,7 @@ NA_SRC = {
     "975d7d895b": "public header docs", "70ca31e43d": "CMake", "0926ec1991": "build settings",
     "d47772d15e": "CMake/pkg-config", "02c5cfd8ba": "CMake compiler wrappers", "26c0c87455": "CMake",
     "d0be928f5a": "comments in H5SL.c", "d8716a8c7b": "Cygwin export macros",
+    "0419178bd2": "comment typo in H5Tconv_macros.h",
 }
 
 
@@ -62,6 +75,20 @@ def main():
             batch, status, note = "-", "N/A", "no src/: " + ", ".join(tops)
         title = title.replace("|", "\\|")
         rows.append(f"| {sha} | {date} | {title} | {batch} | {status} | {note} | |")
+    if "--append" in sys.argv:
+        section = [
+            "",
+            f"## Range {BASE} → {TARGET}",
+            "",
+            "| upstream | date | title | batch | status | note | rust commit |",
+            "|---|---|---|---|---|---|---|",
+            *rows,
+            "",
+        ]
+        with open(os.path.join(ROOT, "analysis", "upstream_sync.md"), "a") as f:
+            f.write("\n".join(section))
+        print(f"{len(rows)} rows appended")
+        return
     missing = set(batch_of) - seen
     if missing:
         sys.exit(f"batch shas not in range: {sorted(missing)}")
