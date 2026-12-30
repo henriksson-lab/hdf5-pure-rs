@@ -1,3 +1,6 @@
+// Third-party Bitshuffle HDF5 filter (id 32008); intentional extension.
+#[cfg(feature = "bitshuffle")]
+pub mod bitshuffle;
 pub mod blosc;
 pub mod deflate;
 pub mod fletcher32;
@@ -475,6 +478,19 @@ fn apply_filter_reverse<'a>(
             zstd::decompress_into(bytes, expected_len.map(filter_output_limit), &mut out)?;
             Ok(Cow::Owned(out))
         }
+        // Third-party Bitshuffle HDF5 filter. Intentional extension beyond
+        // the original HDF5 library filter set.
+        #[cfg(feature = "bitshuffle")]
+        32008 => {
+            let mut out = Vec::new();
+            bitshuffle::bshuf_h5_filter(
+                &filter.client_data,
+                bytes,
+                expected_len.map(filter_output_limit),
+                &mut out,
+            )?;
+            Ok(Cow::Owned(out))
+        }
         _ => Err(Error::Unsupported(format!(
             "filter {} not implemented",
             filter.id
@@ -558,6 +574,17 @@ fn apply_filter_reverse_into(
         #[cfg(feature = "zstd")]
         32015 => {
             zstd::decompress_into(data, expected_len.map(filter_output_limit), out)?;
+        }
+        // Third-party Bitshuffle HDF5 filter. Intentional extension beyond
+        // the original HDF5 library filter set.
+        #[cfg(feature = "bitshuffle")]
+        32008 => {
+            bitshuffle::bshuf_h5_filter(
+                &filter.client_data,
+                data,
+                expected_len.map(filter_output_limit),
+                out,
+            )?;
         }
         _ => {
             return Err(Error::Unsupported(format!(
