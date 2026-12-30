@@ -419,19 +419,32 @@ impl MutableFile {
             Some(fill) => file.stage_resize_chunk_fill(chunk, &chunk_shape, &empty_chunk, fill),
             None => Ok(Vec::new()),
         };
+        // Every chunk holds the same fill, so it is filtered once and reused
+        // (as H5D__chunk_allocate does), except for a variable-length fill,
+        // whose heap objects are staged anew for each chunk.
+        let mut filtered_fill: Option<Vec<u8>> = None;
         let mut append_chunk = |file: &mut Self, offset: &[u64], size_width: usize| {
             let heaps = fill_heaps(file, &mut chunk)?;
-            let encoded =
+            let restaged;
+            let encoded: &[u8] =
                 if chunk_skips_filters(info.layout.chunk_flags, new_dims, chunk_dims, offset) {
-                    std::borrow::Cow::Borrowed(chunk.as_slice())
+                    &chunk
+                } else if heap_fill.is_some() {
+                    restaged = Self::encode_chunk_write_data(info, &chunk, element_size)?;
+                    &restaged
                 } else {
-                    Self::encode_chunk_write_data(info, &chunk, element_size)?
+                    if filtered_fill.is_none() {
+                        filtered_fill = Some(
+                            Self::encode_chunk_write_data(info, &chunk, element_size)?.into_owned(),
+                        );
+                    }
+                    filtered_fill.as_deref().unwrap_or_default()
                 };
             let len = Self::usize_to_u64(encoded.len(), "stored chunk size")?;
             if size_width != 0 {
                 Self::encode_uint_le_into(len, &mut [0; 8], size_width, "stored chunk size")?;
             }
-            let addr = file.append_chunk_storage(&encoded, &heaps, len)?;
+            let addr = file.append_chunk_storage(encoded, &heaps, len)?;
             Ok((addr, len))
         };
         // A new index (or a replacement fixed array) is staged after the end
