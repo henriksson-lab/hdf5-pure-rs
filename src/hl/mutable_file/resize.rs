@@ -174,9 +174,7 @@ impl MutableFile {
         }
 
         if let Some(allocation) = early_allocation {
-            self.allocate_early_indexed_chunks(
-                path, ds_addr, &info, new_dims, chunk_dims, allocation,
-            )?;
+            self.allocate_early_indexed_chunks(ds_addr, &info, new_dims, chunk_dims, allocation)?;
         }
 
         let msg_data_offset = self.physical_addr(location.msg_data_offset, "dataspace message")?;
@@ -296,11 +294,7 @@ impl MutableFile {
         let chunk_len = Self::expected_chunk_len(chunk_dims, element_size)?;
         if let Some(index_addr) = index_addr.filter(|_| !fixed_array) {
             if info.layout.version <= 3 {
-                let mut first_chunk = vec![0; chunk_dims.len()];
-                first_chunk[growing_axis] = old_counts[growing_axis]
-                    .checked_mul(chunk_dims[growing_axis])
-                    .ok_or_else(|| Error::InvalidFormat("chunk coordinate overflow".into()))?;
-                self.validate_btree_v1_chunk_mutation(index_addr, &first_chunk)?;
+                self.validate_btree_v1_chunk_mutation(index_addr)?;
             } else if info.layout.chunk_index_type == Some(ChunkIndexType::ExtensibleArray) {
                 // Each element's geometry is checked with the growth below.
                 let mut first_chunk = vec![0; chunk_dims.len()];
@@ -405,7 +399,6 @@ impl MutableFile {
 
     fn allocate_early_indexed_chunks(
         &mut self,
-        path: &str,
         dataset_addr: u64,
         info: &crate::hl::dataset::DatasetInfo,
         new_dims: &[u64],
@@ -508,12 +501,28 @@ impl MutableFile {
             );
             return self.finish_staged_chunk_allocation(old_eof, staged);
         }
-        // An existing index: open it once and insert every new chunk.
-        match info.layout.chunk_index_type {
+        let index_addr = info
+            .layout
+            .chunk_index_addr
+            .ok_or_else(|| Error::InvalidFormat("chunked dataset missing index address".into()))?;
+        let index_type = info
+            .layout
+            .chunk_index_type
+            .or_else(|| (info.layout.version <= 3).then_some(ChunkIndexType::BTreeV1));
+        // An existing index: open it once and insert every new chunk
+        // through it (H5D__chunk_allocate).
+        let staged = match index_type {
+            Some(ChunkIndexType::BTreeV1) => {
+                let mut editor =
+                    self.open_btree_v1_chunk_editor(index_addr, chunk_dims, info.datatype.size)?;
+                visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
+                    let (addr, len) = append_chunk(self, offset, 4)?;
+                    let len = Self::u64_to_u32(len, "v1 B-tree chunk size")?;
+                    self.insert_btree_v1_chunk(&mut editor, offset, len, 0, addr)
+                })
+                .and_then(|()| self.finish_btree_v1_chunk_editor(editor))
+            }
             Some(ChunkIndexType::ExtensibleArray) => {
-                let index_addr = info.layout.chunk_index_addr.ok_or_else(|| {
-                    Error::InvalidFormat("chunked dataset missing chunk index address".into())
-                })?;
                 let mut editor = self.open_extensible_array_chunk_editor(
                     index_addr,
                     info,
@@ -524,15 +533,40 @@ impl MutableFile {
                 visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
                     let (addr, len) = append_chunk(self, offset, size_width)?;
                     self.set_extensible_array_chunk(&mut editor, offset, addr, len)
-                })?;
-                self.finish_extensible_array_chunk_editor(editor)?;
-                self.finish_chunk_resize()
+                })
+                .and_then(|()| self.finish_extensible_array_chunk_editor(editor))
             }
-            _ => visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
-                let heaps = fill_heaps(self, &mut chunk)?;
-                self.write_chunk_for_storage_extent(path, offset, &chunk, new_dims, &heaps)
-            }),
-        }
+            Some(ChunkIndexType::BTreeV2) => {
+                let mut editor = self.open_btree_v2_chunk_editor(
+                    index_addr,
+                    info,
+                    chunk_dims.len(),
+                    unfiltered_chunk_bytes,
+                )?;
+                let filtered = info
+                    .filter_pipeline
+                    .as_ref()
+                    .is_some_and(|pipeline| !pipeline.filters.is_empty());
+                let size_width = if filtered {
+                    Self::filtered_chunk_size_len(
+                        info.layout.version,
+                        unfiltered_chunk_bytes,
+                        self.superblock.sizeof_size,
+                    )
+                } else {
+                    0
+                };
+                visit_new_chunks(&old_counts, &new_counts, chunk_dims, |offset| {
+                    let (addr, len) = append_chunk(self, offset, size_width)?;
+                    self.insert_btree_v2_chunk(&mut editor, offset, chunk_dims, len, addr)
+                })
+                .and_then(|()| self.finish_btree_v2_chunk_editor(editor))
+            }
+            _ => Err(Error::Unsupported(
+                "early allocation into this chunk index is not supported".into(),
+            )),
+        };
+        self.finish_staged_chunk_allocation(old_eof, staged)
     }
 
     fn discard_chunks_outside_extent(

@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use hdf5_pure_rust::{Error, File, MutableFile};
+use hdf5_pure_rust::{File, MutableFile};
 
 fn h5py(directory: &Path, script: &str) {
     let output = Command::new("python3")
@@ -17,7 +17,7 @@ fn h5py(directory: &Path, script: &str) {
 }
 
 #[test]
-fn empty_early_btree_v1_growth_builds_native_leaf_and_two_level_indexes() {
+fn empty_early_btree_v1_growth_builds_native_leaf_and_multi_level_indexes() {
     let dir = tempfile::tempdir().unwrap();
     h5py(
         dir.path(),
@@ -39,7 +39,7 @@ for name, v18, target, k, filters, never, early, width in (
     ('v18', True, (3, 3, 3), 32, True, True, True, 4),
     ('split', True, (5, 3, 3), 2, True, False, True, 8),
     ('incremental', True, (3, 3, 3), 32, True, False, False, 8),
-    ('rejected', True, (7, 7, 3), 2, True, False, True, 8),
+    ('deep', True, (6, 7, 3), 2, True, False, True, 8),
 ):
     path = root / (name + '.h5')
     fcpl = h5py.h5p.create(h5py.h5p.FILE_CREATE)
@@ -75,6 +75,7 @@ for name, v18, target, k, filters, never, early, width in (
         ("v18", [3, 3, 3]),
         ("split", [5, 3, 3]),
         ("incremental", [3, 3, 3]),
+        ("deep", [6, 7, 3]),
     ] {
         let path = dir.path().join(format!("{name}.h5"));
         {
@@ -90,24 +91,21 @@ for name, v18, target, k, filters, never, early, width in (
             assert_eq!(dataset.read_cell::<i32>(&[2, 2, 2]).unwrap(), -58, "{name}");
             let root = dataset.info().unwrap().layout.chunk_index_addr.unwrap();
             assert_eq!(root == u64::MAX, name == "incremental");
-            if name == "split" {
+            if name == "split" || name == "deep" {
                 let bytes = std::fs::read(&path).unwrap();
                 let physical = usize::try_from(root + 512).unwrap();
-                assert_eq!(&bytes[physical..physical + 6], b"TREE\x01\x01");
+                assert_eq!(&bytes[physical..physical + 5], b"TREE\x01");
+                let level = bytes[physical + 5];
+                assert!(if name == "split" {
+                    level == 1
+                } else {
+                    level > 1
+                });
             }
         }
         let file = File::open(&path).unwrap();
         assert_eq!(file.eoa(), std::fs::metadata(path).unwrap().len());
     }
-
-    let path = dir.path().join("rejected.h5");
-    let original = std::fs::read(&path).unwrap();
-    let mut file = MutableFile::open_rw(&path).unwrap();
-    let result = file.resize_dataset("data", &[7, 7, 3]);
-    assert!(
-        matches!(result, Err(Error::Unsupported(message)) if message.contains("two-level root"))
-    );
-    assert_eq!(std::fs::read(path).unwrap(), original);
 
     h5py(
         dir.path(),
@@ -118,7 +116,7 @@ import h5py
 import numpy as np
 
 root = pathlib.Path(sys.argv[1])
-for name in ('earliest', 'v18', 'split', 'incremental'):
+for name in ('earliest', 'v18', 'split', 'incremental', 'deep'):
     actual = root / (name + '.h5')
     reference = root / (name + '.native.h5')
     with h5py.File(actual, 'r+') as a, h5py.File(reference, 'r+') as b:

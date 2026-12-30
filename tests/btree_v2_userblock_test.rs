@@ -124,7 +124,8 @@ with h5py.File(sys.argv[1], "r") as f:
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[..USERBLOCK_SIZE], &original[..USERBLOCK_SIZE]);
     let tree = read_tree(&bytes, index_addr);
-    assert_ne!(tree.root_addr, previous_root);
+    // The new record goes into the root leaf in place.
+    assert_eq!(tree.root_addr, previous_root);
     assert_eq!(tree.total_records, SIDE as u64 + 1);
     let file = File::open(&path).unwrap();
     assert_eq!(file.eoa(), bytes.len() as u64);

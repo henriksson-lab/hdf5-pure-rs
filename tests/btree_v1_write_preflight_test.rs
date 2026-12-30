@@ -94,57 +94,57 @@ with h5py.File(sys.argv[1], "r") as f:
 }
 
 #[test]
-fn v1_chunk_insertion_preflights_full_two_level_tree_with_custom_k() {
+fn v1_chunk_insertion_grows_custom_k_tree_past_two_levels() {
     let dir = tempfile::tempdir().unwrap();
-    check_full_custom_tree(&dir.path().join("v1_custom_small_k.h5"), false);
-    check_full_custom_tree(&dir.path().join("v2_custom_small_k.h5"), true);
+    check_growing_custom_tree(dir.path(), false);
+    check_growing_custom_tree(dir.path(), true);
 }
 
-fn check_full_custom_tree(path: &Path, v108: bool) {
-    create_v1_btree(path, 2, 4, v108);
-    let (index, level, records) = read_tree_root(path);
+/// Appending chunks one by one splits nodes and grows the root at its
+/// address as libhdf5 does, so the tree ends up shaped like the one
+/// libhdf5 builds by writing the same chunks.
+fn check_growing_custom_tree(dir: &Path, v108: bool) {
+    let path = dir.join(format!("custom_small_k_{v108}.h5"));
+    create_v1_btree(&path, 2, 4, v108);
+    let (index, level, records) = read_tree_root(&path);
     assert_eq!((level, records), (0, 4));
 
-    let mut file = MutableFile::open_rw(path).unwrap();
-    for i in 4..16_i32 {
+    let mut file = MutableFile::open_rw(&path).unwrap();
+    for i in 4..40_i32 {
         file.write_chunk("data", &[i as u64], &i.to_le_bytes())
             .unwrap();
     }
-    assert_eq!(read_tree_root(path), (index, 1, 4));
-    let before = std::fs::read(path).unwrap();
-    let err = file
-        .write_chunk("data", &[16], &16_i32.to_le_bytes())
-        .unwrap_err();
-    assert!(err.to_string().contains("beyond a two-level root"));
-    assert_eq!(std::fs::read(path).unwrap(), before);
     file.write_chunk("data", &[0], &777_i32.to_le_bytes())
         .unwrap();
     drop(file);
-    assert_eq!(read_tree_root(path), (index, 1, 4));
-    verify_contents(path, 16);
+
+    let native = dir.join(format!("custom_small_k_{v108}_native.h5"));
+    create_v1_btree(&native, 2, 40, v108);
+    let (_, native_level, native_records) = read_tree_root(&native);
+    assert!(native_level > 1);
+    assert_eq!(read_tree_root(&path), (index, native_level, native_records));
+    verify_contents(&path, 40);
 }
 
 #[test]
-fn v1_deep_tree_rejects_missing_chunk_without_writing_and_allows_replacement() {
+fn v1_deep_tree_accepts_new_chunk_and_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1_deep_tree.h5");
     create_v1_btree(&path, 2, 40, false);
-    let root = read_tree_root(&path);
-    assert!(root.1 > 1);
-    let before = std::fs::read(&path).unwrap();
+    let (index, level, _) = read_tree_root(&path);
+    assert!(level > 1);
 
     let mut file = MutableFile::open_rw(&path).unwrap();
-    let err = file
-        .write_chunk("data", &[40], &40_i32.to_le_bytes())
-        .unwrap_err();
-    assert!(err.to_string().contains("deeper than two levels"));
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    file.write_chunk("data", &[40], &40_i32.to_le_bytes())
+        .unwrap();
     file.write_chunk("data", &[0], &777_i32.to_le_bytes())
         .unwrap();
     drop(file);
 
-    assert_eq!(read_tree_root(&path), root);
-    verify_contents(&path, 40);
+    let (new_index, new_level, _) = read_tree_root(&path);
+    assert_eq!(new_index, index);
+    assert!(new_level >= level);
+    verify_contents(&path, 41);
 }
 
 #[test]

@@ -157,7 +157,7 @@ impl MutableFile {
 
         match index_kind {
             WritableChunkIndexKind::BTreeV1 => {
-                self.validate_btree_v1_chunk_mutation(index_addr, chunk_coords)?;
+                self.validate_btree_v1_chunk_mutation(index_addr)?;
             }
             WritableChunkIndexKind::FixedArray => self.validate_fixed_array_chunk_index(
                 index_addr,
@@ -217,11 +217,11 @@ impl MutableFile {
                 )
             });
         if let Err(err) = published {
-            if index_kind == WritableChunkIndexKind::ExtensibleArray {
-                // An extensible-array update allocates every block it needs
-                // (which is where the address range can run out) before it
-                // points existing metadata at any of them, so dropping what
-                // was appended leaves the file as it was.
+            if index_kind != WritableChunkIndexKind::FixedArray {
+                // Extensible-array and B-tree updates allocate every block or
+                // node they need (which is where the address range can run
+                // out) before they point existing metadata at any of them,
+                // so dropping what was appended leaves the file as it was.
                 self.write_handle.set_len(old_eof)?;
             }
             return Err(err);

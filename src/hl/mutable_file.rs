@@ -17,8 +17,12 @@ use crate::io::reader::HdfReader;
 mod attr_mutation;
 #[path = "mutable_file/chunk_btree_v1.rs"]
 mod chunk_btree_v1;
+#[path = "mutable_file/chunk_btree_v1_insert.rs"]
+mod chunk_btree_v1_insert;
 #[path = "mutable_file/chunk_btree_v2.rs"]
 mod chunk_btree_v2;
+#[path = "mutable_file/chunk_btree_v2_insert.rs"]
+mod chunk_btree_v2_insert;
 #[path = "mutable_file/chunk_extensible_array.rs"]
 mod chunk_extensible_array;
 #[path = "mutable_file/chunk_extensible_array_edit.rs"]
