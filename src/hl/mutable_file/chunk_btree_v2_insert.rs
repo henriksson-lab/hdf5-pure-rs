@@ -729,6 +729,13 @@ impl MutableFile {
         let nrecords = usize::from(node_ptr.nrecords);
         let record_size = usize::from(editor.header.record_size);
         let (pointer_size, child_all_size) = Self::btree_v2_editor_pointer_sizes(editor, depth)?;
+        // The record count comes from the parent or the header; a node cannot
+        // hold more than the capacity for its depth (verify_chksum callbacks).
+        if nrecords > editor.node_info[usize::from(depth)].max_nrec {
+            return Err(Error::InvalidFormat(
+                "v2 B-tree node record count exceeds the node capacity".into(),
+            ));
+        }
         let overflow = || Error::InvalidFormat("v2 B-tree node image size overflow".into());
         let pointers = if depth == 0 { 0 } else { nrecords + 1 };
         let compact_len = nrecords
@@ -755,13 +762,16 @@ impl MutableFile {
                 children: Vec::new(),
             }
         } else {
+            let child_info = &editor.node_info[usize::from(depth) - 1];
             let (records, children) = Self::decode_btree_v2_internal_image(
                 &image,
                 &editor.header,
                 nrecords,
+                node_ptr.total_records,
                 editor.sizeof_addr,
                 pointer_size - editor.sizeof_addr - child_all_size,
                 child_all_size,
+                (child_info.max_nrec, child_info.cum_max_nrec),
             )?;
             BTreeV2EditorNode {
                 depth,
@@ -850,13 +860,18 @@ impl MutableFile {
             .collect())
     }
 
+    /// `total_records` is the record total the parent recorded for this
+    /// node; `child_capacity` is `(max_nrec, cum_max_nrec)` one level down.
+    #[allow(clippy::too_many_arguments)]
     fn decode_btree_v2_internal_image(
         image: &[u8],
         header: &BTreeV2Header,
         nrecords: usize,
+        total_records: u64,
         sizeof_addr: usize,
         child_nrec_size: usize,
         child_all_size: usize,
+        child_capacity: (usize, u64),
     ) -> Result<(Vec<Vec<u8>>, Vec<BuiltBTreeV2Node>)> {
         let payload = Self::verify_btree_v2_node_image(image, b"BTIN", header)?;
         let record_size = usize::from(header.record_size);
@@ -875,6 +890,7 @@ impl MutableFile {
             Self::read_le_uint(field)
         };
         let mut children = Vec::with_capacity(nrecords + 1);
+        let mut tot_all_nrec = nrecords as u64;
         for _ in 0..=nrecords {
             let addr = take(sizeof_addr)?;
             let addr = if sizeof_addr < 8 && addr == (1u64 << (sizeof_addr * 8)) - 1 {
@@ -888,22 +904,35 @@ impl MutableFile {
                 ));
             }
             let nrecords = Self::u64_to_usize(take(child_nrec_size)?, "v2 B-tree child records")?;
+            if nrecords > child_capacity.0 {
+                return Err(Error::InvalidFormat(
+                    "v2 B-tree child node record count exceeds the node capacity".into(),
+                ));
+            }
             let nrecords = Self::usize_to_u16(nrecords, "v2 B-tree child records")?;
             let total_records = if child_all_size > 0 {
                 take(child_all_size)?
             } else {
                 u64::from(nrecords)
             };
-            if total_records < u64::from(nrecords) {
+            if total_records < u64::from(nrecords) || total_records > child_capacity.1 {
                 return Err(Error::InvalidFormat(
-                    "v2 B-tree internal child total record count is inconsistent".into(),
+                    "v2 B-tree child total record count is out of range".into(),
                 ));
             }
+            tot_all_nrec = tot_all_nrec.checked_add(total_records).ok_or_else(|| {
+                Error::InvalidFormat("v2 B-tree internal node record total overflow".into())
+            })?;
             children.push(BuiltBTreeV2Node {
                 addr,
                 nrecords,
                 total_records,
             });
+        }
+        if tot_all_nrec != total_records {
+            return Err(Error::InvalidFormat(
+                "v2 B-tree internal node record totals do not match its parent".into(),
+            ));
         }
         Ok((records, children))
     }

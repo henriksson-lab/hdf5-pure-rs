@@ -2,10 +2,11 @@
 
 Pure Rust implementation of the HDF5 file format. 
 
-Based on HDF5 C library commit [`e31c05781f`](https://github.com/HDFGroup/hdf5/commit/e31c05781f01a0add394e7ba5e06c2695f3663c0) (2026-12-20, `develop` branch, version 2.4.0-dev). The upstream commits since the previous base `62701c4` are tracked one by one in `analysis/upstream_sync.md`.
+Based on HDF5 C library commit [`0419178bd24`](https://github.com/HDFGroup/hdf5/commit/0419178bd240309d97c35796720984a731d0feab) (2026-12-29, `develop` branch, version 2.4.0-dev). The upstream commits since the previous base `62701c4` are tracked one by one in `analysis/upstream_sync.md`.
 
 **Available as early release for testers. Due to the risk of data corruption, be especially vigilant if you use this crate.**
 
+* 2026-12-30: Synced with upstream libhdf5 `develop` (`0419178bd24`): v2 B-tree header and node record count validation; stricter decoding of truncated or malformed metadata (global heap, shared-message table, dense name indexes, filtered chunk records)
 * 2026-12-21: Synced with upstream libhdf5 `develop` (`e31c05781f`, 2.4.0-dev): metadata, chunk, filter and virtual dataset hardening; optional internal threads for chunked reads; optional plugin signature verification
 * 2026-12-09: Large audit, many small fixes (at least one error in reading). update strongly advised
 * 2026-08-01: CI added
@@ -151,9 +152,10 @@ general HDF5 performance.
 
 Original benchmark baseline: the vendored HDFGroup/hdf5 source was commit
 `62701c4c7977` (`git describe`: `62701c4-dirty`) when the numbers below were
-taken. The crate now tracks `e31c05781f`; rerunning
-`scripts/run-read-benchmark.sh` after the sync gave read times within noise of
-the pre-sync runs.
+taken. The crate now tracks `0419178bd24`; rerunning
+`scripts/run-read-benchmark.sh` after the `e31c05781f` sync gave read times
+within noise of the pre-sync runs, and the `0419178bd24` sync left v2 B-tree
+chunk index and variable-length string reads unchanged.
 
 Current local read baselines after the recent chunked-read optimizations:
 

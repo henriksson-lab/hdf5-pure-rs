@@ -144,7 +144,16 @@ impl FractalHeapHeader {
             self.trace_managed_object(block_addr, block_size, offset, length, 0, false);
             return Ok(());
         }
-        let mut prefix = vec![0u8; self.direct_block_prefix_len()?];
+        // The prefix is decoded within the block (H5HF__cache_dblock_deserialize),
+        // so a block smaller than its prefix is refused.
+        let prefix_len = self.direct_block_prefix_len()?;
+        if prefix_len as u64 > block_size {
+            return Err(Error::InvalidFormat(
+                "fractal heap direct block is smaller than its prefix: ran off end of buffer while decoding"
+                    .into(),
+            ));
+        }
+        let mut prefix = vec![0u8; prefix_len];
         reader.seek(block_addr)?;
         reader.read_bytes_into(&mut prefix)?;
         self.validate_direct_block_prefix(&prefix)?;

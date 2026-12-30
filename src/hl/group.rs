@@ -1083,10 +1083,7 @@ impl Group {
     {
         heap_ids.clear();
         btree_v2::visit_all_records(reader, link_info.name_btree_addr, |record| {
-            let Some(heap_id) = dense_link_heap_id(record, heap_id_len)? else {
-                return Ok(());
-            };
-            heap_ids.push(heap_id.to_vec());
+            heap_ids.push(dense_link_heap_id(record, heap_id_len)?.to_vec());
             Ok(())
         })
     }
@@ -1141,21 +1138,32 @@ impl Group {
     where
         R: std::io::Read + std::io::Seek,
     {
+        // libhdf5 decodes every record of a node it loads, so a record too
+        // short for its class fails the lookup even when it does not match.
+        let short_record = std::cell::Cell::new(false);
         btree_v2::visit_matching_records(
             reader,
             link_info.name_btree_addr,
-            |record| match dense_link_name_hash(record) {
-                Some(hash) => hash.cmp(&target_hash),
-                None => Ordering::Less,
+            |record| {
+                if dense_link_heap_id(record, heap_id_len).is_err() {
+                    short_record.set(true);
+                }
+                match dense_link_name_hash(record) {
+                    Some(hash) => hash.cmp(&target_hash),
+                    None => Ordering::Less,
+                }
             },
             |record| {
-                let Some(heap_id) = dense_link_heap_id(record, heap_id_len)? else {
-                    return Ok(());
-                };
-                heap_ids.push(heap_id.to_vec());
+                heap_ids.push(dense_link_heap_id(record, heap_id_len)?.to_vec());
                 Ok(())
             },
-        )
+        )?;
+        if short_record.get() {
+            return Err(Error::InvalidFormat(
+                "ran off end of buffer while decoding dense link name record".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Find a specific link by name, checking both inline messages and dense storage.
@@ -1997,11 +2005,17 @@ where
     })
 }
 
-fn dense_link_heap_id(record: &[u8], heap_id_len: usize) -> Result<Option<&[u8]>> {
+/// The heap ID of a link name index record (`H5G__dense_btree2_name_decode`:
+/// hash, then heap ID). Records come from the B-tree in `record_size`
+/// slices, and a record too short for its class is an error, as libhdf5's
+/// bounded record decode makes it.
+fn dense_link_heap_id(record: &[u8], heap_id_len: usize) -> Result<&[u8]> {
     let end = 4usize
         .checked_add(heap_id_len)
         .ok_or_else(|| Error::InvalidFormat("dense link heap ID length overflow".into()))?;
-    Ok(record.get(4..end))
+    record.get(4..end).ok_or_else(|| {
+        Error::InvalidFormat("ran off end of buffer while decoding dense link name record".into())
+    })
 }
 
 fn dense_link_name_hash(record: &[u8]) -> Option<u32> {
@@ -2044,6 +2058,15 @@ mod tests {
                 .contains("dense link heap ID length overflow"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn dense_link_heap_id_rejects_short_record() {
+        // Upstream 82232f282bd bounds each record decode to the record size:
+        // hash (4) + heap ID (7) does not fit in 10 bytes.
+        let err = dense_link_heap_id(&[0; 10], 7).unwrap_err();
+        assert!(err.to_string().contains("ran off end of buffer"), "{err}");
+        assert_eq!(dense_link_heap_id(&[0; 11], 7).unwrap().len(), 7);
     }
 }
 

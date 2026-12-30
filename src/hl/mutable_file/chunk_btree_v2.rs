@@ -873,9 +873,9 @@ impl MutableFile {
             return Err(Error::InvalidFormat("invalid v2 B-tree node sizing".into()));
         }
         let leaf_max = (node_size - 10) / record_size;
-        if leaf_max == 0 {
+        if leaf_max == 0 || leaf_max > usize::from(u16::MAX) {
             return Err(Error::InvalidFormat(
-                "v2 B-tree leaf cannot hold any records".into(),
+                "v2 B-tree node size and record size give an invalid record count".into(),
             ));
         }
 

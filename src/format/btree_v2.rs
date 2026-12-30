@@ -110,21 +110,6 @@ impl BTreeV2Header {
         let root_addr = image_reader.read_addr()?;
         let root_nrecords = image_reader.read_u16()?;
         let total_records = image_reader.read_length()?;
-        if total_records == 0 && root_nrecords != 0 {
-            return Err(Error::InvalidFormat(
-                "v2 B-tree empty tree declares root records".into(),
-            ));
-        }
-        if total_records > 0 && is_undef_addr(root_addr) {
-            return Err(Error::InvalidFormat(
-                "v2 B-tree root address is undefined for non-empty tree".into(),
-            ));
-        }
-        if u64::from(root_nrecords) > total_records {
-            return Err(Error::InvalidFormat(
-                "v2 B-tree root record count exceeds total records".into(),
-            ));
-        }
         verify_image_checksum(&image, "v2 B-tree header")?;
 
         let header = Self {
@@ -138,12 +123,63 @@ impl BTreeV2Header {
             root_nrecords,
             total_records,
         };
-        header.validate()?;
+        header.validate_params()?;
+
+        // The root record counts come from the file. Every node load trusts
+        // them, so check them against the capacities H5B2__hdr_init derives
+        // from the node and record sizes (H5B2__cache_hdr_deserialize).
+        let node_info = compute_node_info(&header, usize::from(reader.sizeof_addr()))?;
+        let depth_index = usize::from(depth);
+        if is_undef_addr(root_addr) {
+            if root_nrecords != 0 || total_records != 0 {
+                return Err(Error::InvalidFormat(
+                    "empty v2 B-tree has a non-zero record count".into(),
+                ));
+            }
+        } else {
+            if usize::from(root_nrecords) > node_info[depth_index].max_nrec {
+                return Err(Error::InvalidFormat(format!(
+                    "v2 B-tree root node record count {root_nrecords} exceeds the node capacity {}",
+                    node_info[depth_index].max_nrec
+                )));
+            }
+            if depth == 0 {
+                if total_records != u64::from(root_nrecords) {
+                    return Err(Error::InvalidFormat(
+                        "v2 B-tree root leaf total record count does not match its node record count"
+                            .into(),
+                    ));
+                }
+            } else if total_records < u64::from(root_nrecords)
+                || total_records > node_info[depth_index].cum_max_nrec
+            {
+                return Err(Error::InvalidFormat(
+                    "v2 B-tree root total record count is out of range".into(),
+                ));
+            }
+        }
         Ok(header)
     }
 
     /// Validate that the header's fields are internally consistent.
     pub fn validate(&self) -> Result<()> {
+        self.validate_params()?;
+        if self.total_records == 0 && self.root_nrecords != 0 {
+            return Err(Error::InvalidFormat(
+                "v2 B-tree empty tree declares root records".into(),
+            ));
+        }
+        if u64::from(self.root_nrecords) > self.total_records {
+            return Err(Error::InvalidFormat(
+                "v2 B-tree root record count exceeds total records".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the creation parameters, as `H5B2__hdr_init` does: record
+    /// size, node size, split and merge percents.
+    fn validate_params(&self) -> Result<()> {
         let min_node_size = u32::try_from(B2_METADATA_PREFIX_SIZE)
             .map_err(|_| Error::InvalidFormat("v2 B-tree metadata prefix too large".into()))?;
         if self.node_size <= min_node_size {
@@ -160,21 +196,11 @@ impl BTreeV2Header {
                 self.split_pct
             )));
         }
-        if self.merge_pct == 0 || self.merge_pct > 100 {
+        if self.merge_pct == 0 || self.merge_pct > 100 || self.merge_pct >= self.split_pct / 2 {
             return Err(Error::InvalidFormat(format!(
-                "v2 B-tree merge percent {} must be in 1..=100",
+                "invalid v2 B-tree merge percent {}",
                 self.merge_pct
             )));
-        }
-        if self.total_records == 0 && self.root_nrecords != 0 {
-            return Err(Error::InvalidFormat(
-                "v2 B-tree empty tree declares root records".into(),
-            ));
-        }
-        if u64::from(self.root_nrecords) > self.total_records {
-            return Err(Error::InvalidFormat(
-                "v2 B-tree root record count exceeds total records".into(),
-            ));
         }
         Ok(())
     }
@@ -530,6 +556,7 @@ where
             &node_info,
             header.root_addr,
             header.root_nrecords,
+            header.total_records,
             header.depth,
             &mut scratch,
             &mut visit,
@@ -584,7 +611,7 @@ where
         reader,
         &header,
         &node_info,
-        (header.root_addr, header.root_nrecords),
+        (header.root_addr, header.root_nrecords, header.total_records),
         header.depth,
         &mut scratch,
         &mut compare,
@@ -633,7 +660,11 @@ impl BTreeV2Finder {
         if self.header.total_records == 0 {
             return Ok(false);
         }
-        let mut node = (self.header.root_addr, self.header.root_nrecords);
+        let mut node = (
+            self.header.root_addr,
+            self.header.root_nrecords,
+            self.header.total_records,
+        );
         let mut depth = self.header.depth;
         while depth > 0 {
             if !self.internal_nodes.contains_key(&node.0) {
@@ -644,6 +675,7 @@ impl BTreeV2Finder {
                     &self.node_info,
                     node.0,
                     node.1,
+                    Some(node.2),
                     depth,
                     &mut image,
                 )?;
@@ -714,7 +746,8 @@ struct NodeInfo {
 struct BTreeV2InternalNodeImage {
     record_bytes: Vec<u8>,
     record_size: usize,
-    children: Vec<(u64, u16)>,
+    /// One `H5B2_node_ptr_t` per child: `(addr, node_nrec, all_nrec)`.
+    children: Vec<(u64, u16, u64)>,
 }
 
 impl BTreeV2InternalNodeImage {
@@ -788,10 +821,12 @@ fn compute_node_info(header: &BTreeV2Header, sizeof_addr: usize) -> Result<Vec<N
     }
 
     let leaf_max = (node_size - B2_METADATA_PREFIX_SIZE) / record_size;
-    if leaf_max == 0 {
-        return Err(Error::InvalidFormat(
-            "v2 B-tree leaf cannot hold any records".into(),
-        ));
+    // Node record counts are stored in at most H5B2_SIZEOF_RECORDS_PER_NODE
+    // bytes and held in a u16, so the capacity must fit one.
+    if leaf_max == 0 || leaf_max > usize::from(u16::MAX) {
+        return Err(Error::InvalidFormat(format!(
+            "v2 B-tree node size {node_size} and record size {record_size} give an invalid record count"
+        )));
     }
 
     let leaf_max_u64 = btree_usize_to_u64(leaf_max, "v2 B-tree leaf record capacity")?;
@@ -1228,19 +1263,27 @@ fn decode_internal_node_image<R: Read + Seek>(
     node_info: &[NodeInfo],
     addr: u64,
     nrecords: u16,
+    all_nrec: Option<u64>,
     depth: u16,
 ) -> Result<BTreeV2InternalNodeImage> {
     let mut image = BTreeV2InternalNodeImage::new(usize::from(header.record_size));
-    decode_internal_node_image_into(reader, header, node_info, addr, nrecords, depth, &mut image)?;
+    decode_internal_node_image_into(
+        reader, header, node_info, addr, nrecords, all_nrec, depth, &mut image,
+    )?;
     Ok(image)
 }
 
+/// `all_nrec` is the record total the parent (or the header, for the root)
+/// recorded for this node; `None` when it is unknown (`HSIZE_UNDEF`, as for
+/// the debugger).
+#[allow(clippy::too_many_arguments)]
 fn decode_internal_node_image_into<R: Read + Seek>(
     reader: &mut HdfReader<R>,
     header: &BTreeV2Header,
     node_info: &[NodeInfo],
     addr: u64,
     nrecords: u16,
+    all_nrec: Option<u64>,
     depth: u16,
     image: &mut BTreeV2InternalNodeImage,
 ) -> Result<()> {
@@ -1321,6 +1364,8 @@ fn decode_internal_node_image_into<R: Read + Seek>(
 
     image.children.clear();
     image.children.reserve(child_count);
+    // Records in this node and below (H5B2__cache_int_deserialize).
+    let mut tot_all_nrec = u64::from(nrecords);
     for _ in 0..=nrecords {
         let child_addr = image_reader.read_addr()?;
         let child_nrecords = btree_u64_to_u16(
@@ -1340,15 +1385,20 @@ fn decode_internal_node_image_into<R: Read + Seek>(
         let child_max_nrecords = node_info[depth_index - 1].max_nrec;
         if usize::from(child_nrecords) > child_max_nrecords {
             return Err(Error::InvalidFormat(format!(
-                "v2 B-tree internal child has too many records: {} > {}",
+                "v2 B-tree child node record count exceeds the node capacity: {} > {}",
                 child_nrecords, child_max_nrecords
             )));
         }
-        if child_all_records < u64::from(child_nrecords) {
+        if child_all_records < u64::from(child_nrecords)
+            || child_all_records > node_info[depth_index - 1].cum_max_nrec
+        {
             return Err(Error::InvalidFormat(
-                "v2 B-tree internal child total record count is inconsistent".into(),
+                "v2 B-tree child total record count is out of range".into(),
             ));
         }
+        tot_all_nrec = tot_all_nrec.checked_add(child_all_records).ok_or_else(|| {
+            Error::InvalidFormat("v2 B-tree internal node record total overflow".into())
+        })?;
         if matches!(header.tree_type, 10 | 11) {
             trace_internal_child(
                 depth,
@@ -1358,7 +1408,16 @@ fn decode_internal_node_image_into<R: Read + Seek>(
                 child_all_records,
             );
         }
-        image.children.push((child_addr, child_nrecords));
+        image
+            .children
+            .push((child_addr, child_nrecords, child_all_records));
+    }
+    // By-index lookups descend by these totals and index the leaf with what
+    // is left, so they must add up to the total the parent recorded.
+    if all_nrec.is_some_and(|expected| expected != tot_all_nrec) {
+        return Err(Error::InvalidFormat(
+            "v2 B-tree internal node record totals do not match its parent".into(),
+        ));
     }
     verify_compact_or_padded_node_image(
         reader,
@@ -1381,13 +1440,17 @@ fn decode_internal_node<R: Read + Seek>(
     nrecords: u16,
     depth: u16,
 ) -> Result<BTreeV2InternalNode> {
-    let image = decode_internal_node_image(reader, header, node_info, addr, nrecords, depth)?;
+    let image = decode_internal_node_image(reader, header, node_info, addr, nrecords, None, depth)?;
     let records = (0..image.len())
         .map(|index| image.record(index).to_vec())
         .collect();
     Ok(BTreeV2InternalNode {
         records,
-        children: image.children,
+        children: image
+            .children
+            .iter()
+            .map(|&(addr, nrec, _)| (addr, nrec))
+            .collect(),
     })
 }
 
@@ -1400,6 +1463,7 @@ fn visit_internal_records<R: Read + Seek>(
     node_info: &[NodeInfo],
     addr: u64,
     nrecords: u16,
+    all_nrec: u64,
     depth: u16,
     scratch: &mut BTreeV2TraversalScratch,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -1411,6 +1475,7 @@ fn visit_internal_records<R: Read + Seek>(
         node_info,
         addr,
         nrecords,
+        Some(all_nrec),
         depth,
         scratch.internal_node(depth_index, usize::from(header.record_size)),
     )?;
@@ -1462,7 +1527,7 @@ fn visit_child_records<R: Read + Seek>(
     reader: &mut HdfReader<R>,
     header: &BTreeV2Header,
     node_info: &[NodeInfo],
-    child: (u64, u16),
+    child: (u64, u16, u64),
     depth: u16,
     scratch: &mut BTreeV2TraversalScratch,
     visit: &mut dyn FnMut(&[u8]) -> Result<()>,
@@ -1480,7 +1545,7 @@ fn visit_child_records<R: Read + Seek>(
         )
     } else {
         visit_internal_records(
-            reader, header, node_info, child.0, child.1, depth, scratch, visit,
+            reader, header, node_info, child.0, child.1, child.2, depth, scratch, visit,
         )
     }
 }
@@ -1490,7 +1555,7 @@ fn visit_matching_child_records<R: Read + Seek>(
     reader: &mut HdfReader<R>,
     header: &BTreeV2Header,
     node_info: &[NodeInfo],
-    child: (u64, u16),
+    child: (u64, u16, u64),
     depth: u16,
     scratch: &mut BTreeV2TraversalScratch,
     compare: &mut dyn FnMut(&[u8]) -> Ordering,
@@ -1503,7 +1568,7 @@ fn visit_matching_child_records<R: Read + Seek>(
         )
     } else {
         visit_matching_internal_records(
-            reader, header, node_info, child.0, child.1, depth, scratch, compare, visit,
+            reader, header, node_info, child.0, child.1, child.2, depth, scratch, compare, visit,
         )
     }
 }
@@ -1515,6 +1580,7 @@ fn visit_matching_internal_records<R: Read + Seek>(
     node_info: &[NodeInfo],
     addr: u64,
     nrecords: u16,
+    all_nrec: u64,
     depth: u16,
     scratch: &mut BTreeV2TraversalScratch,
     compare: &mut dyn FnMut(&[u8]) -> Ordering,
@@ -1527,6 +1593,7 @@ fn visit_matching_internal_records<R: Read + Seek>(
         node_info,
         addr,
         nrecords,
+        Some(all_nrec),
         depth,
         scratch.internal_node(depth_index, usize::from(header.record_size)),
     )?;
@@ -2692,7 +2759,9 @@ mod tests {
         let mut reader = HdfReader::new(Cursor::new(empty_with_root_records));
         let err = BTreeV2Header::read_at(&mut reader, 0)
             .expect_err("empty v2 B-tree with root records should fail");
-        assert!(err.to_string().contains("empty tree"));
+        assert!(err
+            .to_string()
+            .contains("root leaf total record count does not match"));
 
         let mut root_exceeds_total = Vec::new();
         header
@@ -2726,7 +2795,9 @@ mod tests {
         let mut reader = HdfReader::new(Cursor::new(root_exceeds_total));
         let err = BTreeV2Header::read_at(&mut reader, 0)
             .expect_err("v2 B-tree root record count above total should fail");
-        assert!(err.to_string().contains("root record count"));
+        assert!(err
+            .to_string()
+            .contains("root leaf total record count does not match"));
     }
 
     #[test]

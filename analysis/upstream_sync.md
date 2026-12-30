@@ -1,9 +1,12 @@
-# Upstream sync tracking: 62701c4 → e31c05781f
+# Upstream sync tracking: 62701c4 → 0419178bd24
 
 Plan: [upstream_sync_plan.md](upstream_sync_plan.md). Status: `todo` / `ported` /
 `merged-into <sha>` / `N/A`. The rust commit column is filled by `scripts/upstream-sync-mark.py --fill-commits`
 from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are set with
-`scripts/upstream-sync-mark.py < sha|status|note lines`.
+`scripts/upstream-sync-mark.py < sha|status|note lines`. Each later sync appends a
+section with `scripts/upstream-sync-table.py --range BASE..TARGET --append`.
+
+## Range 62701c4c7977 → e31c05781f
 
 | upstream | date | title | batch | status | note | rust commit |
 |---|---|---|---|---|---|---|
@@ -297,4 +300,22 @@ from the `Upstream:` lines of hdf5-pure-rust commit messages. Status/note are se
 | 6bde345760 | 2026-12-17 | Check for overflow in VDS mapping count (#6947) | B4 | ported | mapping count bounded by allocation size and heap block size (replaces Rust's fixed 65,536 cap); H5Pdcpl decode leak fix N/A | a55dd0a |
 | eafe22ba40 | 2026-12-17 | Update nvhpc version to 26.11. (#6996) | - | N/A | no src/: .github | |
 | 270a425954 | 2026-12-18 | Fix h5_using_native_vol() and restore missing testing (#6966) | B2 | N/A | H5D__chunk_construct: debug-only assertion change for already out-of-bounds layout versions | |
-| e31c05781f | 2026-12-20 | Upgrade doxygen setup to fix link checker action (#7006) | - | N/A | no src/: .github | |
+| e31c05781f | 2026-12-20 | Upgrade doxygen setup to fix link checker action (#7006) | - | N/A | no src/: .github | 4990d2d |
+
+## Range e31c05781f → 0419178bd24
+
+| upstream | date | title | batch | status | note | rust commit |
+|---|---|---|---|---|---|---|
+| 6ce4469098 | 2026-12-21 | Validate v2 B-tree parameters, sizes and record counts (#6935) | S1 | ported | H5B2__hdr_init parameter checks (merge < split/2, node record capacity <= u16::MAX; depth overflow and internal node size already present), root record counts checked against node capacities in BTreeV2Header::read_at, child total-record range and the parent total sum checked in decode_internal_node_image_into and the chunk B-tree editor; H5B2_index assertion N/A (no on-disk by-index descent in Rust); hdr_init double free N/A; test/btree2.c cases ported to tests/upstream_sync_test.rs | 5b6f3cc |
+| 8d9af97316 | 2026-12-21 | Fixed H5Drefresh() on virtual datasets forgetting printf gap and virtual view (#7009) | S2 | already present | H5D__refresh restoring the VDS view and printf gap: Rust datasets hold no access property list, view and gap are passed with each call (DatasetAccess) and Dataset::refresh is a no-op; test/vds.c refresh case ported as vds_refresh_keeps_printf_gap_and_view | 9136a82 |
+| d6fb2308da | 2026-12-22 | Fix FPE when opening a chunked dataset with a zero-sized chunk dimension (#6760) | S3 | already present | zero chunk dimension: the layout decoder rejects it for every layout version and chunks_per_dim checks before dividing; regression test zero_sized_chunk_dimension_is_refused (1-D, unlimited) | 9136a82 |
+| 82232f282b | 2026-12-22 | Implement byte cursor functionality (#6921) | S4 | ported | byte cursor refactor N/A (Rust slices are bounds-checked); behaviour changes ported: filtered v2 B-tree chunk records need an address and a non-zero size (H5D__bt2_filt_decode), dense link/attribute index records too short for their class are errors (bounded record decode), global heap free object smaller than its header refused (H5HG__cache_heap_deserialize), SOHM list max > 5000 refused (H5SM__cache_table_deserialize), fractal heap direct block smaller than its prefix refused on the unchecksummed path; sizeof_size 16/32 refusals already present (superblock rejects > 8); the rest (H5O*, H5S*, H5Dvirtual, H5FS, H5Cimage, H5R) already present or no Rust counterpart | 9136a82 |
+| 6ec514e930 | 2026-12-22 | Fix memory issue with H5Drefresh that was hidden by the free lists (#7031) | S2 | N/A | H5Drefresh memory fix (reopened object pointer) and the new "layout type changed after refresh" error: Dataset::refresh is a no-op and no object is reopened | 9136a82 |
+| 96448ca727 | 2026-12-24 | Add HDF5 2.3.1 CHANGELOG.md contents from 2.3.1 tag to HISTORY-2.X.md. (#7046) | - | N/A | no src/: release_docs | |
+| b61b8a03fb | 2026-12-24 | Update the Linux packages on OBS when a release is published (#7045) | - | N/A | no src/: .github, README.md, release_docs | |
+| c250e562df | 2026-12-27 | Correct the note on Debian symbols files in the release process (#7052) | - | N/A | no src/: release_docs | |
+| 198066bea5 | 2026-12-27 | chore: fix grammar in h5dump.h documentation (#7049) | - | N/A | no src/: tools | |
+| 3bd79b554e | 2026-12-28 | Update RELEASE_PROCESS (#7048) | - | N/A | no src/: CMakePresets.json, docs, release_docs | |
+| b9e87d4508 | 2026-12-28 | Updated release information page for 2.3.1 (#7039) | - | N/A | no src/: docs | |
+| 8c949a9a21 | 2026-12-30 | Fix Fortran dimension scale label return kind (#7067) | - | N/A | no src/: hl | |
+| 0419178bd2 | 2026-12-29 | chore: fix typo in H5T_CONV_Xz comment (#7051) | - | N/A | comment typo in H5Tconv_macros.h | |

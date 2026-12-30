@@ -12,6 +12,9 @@ use super::{
     MSG_FILTER_PIPELINE, MSG_FLAG_SHARED, MSG_SHARED_MSG_TABLE,
 };
 
+/// Largest list cutoff of a shared-message index (`H5O_SHMESG_MAX_LIST_SIZE`).
+const H5O_SHMESG_MAX_LIST_SIZE: u32 = 5000;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SharedMessageIndex {
     pub(crate) type_flags: u16,
@@ -196,6 +199,11 @@ fn read_shared_message_table<R: Read + Seek>(
         let type_flags = index_reader.read_u16()?;
         let minimum_message_size = index_reader.read_u32()?;
         let max_list = index_reader.read_u16()?;
+        if u32::from(max_list) > H5O_SHMESG_MAX_LIST_SIZE {
+            return Err(Error::InvalidFormat(
+                "SOHM list max value greater than H5O_SHMESG_MAX_LIST_SIZE".into(),
+            ));
+        }
         let min_btree = index_reader.read_u16()?;
         let entries = if legacy {
             index_reader.read_u32()?
