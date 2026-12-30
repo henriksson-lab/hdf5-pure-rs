@@ -789,12 +789,15 @@ pub fn H5_trace(message: &str) -> String {
     H5_trace_ref(message).to_string()
 }
 
-/// Spawn a new OS thread running `f`.
-pub fn H5TS_thread_create<F>(f: F) -> JoinHandle<()>
+/// Spawn a new OS thread running `f`. Like `H5TS_thread_create`, fails
+/// rather than aborting when the OS refuses a thread.
+pub fn H5TS_thread_create<F>(f: F) -> Result<JoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
 {
-    thread::spawn(f)
+    thread::Builder::new()
+        .spawn(f)
+        .map_err(|err| Error::Other(format!("unable to create thread: {err}")))
 }
 
 /// Join a previously spawned thread, mapping panics to an error.

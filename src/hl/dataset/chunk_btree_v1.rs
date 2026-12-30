@@ -2,7 +2,6 @@ use crate::error::{Error, Result};
 use crate::filters;
 use crate::io::reader::HdfReader;
 use std::io::{Read, Seek};
-use std::thread;
 
 use super::chunk_read::{BorrowedChunkPayloadRead, ChunkBTreeRecord, ChunkReadContext};
 use super::{u64_from_usize, usize_from_u64, Dataset, DatasetInfo};
@@ -421,40 +420,13 @@ impl Dataset {
             payloads.push(payload);
         }
 
-        let chunks_per_worker = full_chunk_count.div_ceil(worker_count);
-        let full_output = &mut output[..full_output_len];
-        let parallel_result: Result<()> = thread::scope(|scope| {
-            let mut handles = Vec::new();
-            let mut remaining_output = full_output;
-            let mut payload_start = 0usize;
-            while payload_start < full_chunk_count {
-                let payload_end = (payload_start + chunks_per_worker).min(full_chunk_count);
-                let group_chunks = payload_end - payload_start;
-                let group_bytes = group_chunks * chunk_bytes;
-                let (group_output, next_output) = remaining_output.split_at_mut(group_bytes);
-                let group_payloads = &payloads[payload_start..payload_end];
-                handles.push(scope.spawn(move || -> Result<()> {
-                    for (chunk_offset, payload) in group_payloads.iter().enumerate() {
-                        let start = chunk_offset * chunk_bytes;
-                        let end = start + chunk_bytes;
-                        crate::filters::deflate::decompress_exact_into(
-                            payload,
-                            &mut group_output[start..end],
-                        )?;
-                    }
-                    Ok(())
-                }));
-                remaining_output = next_output;
-                payload_start = payload_end;
-            }
-            for handle in handles {
-                handle.join().map_err(|_| {
-                    Error::InvalidFormat("parallel deflate worker panicked".into())
-                })??;
-            }
-            Ok(())
-        });
-        parallel_result?;
+        // Threads that cannot be started leave their share to the others.
+        super::support::inflate_chunks(
+            &payloads,
+            &mut output[..full_output_len],
+            chunk_bytes,
+            worker_count,
+        )?;
         super::support::record_parallel_deflate_chunks_handled(full_chunk_count);
 
         for flag in handled.iter_mut().take(full_chunk_count) {

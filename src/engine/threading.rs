@@ -190,13 +190,17 @@ pub struct TsThread {
 }
 
 impl TsThread {
-    pub fn thread_create<F>(task: F) -> Self
+    /// Start a thread running `task`; fails when the OS refuses one.
+    pub fn thread_create<F>(task: F) -> crate::error::Result<Self>
     where
         F: FnOnce() + Send + 'static,
     {
-        Self {
-            handle: Some(thread::spawn(task)),
-        }
+        let handle = thread::Builder::new()
+            .spawn(task)
+            .map_err(|err| crate::error::Error::Other(format!("unable to create thread: {err}")))?;
+        Ok(Self {
+            handle: Some(handle),
+        })
     }
 
     pub fn thread_join(mut self) {
@@ -543,7 +547,44 @@ impl TsThreadPool {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         if workers.len() < self.num_threads {
             let shared = Arc::clone(&self.shared);
-            workers.push(thread::spawn(move || Self::worker(&shared)));
+            match thread::Builder::new().spawn(move || Self::worker(&shared)) {
+                Ok(worker) => workers.push(worker),
+                // With no worker at all, nothing would ever take the task:
+                // run what is queued here instead.
+                Err(_) if workers.is_empty() => {
+                    drop(workers);
+                    Self::run_queued(&self.shared);
+                }
+                // The running workers will get to it.
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Run queued tasks on the calling thread until the queue is empty.
+    fn run_queued(shared: &PoolShared) {
+        loop {
+            let Some(task) = shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .pop_front()
+            else {
+                return;
+            };
+            Self::finish_task(shared, task);
+        }
+    }
+
+    /// Run one task and count it done.
+    fn finish_task(shared: &PoolShared, task: PoolTask) {
+        // A panicking task must not leave `pending` counted forever.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending -= 1;
+        if state.pending == 0 {
+            shared.idle.notify_all();
         }
     }
 
@@ -565,13 +606,7 @@ impl TsThreadPool {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            // A panicking task must not leave `pending` counted forever.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.pending -= 1;
-            if state.pending == 0 {
-                shared.idle.notify_all();
-            }
+            Self::finish_task(shared, task);
         }
     }
 
