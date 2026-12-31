@@ -24,9 +24,9 @@ ndarray = "0.15"
 # during parity/audit cleanups.
 lz4_flex = { version = "0.12", optional = true }
 hdf5-pure-rust-derive = { version = "0.3.5", path = "derive", optional = true }
-blosc2-pure-rs = { version = "0.2.5", git = "https://github.com/henriksson-lab/blosc2-pure-rs", rev = "8858e2e8b6772449cacdee29c24ba9ce44c4b5fd", optional = true }
+blosc2-pure-rs = { version = "0.2.5", git = "https://github.com/henriksson-lab/blosc2-pure-rs", rev = "4be962b46119d2b3b0517679329c31001c272e59", optional = true }
 # Optional support for the third-party HDF5 Zstandard plugin filter (id 32015).
-zstd-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "acea1c9e36a919d18f7dc7d9c672f45c5cee5c12", optional = true }
+zstd-pure-rs = { version = "0.4.0", optional = true }
 tracehash = { package = "tracehash-rs", version = "0.1", optional = true }
 # Optional digital signature verification for plugins (upstream 86bdc78365),
 # behind the off-by-default `plugin-signatures` feature.
